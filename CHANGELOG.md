@@ -29,10 +29,11 @@ voice clips pulled from the phone):
 
 ## 0.1.1+169 — 2026-10-10 (TestFlight)
 
-**Server side not yet applied:** `20261010120000_guest_feedback.sql` and
-`20261010130000_account_deletion.sql` are not on production. Until they
-are, a guest's feedback says "Not sent" and offers email, and Delete Account
-answers "The server couldn't delete your account. Nothing was deleted."
+**Server side:** `20261010120000_guest_feedback.sql` was applied to
+production on 2026-10-10, after this build shipped.
+`20261010130000_account_deletion.sql` is NOT applied; until it is, Delete
+Account answers "The server couldn't delete your account. Nothing was
+deleted."
 
 ### Beta feedback
 - New **Send feedback** screen: what happened, an optional reply address,

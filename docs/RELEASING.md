@@ -272,9 +272,9 @@ limit 50;
 Nothing notifies you when a report arrives — check the table, or add a
 Supabase database webhook on `debug_reports` inserts.
 
-**Guests** ("Continue without account") can send once
-`supabase/migrations/20261010120000_guest_feedback.sql` is applied; before
-that the server refuses them and the app offers email instead. The policy
+**Guests** ("Continue without account") can send:
+`supabase/migrations/20261010120000_guest_feedback.sql` was applied to
+production on 2026-10-10. The policy
 lets the anon role INSERT a `feedback` row of at most 120 kB and nothing
 else, capped at 30 an hour and 200 a day across all guests. The cap is a
 flood limit, not a defence: anyone who posts 30 rows an hour (a single
@@ -342,8 +342,9 @@ delete request.
 
 ### Before publishing a beta link
 
-- [ ] Guest-feedback migration applied; send one report as a guest and one
-      signed in, and find both with the query above.
+- [x] Guest-feedback migration applied (2026-10-10).
+- [ ] Send one report as a guest and one signed in, and find both with the
+      query above.
 - [ ] Account-deletion migration applied; with a throwaway account that has
       at least one recording, delete the account from the app, then confirm
       the user is gone, `deleted_account_objects` is empty, and the
