@@ -222,7 +222,11 @@ class AccountDeletionService {
       // How many remain is unknown; say "some" rather than "none".
       return const AccountDeletionResult(recordingsPending: 1);
     }
-    final pending = await _removeRecordings(backend, names);
+    final pending = await _removeRecordings(
+      backend,
+      names,
+      fromConfirmation: true,
+    );
     return AccountDeletionResult(recordingsPending: pending);
   }
 
@@ -326,14 +330,18 @@ class AccountDeletionService {
   /// keeps the list.
   Future<int> _removeRecordings(
     AccountDeletionBackend backend,
-    List<String> names,
-  ) async {
+    List<String> names, {
+    bool fromConfirmation = false,
+  }) async {
     var remaining = names;
     if (remaining.length == 1 && remaining.single == _unknownRecording) {
       return 1;
     }
     for (var pass = 1; pass <= maxRemovalPasses; pass++) {
-      if (remaining.isEmpty) return 0;
+      // Even with nothing listed, the server is asked once: its answer can
+      // name a recording that was uploaded in the instant the account was
+      // deleted and so missed the first list.
+      if (remaining.isEmpty && (pass > 1 || fromConfirmation)) return 0;
       for (var i = 0; i < remaining.length; i += removeBatchSize) {
         final end = i + removeBatchSize > remaining.length
             ? remaining.length

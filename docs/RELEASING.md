@@ -337,9 +337,14 @@ where o.bucket_id = 'recordings'
                       where u.id::text = o.owner_id::text));
 ```
 
-(Account deletion does not lock uploads out while it runs — a lock there
-could be held in a loop by any account to stall everyone's uploads — so
-this sweep, not the lock, is what catches a recording that lands mid-way.)
+Account deletion does not lock uploads out while it runs (a lock there
+could be held in a loop by any account to stall everyone's uploads).
+Instead `delete_my_account()` records the deletion in `deleted_accounts`,
+and `complete_account_deletion()` adds to the list any recording that was
+committed in that instant — the account's own, or one under a production
+deleted with it. Builds 169 and 170 only call it when the first list was
+non-empty; later builds always call it once. The sweep above is the
+backstop for anything that still slips through.
 
 A deletion that the device never saw finish is settled at the next launch
 (`resumeInterruptedAccountDeletion`): it asks the server whether the account

@@ -49,6 +49,18 @@ create table if not exists public.deleted_account_objects (
 alter table public.deleted_account_objects enable row level security;
 revoke all on table public.deleted_account_objects from anon, authenticated;
 
+-- One row per deleted account: when it was deleted and which productions
+-- went with it. complete_account_deletion() uses it to pick up a recording
+-- that was committed in the instant the deletion ran and so missed the
+-- list. Opaque ids only; removed once the account's files are all gone.
+create table if not exists public.deleted_accounts (
+  user_id uuid primary key,
+  deleted_at timestamptz not null,
+  production_ids uuid[] not null default '{}'
+);
+alter table public.deleted_accounts enable row level security;
+revoke all on table public.deleted_accounts from anon, authenticated;
+
 -- True when the object is on the caller's own post-deletion list. The
 -- auth.uid() comparison stops it being used to probe someone else's list.
 -- The created_at comparison ties the entry to the object that existed when
@@ -163,6 +175,7 @@ set search_path = ''
 as $$
 declare
   caller uuid := auth.uid();
+  listed_at timestamptz;
   names json;
 begin
   if caller is null then
@@ -178,18 +191,29 @@ begin
     -- delete_production. That lock stalls every upload in the project while
     -- it is held, and this function can be made to fail after taking it (a
     -- second session creating a production makes the final delete hit its
-    -- foreign key), so any signed-up account could hold it in a loop. The
-    -- cost of not locking: an upload that commits between the list below
-    -- and the membership deletes is on nobody's list. docs/RELEASING.md has
-    -- the sweep that finds those (and the Storage service could let one
-    -- through even with the lock).
+    -- foreign key), so any signed-up account could hold it in a loop.
+    --
+    -- Without it, an upload can commit between the list below and the end
+    -- of this transaction. So the deletion is recorded in deleted_accounts,
+    -- and complete_account_deletion() — which the client calls afterwards,
+    -- when the memberships that authorize uploads are gone for good — adds
+    -- any such straggler to the list before answering.
+    listed_at := clock_timestamp();
+    insert into public.deleted_accounts (user_id, deleted_at, production_ids)
+    values (
+      caller,
+      listed_at,
+      coalesce(
+        (select array_agg(p.id) from public.productions p
+          where p.organizer_id = caller),
+        '{}'
+      )
+    )
+    on conflict (user_id) do nothing;
 
-    -- clock_timestamp(), not now(): the moment of listing, so not earlier
-    -- than the creation of any object listed (see
-    -- is_deleted_account_object).
     insert into public.deleted_account_objects
       (user_id, object_name, created_at)
-    select caller, object_name, clock_timestamp()
+    select caller, object_name, listed_at
     from public.account_deletion_objects(caller) as object_name
     on conflict (user_id, object_name) do nothing;
 
@@ -240,6 +264,26 @@ begin
     raise exception 'Sign in to finish deleting your account';
   end if;
 
+  -- Stragglers: recordings that belong with the deleted account but were
+  -- committed too late for delete_my_account's list — the caller's own
+  -- uploads, or anything under a production that was deleted with the
+  -- account. Only objects created by then (plus a few seconds for a
+  -- transaction that was already open): a production id can be re-created
+  -- by someone else later, and what THEY store is not this account's.
+  insert into public.deleted_account_objects
+    (user_id, object_name, created_at)
+  select caller, object.name, greatest(gone.deleted_at, object.created_at)
+  from public.deleted_accounts gone
+  join storage.objects object on object.bucket_id = 'recordings'
+  where gone.user_id = caller
+    and object.created_at <= gone.deleted_at + interval '10 seconds'
+    and (
+      object.owner_id::text = caller::text
+      or public.recording_object_production(object.name)
+           = any (gone.production_ids)
+    )
+  on conflict (user_id, object_name) do nothing;
+
   delete from public.deleted_account_objects pending
   where pending.user_id = caller
     and not exists (
@@ -247,6 +291,16 @@ begin
       where object.bucket_id = 'recordings'
         and object.name = pending.object_name
         and object.created_at <= pending.created_at
+    );
+
+  -- Nothing left, and the window for stragglers is long past: forget that
+  -- the account ever existed.
+  delete from public.deleted_accounts gone
+  where gone.user_id = caller
+    and gone.deleted_at < now() - interval '1 minute'
+    and not exists (
+      select 1 from public.deleted_account_objects pending
+      where pending.user_id = caller
     );
 
   select coalesce(json_agg(pending.object_name order by pending.object_name),

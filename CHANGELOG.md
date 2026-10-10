@@ -9,7 +9,7 @@ are described in detail; older history is condensed from commit notes.
 
 ---
 
-## Unreleased (after 169)
+## 0.1.1+170 — 2026-10-10 (TestFlight)
 
 Found from a field session on build 169 (log, recorded takes and generated
 voice clips pulled from the phone):
@@ -26,6 +26,12 @@ voice clips pulled from the phone):
 - **Debug Log → Send to developer** printed a raw database error when not
   signed in. It now sends as guest feedback (needs the guest-feedback
   migration) and, when refused, says to use Share.
+
+Committed after build 170 was cut (not in it):
+- The unapplied account-deletion migration no longer takes a table lock on
+  storage (it could be held in a loop to stall all uploads). A recording
+  uploaded in the instant an account is deleted is instead picked up by
+  `complete_account_deletion()`, which the app now always calls once.
 
 ## 0.1.1+169 — 2026-10-10 (TestFlight)
 

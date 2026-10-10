@@ -28,6 +28,9 @@ class _FakeServer implements AccountDeletionBackend {
   /// Names the Storage API silently declines to remove.
   final stuck = <String>{};
 
+  /// Recordings committed while the account was being deleted.
+  final lateArrivals = <String>{};
+
   /// Thrown instead of deleting (the transaction never runs).
   final refuseDelete = <Object>[];
 
@@ -72,6 +75,11 @@ class _FakeServer implements AccountDeletionBackend {
   Future<List<String>> confirmRemoved() async {
     calls.add('confirm');
     if (confirmError != null) throw confirmError!;
+    // As complete_account_deletion does: list what landed too late for the
+    // first list, then forget what is really gone.
+    stored.addAll(lateArrivals);
+    listed.addAll(lateArrivals);
+    lateArrivals.clear();
     listed.removeWhere((name) => !stored.contains(name));
     return listed.toList()..sort();
   }
@@ -138,12 +146,29 @@ void main() {
       expect(result.recordingsPending, 0);
     });
 
-    test('an account with no recordings is one call', () async {
+    test(
+      'an account with no recordings still asks once for latecomers',
+      () async {
+        final server = _FakeServer();
+
+        final result = await _service(server).deleteAccount();
+
+        expect(server.calls, ['delete', 'confirm']);
+        expect(result.recordingsPending, 0);
+      },
+    );
+
+    test('a recording uploaded in the instant of deletion is picked up by '
+        'the confirmation and removed', () async {
       final server = _FakeServer();
+      // Not there when the account was deleted, so not on the first list;
+      // the server adds it when asked to confirm.
+      server.lateArrivals.add('p1/castmate/late.m4a');
 
       final result = await _service(server).deleteAccount();
 
-      expect(server.calls, ['delete']);
+      expect(server.calls, ['delete', 'confirm', 'remove:1', 'confirm']);
+      expect(server.stored, isEmpty);
       expect(result.recordingsPending, 0);
     });
 
@@ -203,7 +228,7 @@ void main() {
 
         await _service(server).deleteAccount();
 
-        expect(server.calls, ['delete', 'delete']);
+        expect(server.calls, ['delete', 'delete', 'confirm']);
         expect(server.accountExists_, isFalse);
       });
 
@@ -221,7 +246,7 @@ void main() {
 
           await _service(server).deleteAccount();
 
-          expect(server.calls, ['delete', 'delete']);
+          expect(server.calls, ['delete', 'delete', 'confirm']);
           expect(server.accountExists_, isFalse);
         });
       }
