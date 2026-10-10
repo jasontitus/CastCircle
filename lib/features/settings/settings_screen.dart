@@ -5,21 +5,24 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/legacy.dart';
-import 'package:package_info_plus/package_info_plus.dart';
 import 'package:go_router/go_router.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../app.dart';
+import '../../core/app_version.dart';
 import '../../core/constants.dart';
 import '../../core/responsive.dart';
+import '../../core/share_origin.dart';
 import '../../core/toast.dart';
+import '../../data/services/account_deletion_service.dart';
 import '../../data/services/debug_log_service.dart';
 import '../../data/services/supabase_service.dart';
 import '../../data/services/tts_service.dart';
 import '../../main.dart';
 import '../../providers/production_providers.dart';
 import '../auth/auth_screen.dart';
+import 'account_deletion_flow.dart';
 
 const _rehearsalSettingsKey = 'rehearsal_settings_v1';
 
@@ -177,20 +180,6 @@ final understudyFallbackProvider = _persistedRehearsalSetting(
 /// Rehearsal script font size (adjustable via +/- in rehearsal top bar).
 final rehearsalFontSizeProvider = _persistedRehearsalSetting('fontSize', 18.0);
 
-// Memoized: the version can't change while the app runs, and a fresh
-// PackageInfo future per rebuild made the FutureBuilder flicker through its
-// loading state on every settings rebuild.
-Future<String>? _versionFuture;
-
-Future<String> _getVersionString() => _versionFuture ??= () async {
-  try {
-    final info = await PackageInfo.fromPlatform();
-    return 'Version ${info.version} (${info.buildNumber})';
-  } catch (_) {
-    return 'Version unavailable';
-  }
-}();
-
 class SettingsScreen extends ConsumerWidget {
   const SettingsScreen({super.key});
 
@@ -205,6 +194,7 @@ class SettingsScreen extends ConsumerWidget {
     final lineDelay = ref.watch(lineDelayProvider);
     final fastModeLineDelay = ref.watch(fastModeLineDelayProvider);
     final advanceSilenceMs = ref.watch(rehearsalAdvanceSilenceMsProvider);
+    final signedIn = ref.watch(hasAccountProvider);
 
     return Scaffold(
       appBar: AppBar(
@@ -224,6 +214,25 @@ class SettingsScreen extends ConsumerWidget {
         maxWidth: 640,
         child: ListView(
           children: [
+            // First, above the sliders: someone who opened Settings because
+            // something went wrong shouldn't have to scroll to say so.
+            _sectionHeader(context, 'Help & Feedback'),
+            ListTile(
+              leading: const Icon(Icons.feedback_outlined),
+              title: const Text('Send feedback'),
+              subtitle: const Text(
+                'Report a problem or suggest an idea — this is a beta',
+              ),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => context.push('/feedback'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.help_outline),
+              title: const Text('How it works'),
+              subtitle: const Text('Replay the introduction'),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => context.push('/welcome'),
+            ),
             _sectionHeader(context, 'Rehearsal'),
             ListTile(
               title: const Text('Jump-back lines'),
@@ -392,6 +401,7 @@ class SettingsScreen extends ConsumerWidget {
               trailing: const Icon(Icons.chevron_right),
               onTap: () => context.push('/ai-models'),
             ),
+            _sectionHeader(context, 'Diagnostics'),
             ListTile(
               leading: const Icon(Icons.bug_report),
               title: const Text('Kokoro Debug'),
@@ -420,7 +430,11 @@ class SettingsScreen extends ConsumerWidget {
                     'Edit your CastCircle script on the web:\n'
                     'https://castcircle-app.web.app'
                     '${email.isNotEmpty ? '\n\nSign in with: $email' : ''}';
-                Share.share(text, subject: 'CastCircle Web Editor');
+                Share.share(
+                  text,
+                  subject: 'CastCircle Web Editor',
+                  sharePositionOrigin: shareOriginOf(context),
+                );
               },
             ),
             _sectionHeader(context, 'Account'),
@@ -430,12 +444,31 @@ class SettingsScreen extends ConsumerWidget {
               subtitle: const Text('Sign out and return to the login screen'),
               onTap: () => _signOut(context, ref),
             ),
+            // Only an account can be deleted; a guest has nothing on the
+            // server.
+            if (signedIn)
+              ListTile(
+                key: const Key('settings-delete-account'),
+                leading: Icon(
+                  Icons.delete_forever,
+                  color: Theme.of(context).colorScheme.error,
+                ),
+                title: const Text('Delete Account'),
+                subtitle: const Text(
+                  'Permanently delete your account and everything stored '
+                  'for it',
+                ),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () => context.push('/delete-account'),
+              ),
             _sectionHeader(context, 'About'),
-            FutureBuilder<String>(
-              future: _getVersionString(),
+            FutureBuilder<AppVersion>(
+              future: AppVersion.load(),
               builder: (context, snap) => ListTile(
                 title: const Text('CastCircle'),
-                subtitle: Text(snap.data ?? 'Version unavailable'),
+                subtitle: Text(
+                  'Beta · Version ${snap.data?.display ?? 'unavailable'}',
+                ),
                 leading: const Icon(Icons.theater_comedy),
               ),
             ),
@@ -451,16 +484,43 @@ class SettingsScreen extends ConsumerWidget {
     final preferences = ref.read(sharedPreferencesProvider);
     final authState = ref.read(authStateProvider.notifier);
     final authGate = ref.read(authGatePassedProvider.notifier);
+    final container = ProviderScope.containerOf(context, listen: false);
+    final router = GoRouter.of(context);
+    final messenger = ScaffoldMessenger.of(context);
 
-    // Start account teardown while the WidgetRef is definitely alive. The
-    // coordinator captures all providers synchronously before its first await;
-    // awaiting its completion below therefore cannot touch a disposed ref.
-    final accountTeardown = teardownAccountState(ref);
+    // A deletion of this account that the app never saw finish ("couldn't
+    // confirm"). Signing out ends the only session that can ask the server
+    // what happened, so ask now: if the account is gone, this is the last
+    // chance to clear its data off the device.
+    final pendingDeletion = preferences.getString(accountDeletionMarkerKey);
+    if (pendingDeletion != null &&
+        pendingDeletion == SupabaseService.instance.currentUser?.id) {
+      final deletion = AccountDeletionService.instance;
+      if (await deletion.accountExists() == false) {
+        await deletion.removeRemainingRecordings();
+        await finalizeDeletedAccount(container, userId: pendingDeletion);
+        messenger.showAutoToast(
+          const SnackBar(
+            content: Text('Your account was deleted.'),
+            duration: Duration(seconds: 6),
+          ),
+        );
+        router.go('/auth');
+        return;
+      }
+    }
+
+    // Teardown reads everything it needs from the container, which outlives
+    // this route, so it is safe to await below.
+    final accountTeardown = teardownAccountState(container);
 
     // Clear persisted skip-auth flag. Awaited: fire-and-forget raced the
     // navigation, and an app kill before the flush meant next launch still
     // read auth_skipped=true and skipped straight past sign-in.
     await preferences.remove('auth_skipped');
+    // Nothing more can be learned about a pending deletion once the session
+    // is gone (checked above while it could be).
+    await preferences.remove(accountDeletionMarkerKey);
 
     // Sign out of Supabase if there's an active session.
     if (SupabaseService.instance.isInitialized &&

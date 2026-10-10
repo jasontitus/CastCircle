@@ -9,6 +9,7 @@ import 'package:path/path.dart' as p;
 import 'package:share_plus/share_plus.dart';
 import 'package:uuid/uuid.dart';
 
+import '../../core/share_origin.dart';
 import '../../core/responsive.dart';
 import '../../core/theme/app_theme.dart';
 import '../../data/models/production_models.dart';
@@ -1525,13 +1526,10 @@ class _ScriptEditorScreenState extends ConsumerState<ScriptEditorScreen> {
       if (!context.mounted) return;
 
       // Show share sheet — sharePositionOrigin required on iPad/iPhone
-      final box = context.findRenderObject() as RenderBox?;
       await Share.shareXFiles(
         [XFile(filePath, mimeType: 'text/plain')],
         text: 'CastCircle export: ${script.title}',
-        sharePositionOrigin: box != null
-            ? box.localToGlobal(Offset.zero) & box.size
-            : Rect.zero,
+        sharePositionOrigin: shareOriginOf(context),
       );
     } catch (e) {
       if (!context.mounted) return;

@@ -10,7 +10,9 @@ import 'package:share_plus/share_plus.dart';
 import 'package:uuid/uuid.dart';
 import 'dart:io';
 
+import '../../core/invite_text.dart';
 import '../../core/responsive.dart';
+import '../../core/share_origin.dart';
 import '../../core/theme/app_theme.dart';
 import '../../data/database/app_database.dart' show PendingCastInvitationRow;
 import '../../data/models/cast_member_model.dart';
@@ -18,7 +20,6 @@ import '../../data/models/script_models.dart';
 import '../../data/models/voice_preset.dart';
 import '../../data/services/contact_picker_service.dart';
 import '../../data/services/debug_log_service.dart';
-import '../../data/services/deep_link_service.dart';
 import '../../data/services/supabase_service.dart';
 import '../../data/services/voice_config_service.dart';
 import '../../providers/production_providers.dart';
@@ -996,17 +997,11 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
     final productionTitle = production?.title ?? 'a production';
     final joinCode = production?.joinCode;
 
-    final deepLink = joinCode != null
-        ? PendingJoin.buildUri(code: joinCode, characterName: characterName)
-        : null;
-
-    final shareText = joinCode != null
-        ? 'You\'re invited to play $characterName in "$productionTitle" '
-              'on CastCircle!\n\n'
-              'Tap to join: $deepLink\n\n'
-              'Or open CastCircle and enter code: $joinCode'
-        : 'You\'ve been invited to join "$productionTitle" as $characterName '
-              'on CastCircle! Download the app to get started.';
+    final shareText = InviteText.forCharacter(
+      productionTitle: productionTitle,
+      characterName: characterName,
+      joinCode: joinCode,
+    );
 
     // Get position for iPad share popover
     final box = context.findRenderObject() as RenderBox?;
@@ -1033,7 +1028,6 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
     required String productionTitle,
     required String characterName,
     required String joinCode,
-    required Uri deepLink,
   }) {
     showModalBottomSheet(
       context: context,
@@ -1068,7 +1062,6 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
                   productionTitle: productionTitle,
                   characterName: characterName,
                   joinCode: joinCode,
-                  deepLink: deepLink,
                 );
               },
             ),
@@ -1084,7 +1077,6 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
                   productionTitle: productionTitle,
                   characterName: characterName,
                   joinCode: joinCode,
-                  deepLink: deepLink,
                 );
               },
             ),
@@ -1113,13 +1105,12 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
     required String productionTitle,
     required String characterName,
     required String joinCode,
-    required Uri deepLink,
   }) {
-    final shareText =
-        'You\'ve been invited to play $characterName in "$productionTitle" '
-        'on CastCircle!\n\n'
-        'Tap to join: $deepLink\n\n'
-        'Or open CastCircle and enter code: $joinCode';
+    final shareText = InviteText.forCharacter(
+      productionTitle: productionTitle,
+      characterName: characterName,
+      joinCode: joinCode,
+    );
 
     _shareWithOrigin(shareText, 'CastCircle Invitation');
   }
@@ -1141,7 +1132,6 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
     required String productionTitle,
     required String characterName,
     required String joinCode,
-    required Uri deepLink,
   }) async {
     // Build the invite card widget off-screen and capture as image
     final key = GlobalKey();
@@ -1180,11 +1170,13 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
 
       await Share.shareXFiles(
         [XFile(file.path)],
-        text:
-            'Join "$productionTitle" as $characterName on CastCircle!\n'
-            'Tap to join: $deepLink\n'
-            'Or enter code: $joinCode',
+        text: InviteText.forCharacter(
+          productionTitle: productionTitle,
+          characterName: characterName,
+          joinCode: joinCode,
+        ),
         subject: 'CastCircle Invitation',
+        sharePositionOrigin: shareOriginOf(context),
       );
     } catch (error, stack) {
       entry.remove();
@@ -1199,7 +1191,6 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
         productionTitle: productionTitle,
         characterName: characterName,
         joinCode: joinCode,
-        deepLink: deepLink,
       );
     }
   }
@@ -1208,12 +1199,8 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
     final production = ref.read(currentProductionProvider);
     final title = production?.title ?? 'a production';
 
-    final deepLink = PendingJoin.buildUri(code: code);
-
     _shareWithOrigin(
-      'Join "$title" on CastCircle!\n\n'
-          'Tap to join: $deepLink\n\n'
-          'Or open CastCircle and enter code: $code',
+      InviteText.forProduction(productionTitle: title, joinCode: code),
       'CastCircle Join Code',
     );
   }
@@ -1223,19 +1210,13 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
     final title = production?.title ?? 'the production';
     final code = production?.joinCode ?? '';
 
-    // An empty code yields castcircle://join?code=, which the join screen
-    // rejects — the reminder link would be dead. Match _inviteActor: fall
-    // back to text without the link.
-    final deepLink = code.isNotEmpty
-        ? PendingJoin.buildUri(code: code, characterName: member.characterName)
-        : null;
-
-    final text = deepLink != null
-        ? 'Reminder: You\'re invited to play ${member.characterName} in '
-              '"$title" on CastCircle.\n\nTap to join: $deepLink\n\n'
-              'Or enter code: $code'
-        : 'Reminder: You\'re invited to play ${member.characterName} in '
-              '"$title" on CastCircle. Download the app to get started.';
+    // InviteText drops the link when there is no code yet.
+    final text = InviteText.forCharacter(
+      productionTitle: title,
+      characterName: member.characterName,
+      joinCode: code,
+      reminder: true,
+    );
 
     _shareWithOrigin(text, 'CastCircle Reminder');
   }
@@ -1244,8 +1225,11 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
     final production = ref.read(currentProductionProvider);
     final buffer = StringBuffer();
     buffer.writeln('Cast List: ${production?.title ?? script.title}');
-    if (production?.joinCode != null) {
-      buffer.writeln('Join Code: ${production!.joinCode}');
+    final joinCode = production?.joinCode;
+    if (joinCode != null && joinCode.isNotEmpty) {
+      buffer.writeln('Join Code: $joinCode');
+      // Whoever this is forwarded to may not have the app yet.
+      buffer.writeln(InviteText.installStep);
     }
     buffer.writeln('=' * 30);
     buffer.writeln();

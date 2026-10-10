@@ -236,3 +236,129 @@ Verify a change end to end:
    "Confirm Your Signup" message should be listed as `delivered`
    (a nonexistent test mailbox will show `bounced`, which still proves
    the pipeline works — avoid repeating it, bounces cost reputation).
+
+---
+
+## Beta feedback
+
+Testers send feedback from inside the app (`/feedback` —
+`lib/features/feedback/feedback_screen.dart`). It is reachable from the home
+screen's feedback button, Settings → Send feedback, a production's menu, the
+About dialog, and — for someone who can't get in at all — the sign-in screen.
+
+**Where it lands.** Supabase `debug_reports`, `label = 'feedback'` (the Debug
+Log screen's raw upload uses the same table with `label = 'full'` or a
+category tag). The message leads `content`; the filtered diagnostic log
+follows it. `user_email` is the reply address if the tester gave one (a
+signed-in tester who clears the field sends none).
+
+Read it in the Supabase SQL editor (service role — the table is not readable
+with the app's key):
+
+```sql
+select created_at, user_email,
+       split_part(split_part(content, 'Kind: ', 2), E'\n', 1)  as kind,
+       split_part(split_part(content, 'App: ', 2), E'\n', 1)   as app,
+       split_part(split_part(content, 'Account: ', 2), E'\n', 1) as account,
+       left(split_part(split_part(content, E'Message:\n', 2),
+                       E'\n--- Diagnostic log', 1), 400)       as message,
+       entry_count, id
+from debug_reports
+where label = 'feedback'
+order by created_at desc
+limit 50;
+```
+
+Nothing notifies you when a report arrives — check the table, or add a
+Supabase database webhook on `debug_reports` inserts.
+
+**Guests** ("Continue without account") can send once
+`supabase/migrations/20261010120000_guest_feedback.sql` is applied; before
+that the server refuses them and the app offers email instead. The policy
+lets the anon role INSERT a `feedback` row of at most 120 kB and nothing
+else, capped at 30 an hour and 200 a day across all guests. The cap is a
+flood limit, not a defence: anyone who posts 30 rows an hour (a single
+request can carry them) can keep real guests on the email fallback. If guest feedback stops arriving, look
+for junk rows first:
+
+```sql
+select count(*), min(created_at), max(created_at)
+from debug_reports where user_id is null and created_at > now() - interval '1 day';
+```
+
+**If in-app sending fails** for any reason the form keeps the text, says
+"Not sent", and offers email (mail app, then the share sheet). Each piece of
+feedback carries its own id, so pressing "Try again" after a dropped
+connection cannot store it twice. A rising share of `feedback_sent`
+analytics events with `channel = email`/`share` means the in-app path is
+failing.
+
+## Account deletion
+
+Settings → Account → Delete Account
+(`lib/features/settings/delete_account_screen.dart`,
+`lib/data/services/account_deletion_service.dart`,
+`supabase/migrations/20261010130000_account_deletion.sql`).
+
+`delete_my_account()` deletes the account, the productions it organizes and
+all its rows in one transaction, and records every audio file that now has
+to go in `deleted_account_objects`. The app then removes those files through
+the Storage API and calls `complete_account_deletion()`, which drops a name
+from the table only once the file is really gone.
+
+**The table is your to-do list.** If the app never finishes (killed, offline,
+token expired), the rows stay and so do the files. The privacy policy says
+we remove them ourselves, so check now and then:
+
+```sql
+select user_id, count(*) as files, min(created_at) as since
+from deleted_account_objects group by user_id order by since;
+```
+
+To clear them: delete the listed objects from the `recordings` bucket
+(Dashboard → Storage, or the Storage API with the service-role key), then
+`delete from deleted_account_objects d where not exists (select 1 from
+storage.objects o where o.bucket_id = 'recordings' and o.name =
+d.object_name);`. Deleting the `storage.objects` rows with SQL does **not**
+remove the files.
+
+The list only knows what was in storage when the account was deleted. An
+upload already under way at that moment can land afterwards, on nobody's
+list — as can audio left by production deletions before this release
+(`docs/OPEN_DECISIONS.md` 4g). This finds both:
+
+```sql
+select o.name, o.owner_id, o.created_at
+from storage.objects o
+where o.bucket_id = 'recordings'
+  and not exists (select 1 from public.productions p
+                  where p.id = public.recording_object_production(o.name));
+```
+
+A deletion that the device never saw finish is settled at the next launch
+(`resumeInterruptedAccountDeletion`): it asks the server whether the account
+still exists and, if it is gone, clears the device. It never re-sends the
+delete request.
+
+### Before publishing a beta link
+
+- [ ] Guest-feedback migration applied; send one report as a guest and one
+      signed in, and find both with the query above.
+- [ ] Account-deletion migration applied; with a throwaway account that has
+      at least one recording, delete the account from the app, then confirm
+      the user is gone, `deleted_account_objects` is empty, and the
+      recording is no longer in the `recordings` bucket. **This has only
+      been exercised on a local Postgres — the Storage API half has never
+      run against the real service.**
+- [ ] Fresh install on a real device: sign-in screen → Create account →
+      confirmation email arrives → sign in → walkthrough → model download →
+      demo rehearsal. The confirmation link opens the web editor
+      (`site_url`), not the app; the sign-in screen tells them to come back.
+- [ ] Fresh install → "Continue without account" → demo → rehearse.
+- [ ] Share an invitation from Cast & Roles to a phone without the app and
+      follow it: TestFlight link → install → enter the join code.
+- [ ] `docs/index.html`, `docs/privacy-policy.html` and `docs/support.html`
+      are published — the privacy policy was rewritten on 2026-10-10 to
+      match what the app does (Firebase usage data and crash reports, Apple
+      speech recognition, account deletion). Android invitees still have no
+      install link (`docs/OPEN_DECISIONS.md` 4a).

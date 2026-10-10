@@ -89,6 +89,16 @@ Future<void> setAccountIdentity(WidgetRef ref, String? userId) async {
   await database.claimLegacyProductions(namespace);
 }
 
+/// Reads the repository for whichever account is active *now*.
+///
+/// The notifiers below live for the whole app session, across sign-out and
+/// sign-in. Holding a [ProductionRepository] instance pinned them to the
+/// account that was active when they were first built: after signing out (or
+/// deleting the account) and continuing as a guest, a new production was
+/// saved under the old account's namespace and vanished on the next launch.
+/// They take this instead and ask each time.
+typedef CurrentRepository = ProductionRepository Function();
+
 /// Repository provider — bridges Drift DB with domain models.
 final productionRepositoryProvider = Provider<ProductionRepository>((ref) {
   final db = ref.read(databaseProvider);
@@ -105,7 +115,7 @@ final productionCloudCreationProvider =
       Map<String, ProductionCloudCreateRow>
     >(
       (ref) => ProductionCloudCreationNotifier(
-        ref.read(productionRepositoryProvider),
+        () => ref.read(productionRepositoryProvider),
         ref.read(connectivityChangesProvider),
       ),
     );
@@ -113,16 +123,19 @@ final productionCloudCreationProvider =
 /// The list of productions the user has.
 final productionsProvider =
     StateNotifierProvider<ProductionsNotifier, List<Production>>((ref) {
-      final repo = ref.read(productionRepositoryProvider);
       final cloudCreates = ref.read(productionCloudCreationProvider.notifier);
-      return ProductionsNotifier(repo, cloudCreates);
+      return ProductionsNotifier(
+        () => ref.read(productionRepositoryProvider),
+        cloudCreates,
+      );
     });
 
 class ProductionsNotifier extends StateNotifier<List<Production>> {
-  final ProductionRepository _repo;
+  final CurrentRepository _repository;
+  ProductionRepository get _repo => _repository();
   final ProductionCloudCreationNotifier _cloudCreates;
 
-  ProductionsNotifier(this._repo, this._cloudCreates) : super([]) {
+  ProductionsNotifier(this._repository, this._cloudCreates) : super([]) {
     _cloudCreates.onProductionDeleted = (id) {
       state = state.where((production) => production.id != id).toList();
     };
@@ -134,11 +147,20 @@ class ProductionsNotifier extends StateNotifier<List<Production>> {
   }
 
   /// Save [productions] to Drift and reload once. Used by the cloud restore.
+  /// True while [repo] is still the active account's. A method that awaits
+  /// takes the repository once, up front, so every row of one operation
+  /// lands in the account it started under; if the account changed in the
+  /// meantime, the list on screen is no longer that account's to overwrite.
+  bool _stillActive(ProductionRepository repo) =>
+      mounted && _repo.accountNamespace == repo.accountNamespace;
+
   Future<void> addAll(List<Production> productions) async {
+    final repo = _repo;
     for (final production in productions) {
-      await _repo.saveProduction(production);
+      await repo.saveProduction(production);
     }
-    state = await _repo.getAllProductions();
+    final saved = await repo.getAllProductions();
+    if (_stillActive(repo)) state = saved;
   }
 
   Future<void> add(Production production) async {
@@ -148,9 +170,11 @@ class ProductionsNotifier extends StateNotifier<List<Production>> {
       'ProductionsNotifier.add: saving local production; '
       'current_count=${state.length}',
     );
-    await _repo.saveProduction(production);
+    final repo = _repo;
+    await repo.saveProduction(production);
     // Reload from DB to guarantee no duplicates (DB uses insertOrReplace).
-    state = await _repo.getAllProductions();
+    final saved = await repo.getAllProductions();
+    if (_stillActive(repo)) state = saved;
     dlog.log(
       LogCategory.general,
       'ProductionsNotifier.add: after reload, state has ${state.length} items',
@@ -160,14 +184,18 @@ class ProductionsNotifier extends StateNotifier<List<Production>> {
   /// Atomically save the optimistic local row and its durable cloud outbox
   /// entry before returning control to the UI.
   Future<void> addPendingCloudCreation(Production production) async {
-    await _repo.saveProductionPendingCloudCreate(production);
-    state = await _repo.getAllProductions();
+    final repo = _repo;
+    await repo.saveProductionPendingCloudCreate(production);
+    final saved = await repo.getAllProductions();
+    if (_stillActive(repo)) state = saved;
     await _cloudCreates.reload();
     unawaited(_cloudCreates.retry(production.id));
   }
 
   Future<void> update(Production production) async {
-    await _repo.saveProduction(production);
+    final repo = _repo;
+    await repo.saveProduction(production);
+    if (!_stillActive(repo)) return;
     state = [
       for (final p in state)
         if (p.id == production.id) production else p,
@@ -197,16 +225,21 @@ class ProductionsNotifier extends StateNotifier<List<Production>> {
   void clear() {
     state = const [];
   }
+
+  /// Load the active account's productions again — after the account
+  /// changed, the list on screen belongs to someone else.
+  Future<void> reload() => _load();
 }
 
 class ProductionCloudCreationNotifier
     extends StateNotifier<Map<String, ProductionCloudCreateRow>> {
-  ProductionCloudCreationNotifier(this._repo, this._connectivityChanges)
+  ProductionCloudCreationNotifier(this._repository, this._connectivityChanges)
     : super({}) {
     unawaited(_initialize());
   }
 
-  final ProductionRepository _repo;
+  final CurrentRepository _repository;
+  ProductionRepository get _repo => _repository();
   final Stream<List<ConnectivityResult>> _connectivityChanges;
   StreamSubscription<List<ConnectivityResult>>? _connectivitySubscription;
   bool _retrying = false;
@@ -369,15 +402,15 @@ final scriptImportServiceProvider = Provider<ScriptImportService>((ref) {
 /// All recordings for the current production, keyed by script line ID.
 final recordingsProvider =
     StateNotifierProvider<RecordingsNotifier, Map<String, Recording>>((ref) {
-      final repo = ref.read(productionRepositoryProvider);
-      return RecordingsNotifier(repo);
+      return RecordingsNotifier(() => ref.read(productionRepositoryProvider));
     });
 
 class RecordingsNotifier extends StateNotifier<Map<String, Recording>> {
-  final ProductionRepository _repo;
+  final CurrentRepository _repository;
+  ProductionRepository get _repo => _repository();
   String? _productionId;
 
-  RecordingsNotifier(this._repo) : super({});
+  RecordingsNotifier(this._repository) : super({});
 
   /// Load recordings for a given production from the database.
   Future<void> loadForProduction(String productionId) async {
@@ -449,8 +482,7 @@ class RecordingsNotifier extends StateNotifier<Map<String, Recording>> {
 /// when the primary actor hasn't recorded a line.
 final understudyRecordingsProvider =
     StateNotifierProvider<RecordingsNotifier, Map<String, Recording>>((ref) {
-      final repo = ref.read(productionRepositoryProvider);
-      return RecordingsNotifier(repo);
+      return RecordingsNotifier(() => ref.read(productionRepositoryProvider));
     });
 
 /// Character being recorded in the recording studio.
@@ -462,7 +494,7 @@ final pendingCastInvitationProvider =
       List<PendingCastInvitationRow>
     >(
       (ref) => PendingCastInvitationNotifier(
-        ref.read(productionRepositoryProvider),
+        () => ref.read(productionRepositoryProvider),
         ref.read(connectivityChangesProvider),
       ),
     );
@@ -470,17 +502,20 @@ final pendingCastInvitationProvider =
 /// Cast members for the current production, backed by Drift + Supabase sync.
 final castMembersProvider =
     StateNotifierProvider<CastMembersNotifier, List<CastMemberModel>>((ref) {
-      final repo = ref.read(productionRepositoryProvider);
       final pending = ref.read(pendingCastInvitationProvider.notifier);
-      return CastMembersNotifier(repo, pending);
+      return CastMembersNotifier(
+        () => ref.read(productionRepositoryProvider),
+        pending,
+      );
     });
 
 class CastMembersNotifier extends StateNotifier<List<CastMemberModel>> {
-  final ProductionRepository _repo;
+  final CurrentRepository _repository;
+  ProductionRepository get _repo => _repository();
   final PendingCastInvitationNotifier _pendingInvitations;
   String? _productionId;
 
-  CastMembersNotifier(this._repo, this._pendingInvitations) : super([]);
+  CastMembersNotifier(this._repository, this._pendingInvitations) : super([]);
 
   /// Load cast members from Drift for the given production.
   Future<void> loadForProduction(String productionId) async {
@@ -599,7 +634,7 @@ typedef PendingInvitationSender =
 class PendingCastInvitationNotifier
     extends StateNotifier<List<PendingCastInvitationRow>> {
   PendingCastInvitationNotifier(
-    this._repo,
+    this._repository,
     this._connectivityChanges, {
     PendingInvitationSender? sendInvitation,
     bool Function()? isSignedIn,
@@ -609,7 +644,8 @@ class PendingCastInvitationNotifier
     unawaited(_initialize());
   }
 
-  final ProductionRepository _repo;
+  final CurrentRepository _repository;
+  ProductionRepository get _repo => _repository();
   final Stream<List<ConnectivityResult>> _connectivityChanges;
   final PendingInvitationSender? _sendInvitation;
   final bool Function()? _isSignedIn;
@@ -965,11 +1001,10 @@ int activateRecordingProduction(String? productionId) => productionId == null
     : RecordingSyncService.instance.activateProduction(productionId);
 
 void launchRecordingSync(WidgetRef ref, String productionId, int runToken) {
-  bool isCurrent() =>
-      RecordingSyncService.instance.isProductionRunCurrent(
-        productionId,
-        runToken,
-      );
+  bool isCurrent() => RecordingSyncService.instance.isProductionRunCurrent(
+    productionId,
+    runToken,
+  );
   // The built-in demo is local-only and deliberately uses a readable,
   // non-UUID id. Sending it to Supabase produces a PostgreSQL UUID error and
   // a false connection warning during first-run model setup.
@@ -1082,8 +1117,21 @@ Future<void> restoreCloudProductions(WidgetRef ref) async {
   final supa = SupabaseService.instance;
   if (!supa.isInitialized || !supa.isSignedIn) return;
   try {
+    // Whose productions these are. The fetch takes a while; if the user
+    // signs out (or is replaced) before it returns, saving the rows would
+    // put this account's productions into whoever is active by then.
+    final userId = supa.currentUser?.id;
+    final namespace = ref.read(activeAccountNamespaceProvider);
     final rows = await supa.fetchMyProductions();
     if (rows.isEmpty) return;
+    if (supa.currentUser?.id != userId ||
+        ref.read(activeAccountNamespaceProvider) != namespace) {
+      DebugLogService.instance.log(
+        LogCategory.network,
+        'Cloud production restore dropped: the account changed meanwhile',
+      );
+      return;
+    }
 
     final localIds = ref.read(productionsProvider).map((p) => p.id).toSet();
     final missing = rows
@@ -1519,7 +1567,11 @@ Future<ParsedScript?> loadPersistedScript(
 /// Wipe every in-memory account-scoped provider and pause background sync
 /// before sign-out. Persisted artifacts (Drift rows, queue jobs, upload
 /// checkpoints) are account-namespaced and intentionally survive.
-Future<void> teardownAccountState(WidgetRef ref) async {
+///
+/// Takes the [ProviderContainer] rather than a WidgetRef so it can finish
+/// after the screen that started it is gone (account deletion runs it once
+/// the server has answered, by which time the route may have changed).
+Future<void> teardownAccountState(ProviderContainer ref) async {
   final productions = ref.read(productionsProvider.notifier);
   final currentProduction = ref.read(currentProductionProvider.notifier);
   final currentScript = ref.read(currentScriptProvider.notifier);
@@ -1558,4 +1610,7 @@ Future<void> teardownAccountState(WidgetRef ref) async {
   final queueTeardown = syncQueue.teardownAccount();
   accountNamespace.state = guestAccountNamespace;
   await Future.wait([recordingTeardown, queueTeardown]);
+  // A guest who carries on from here sees their own productions, not an
+  // empty list until the next launch.
+  if (productions.mounted) await productions.reload();
 }

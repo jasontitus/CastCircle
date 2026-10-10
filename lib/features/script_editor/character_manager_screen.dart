@@ -256,7 +256,7 @@ class _CharacterManagerScreenState
       } catch (e) {
         DebugLogService.instance.logError(
           LogCategory.general,
-          'Gender update failed for "${char.name}"',
+          'Gender update failed',
           e,
         );
         if (!mounted) return;
@@ -328,7 +328,7 @@ class _CharacterManagerScreenState
               } catch (e) {
                 DebugLogService.instance.logError(
                   LogCategory.general,
-                  'Dialect update failed for "${char.name}"',
+                  'Dialect update failed',
                   e,
                 );
                 if (!mounted) return;
@@ -823,7 +823,7 @@ class _CharacterManagerScreenState
     } catch (e) {
       DebugLogService.instance.logError(
         LogCategory.general,
-        'Could not snapshot "$charName" before deletion',
+        'Could not snapshot a character before deletion',
         e,
       );
       if (mounted) {
@@ -856,7 +856,7 @@ class _CharacterManagerScreenState
       } catch (e) {
         DebugLogService.instance.logError(
           LogCategory.general,
-          'Voice rollback failed for "$charName"',
+          'Voice rollback failed',
           e,
         );
       }
@@ -902,7 +902,7 @@ class _CharacterManagerScreenState
       await restoreDependencies();
       DebugLogService.instance.logError(
         LogCategory.general,
-        'Character cleanup failed for "$charName"',
+        'Character cleanup failed',
         e,
       );
       if (mounted) {
@@ -935,13 +935,13 @@ class _CharacterManagerScreenState
       } catch (rollbackError) {
         DebugLogService.instance.logError(
           LogCategory.general,
-          'Script rollback failed after deleting "$charName"',
+          'Script rollback failed after deleting a character',
           rollbackError,
         );
       }
       DebugLogService.instance.logError(
         LogCategory.general,
-        'Script persistence failed while deleting "$charName"',
+        'Script persistence failed while deleting a character',
         e,
       );
       if (mounted) {
@@ -966,7 +966,7 @@ class _CharacterManagerScreenState
       } catch (e) {
         DebugLogService.instance.logError(
           LogCategory.general,
-          'Cast provider refresh failed after deleting "$charName"',
+          'Cast provider refresh failed after deleting a character',
           e,
         );
       }

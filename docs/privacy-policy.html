@@ -13,7 +13,7 @@
 </head>
 <body>
     <h1>CastCircle Privacy Policy</h1>
-    <p class="date">Effective Date: March 16, 2026</p>
+    <p class="date">Effective Date: October 10, 2026</p>
 
     <h2>Introduction</h2>
     <p>CastCircle ("we", "our", "the app") is a line-learning tool for actors. This policy describes how we collect, use, and protect your information.</p>
@@ -24,39 +24,54 @@
     <p>If you create an account, we collect your email address and display name through our authentication provider (Supabase Auth). Account creation is optional; you may use the app without signing in.</p>
 
     <h3>Scripts and Recordings</h3>
-    <p>Scripts you import and audio recordings you make are stored locally on your device. If you sign in and enable cloud sync, this data is uploaded to our servers (hosted on Supabase) so you can access it across devices and share with cast members.</p>
+    <p>Scripts you import and audio recordings you make are stored on your device. If you sign in, the productions you create or join &mdash; their scripts, cast lists, and the recordings you save for them &mdash; are also uploaded to our servers (hosted on Supabase) so you can use them across devices and share them with your cast.</p>
+
+    <h3>Cast Details You Enter</h3>
+    <p>If you organize a production while signed in, the names and any contact details (phone number or email) you enter for your cast members are stored on our servers so they can be invited and matched to their roles.</p>
 
     <h3>On-Device Processing</h3>
     <p>CastCircle uses on-device machine learning for:</p>
     <ul>
-        <li><strong>Text-to-speech (TTS):</strong> Generating spoken lines using on-device models. No audio data is sent to external servers for this feature.</li>
-        <li><strong>Speech-to-text (STT):</strong> Transcribing your spoken lines for accuracy checking. All speech recognition runs locally on your device.</li>
-        <li><strong>OCR (Optical Character Recognition):</strong> Extracting text from PDF scripts. Processing happens on-device using ML Kit.</li>
+        <li><strong>Text-to-speech (TTS):</strong> Reading your scene partners' lines aloud, using a voice model on your device or your device's built-in voices. No audio is sent to external servers for this feature.</li>
+        <li><strong>Speech-to-text (STT):</strong> Following along as you speak your lines. On iPhone, iPad and Mac this uses Apple's speech recognizer, on your device wherever your device and language support that; where they do not, Apple processes the audio on its servers under Apple's privacy policy. On Android, recognition runs on your device.</li>
+        <li><strong>OCR (Optical Character Recognition):</strong> Extracting text from PDF scripts. Processing happens on your device (PaddleOCR, with Apple Vision or Google ML Kit as fallbacks).</li>
     </ul>
-    <p>None of these features send your voice, scripts, or personal data to third-party AI services.</p>
+    <p>We do not send your voice or your scripts to third-party AI services.</p>
 
     <h3>Microphone</h3>
-    <p>The app requests microphone access only when you choose to record your lines during rehearsal. Microphone data is processed locally and is never streamed to external servers.</p>
+    <p>The app uses the microphone when you rehearse (to hear your lines) and when you record. Recordings you choose to save are stored on your device and, if you are signed in, uploaded to our servers for your cast.</p>
+
+    <h3>Usage Data and Crash Reports</h3>
+    <p>The app uses Google Firebase (Analytics, Crashlytics and Performance Monitoring) to tell us how the app is used and when it fails. This includes which screens are opened, events such as "a script was imported" or "a rehearsal started" with counts and settings but not your script's text, your device model and operating system version, approximate region, and &mdash; when the app crashes or hits an error &mdash; technical details of the failure, which can include file names. This data is identified by an app-installation identifier, not by your account or email.</p>
+
+    <h3>Feedback and Diagnostic Logs</h3>
+    <p>If you choose to send feedback from within the app, we receive the message you write, the app version, your device's operating system version, and &mdash; if you include one &mdash; an email address to reply to. If you are signed in, the feedback is linked to your account.</p>
+    <p>You can also attach a diagnostic log: a record of recent app activity and errors on your device. The log is filtered to leave out script lines, email addresses, and join codes, but it can include character names, production titles, or file names. Attaching it is optional, you can read it in the app before sending, and nothing is sent unless you press send.</p>
 
     <h2>How We Use Your Information</h2>
     <ul>
         <li>To provide the line-learning and rehearsal features of the app</li>
-        <li>To sync your scripts, recordings, and production data across your devices (if you opt in by signing in)</li>
-        <li>To enable cast collaboration features (sharing scripts and tracking rehearsal progress within a production)</li>
+        <li>To sync your scripts, recordings, and production data across your devices (if you sign in)</li>
+        <li>To enable cast collaboration features (sharing scripts and recordings within a production)</li>
+        <li>To find and fix problems, and to understand which features are used</li>
+        <li>To investigate problems you report and to reply to feedback you send us</li>
     </ul>
 
     <h2>Data Sharing</h2>
-    <p>We do not sell, rent, or share your personal information with third parties for marketing purposes. Your data may be shared only in these circumstances:</p>
+    <p>We do not sell, rent, or share your personal information with third parties for marketing purposes. Your data is shared only in these circumstances:</p>
     <ul>
-        <li><strong>Cast collaboration:</strong> If you join a production, other cast members and the organizer can see your display name and rehearsal progress for that production.</li>
+        <li><strong>Cast collaboration:</strong> If you join a production, its organizer and other cast members can see your name and role, and can hear the recordings you save for that production.</li>
+        <li><strong>Service providers:</strong> Supabase stores accounts, productions and recordings for us. Google Firebase processes the usage data and crash reports described above. Apple may process speech audio as described above.</li>
         <li><strong>Legal requirements:</strong> If required by law or to protect our rights.</li>
     </ul>
 
     <h2>Data Storage and Security</h2>
-    <p>Local data is stored on your device using encrypted storage. Cloud data is stored on Supabase infrastructure with row-level security policies ensuring users can only access their own data and productions they belong to.</p>
+    <p>Local data is stored in the app's private storage on your device and is protected by your device's own encryption and passcode. Cloud data is stored on Supabase infrastructure with row-level security policies so that users can only access their own data and the productions they belong to.</p>
 
     <h2>Data Retention and Deletion</h2>
-    <p>You can delete your scripts, recordings, and account at any time from within the app. Deleting your account removes all associated cloud data. Local data remains on your device until you delete the app.</p>
+    <p>You can delete your scripts and recordings at any time from within the app.</p>
+    <p>You can delete your account from within the app, in Settings &rarr; Account &rarr; Delete Account. Deleting your account permanently removes from our servers: your sign-in and profile; every production you organize, including its script, cast list, and the recordings your cast made for it; your own recordings and your membership in productions other people organize; and any feedback or diagnostic logs you sent while signed in. The audio files themselves are removed as part of the deletion; if that step is interrupted, we remove the remaining files ourselves. Deleting your account also removes the copies of your productions on the device you delete it from. Copies on your other devices, and copies your cast members already downloaded to theirs, stay on those devices until the app is removed there.</p>
+    <p>Feedback sent without an account is not linked to an account and is not removed when an account is deleted. Usage data and crash reports held by Google Firebase are not tied to your account and expire under Google's retention periods. If you can't use the app, or want feedback you sent as a guest removed, email us at the address below and we will delete it.</p>
 
     <h2>Children's Privacy</h2>
     <p>CastCircle is not directed at children under 13. We do not knowingly collect personal information from children under 13.</p>

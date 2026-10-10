@@ -9,6 +9,82 @@ are described in detail; older history is condensed from commit notes.
 
 ---
 
+## Unreleased (after 169)
+
+Found from a field session on build 169 (log, recorded takes and generated
+voice clips pulled from the phone):
+- **Cut off mid-speech.** The mic level was compared with a fixed value; a
+  quiet speaker talks at that level, so 2.5 s after a long line passed the
+  match threshold the app decided they had stopped (the take ends mid-word).
+  "Quiet" is now judged against the speaker's own level once the recognizer
+  has heard them (`SpeakerLevel`); a normally loud speaker is unaffected.
+  Test built from the real take's levels. Not yet run on a device.
+- **Share did nothing.** iOS refuses the share sheet without an anchor
+  rectangle; Debug Log → Share, the two "Edit on the Web" shares and two
+  export fallbacks passed none (or an empty one). All share calls now pass
+  one, and a test fails if a new call doesn't.
+- **Debug Log → Send to developer** printed a raw database error when not
+  signed in. It now sends as guest feedback (needs the guest-feedback
+  migration) and, when refused, says to use Share.
+
+## 0.1.1+169 — 2026-10-10 (TestFlight)
+
+**Server side not yet applied:** `20261010120000_guest_feedback.sql` and
+`20261010130000_account_deletion.sql` are not on production. Until they
+are, a guest's feedback says "Not sent" and offers email, and Delete Account
+answers "The server couldn't delete your account. Nothing was deleted."
+
+### Beta feedback
+- New **Send feedback** screen: what happened, an optional reply address,
+  and an optional diagnostic log, sent to the developer with the app and OS
+  version. Reachable from the home screen, Settings, a production's menu,
+  the About dialog, and the sign-in screen.
+- A report that can't be sent says so, keeps the text, and offers email
+  instead. Each report carries its own id, so retrying after a dropped
+  connection cannot store it twice; leaving the screen is held while a send
+  is in flight.
+- Guests can send feedback once the `guest_feedback` migration is applied
+  (30 an hour / 200 a day across all guests, 120 kB each, insert-only).
+- The attached diagnostic log no longer carries recording URLs (which held
+  the character name), file names with apostrophes or commas, quoted titles
+  and character names, or script text from JSON errors.
+
+### Account deletion
+- **Settings → Account → Delete Account.** Names every production that goes
+  with the account, including ones that exist only on this device, and
+  takes a typed confirmation. The server deletes the account and its
+  productions in one transaction, then the app removes the audio files and
+  this device's copies. See `docs/RELEASING.md` § Account deletion.
+- Fixed: after signing out and continuing as a guest, new productions were
+  saved under the signed-out account and vanished at the next launch.
+- Deleting a production now also removes its saved settings, imported PDF
+  and voice cache from the device.
+
+### Invitations and first run
+- Every invitation now says where to get the app (the TestFlight link) and
+  gives the join code before the `castcircle://` link, which many mail and
+  chat apps don't make tappable.
+- Sign-in: a failed sign-in points first-time users at "Create an account"
+  and anyone who forgot their password at "Trouble signing in?"; signing up
+  with an address that already has an account says so instead of showing
+  "Confirm your email" for a message that is never sent.
+- The About dialog shows the real version and build (it said 0.1.0).
+- Analytics events no longer include the character name.
+
+### Validation
+- Three independent adversarial reviews (SQL/RLS, the deletion flow, and
+  feedback/invitations/public pages) ran against the first draft and
+  rejected its account-deletion design (it removed audio before deleting
+  the account) and its guest rate cap (one multi-row request bypassed it).
+  Both were rewritten, and a fourth review of the rewrite found no blocker
+  in the migrations and one client defect, also fixed (the app could clear
+  local data without the server's word that the account was gone). Both
+  migrations were re-run against a local Postgres 14 built from every
+  migration in the repo, including the reviewers' attack cases. 837 tests
+  pass.
+- Not verified: nothing here has run on a device, and account deletion's
+  Storage API half has never run against the real service.
+
 ## 0.1.1+167 — 2026-09-07
 
 ### Adversarial review follow-up

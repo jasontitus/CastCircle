@@ -4,7 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/legacy.dart';
 import 'package:go_router/go_router.dart';
 
-import 'package:supabase_flutter/supabase_flutter.dart' show OtpType;
+import 'package:supabase_flutter/supabase_flutter.dart' show OtpType, User;
 
 import '../../app.dart';
 import '../../data/services/debug_log_service.dart';
@@ -17,6 +17,28 @@ import '../../core/toast.dart';
 final authStateProvider = StateProvider<bool>((ref) {
   return SupabaseService.instance.isSignedIn;
 });
+
+/// Whether a real account is signed in. [authStateProvider] is also true
+/// for a guest ("Continue without account"), so anything only an account
+/// can do — deleting it, for one — keys on this instead.
+final hasAccountProvider = Provider<bool>((ref) {
+  ref.watch(authStateProvider);
+  return SupabaseService.instance.currentUser != null;
+});
+
+/// True when a sign-up "succeeded" for an address that already has an account.
+///
+/// With email confirmation on, Supabase will not say an address is taken (that
+/// would let anyone probe for accounts). It answers with a placeholder user
+/// that has no session and an EMPTY identity list, and sends no email. Taken at
+/// face value that reads as "check your inbox" for a message that never comes.
+/// A genuinely new sign-up carries one identity; a null list is an older server
+/// shape we can't judge, so it is treated as new.
+@visibleForTesting
+bool signUpHitExistingAccount(User? user) {
+  final identities = user?.identities;
+  return identities != null && identities.isEmpty;
+}
 
 class AuthScreen extends ConsumerStatefulWidget {
   const AuthScreen({super.key});
@@ -304,6 +326,13 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
                       ).textTheme.bodySmall?.copyWith(color: Colors.grey[600]),
                     ),
                   ],
+                  const SizedBox(height: 16),
+                  // The one place a tester who can't get in can tell us —
+                  // every other feedback entry point is behind this screen.
+                  TextButton(
+                    onPressed: () => context.push('/feedback'),
+                    child: const Text('Trouble signing in? Tell us'),
+                  ),
                 ],
               ),
             ),
@@ -347,7 +376,14 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
         if (res.session == null) {
           if (mounted) {
             setState(() {
-              _awaitingConfirmationFor = email;
+              if (signUpHitExistingAccount(res.user)) {
+                // No email is coming — sending them to their inbox would
+                // strand them. Flip to sign-in with the address still filled.
+                _isSignUp = false;
+                _error = 'That email already has an account — sign in instead.';
+              } else {
+                _awaitingConfirmationFor = email;
+              }
               _isLoading = false;
             });
           }
@@ -391,7 +427,15 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
           'we sent to $email.';
     }
     if (text.contains('invalid login credentials')) {
-      return 'Wrong email or password.';
+      // The server gives the same answer for a wrong password and for an
+      // address with no account, and a first-time user typing into the
+      // default "Sign In" form is the second case.
+      // There is no password reset in the app yet, so someone who has an
+      // account and forgot the password must not be sent round in a circle
+      // between "create an account" and "that email already has one".
+      return 'Wrong email or password. New to CastCircle? Tap '
+          '“Create an account” below. Forgot your password? Tap '
+          '“Trouble signing in?” and we’ll help.';
     }
     if (text.contains('already registered') ||
         text.contains('already been registered')) {

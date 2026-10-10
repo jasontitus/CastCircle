@@ -5,13 +5,13 @@ import 'package:go_router/go_router.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:uuid/uuid.dart';
 
+import '../../core/invite_text.dart';
 import '../../core/responsive.dart';
 import '../../core/theme/app_theme.dart';
 import '../../data/models/cast_member_model.dart';
 import '../../data/models/script_models.dart';
 import '../../data/services/contact_picker_service.dart';
 import '../../data/services/debug_log_service.dart';
-import '../../data/services/deep_link_service.dart';
 import '../../providers/production_providers.dart';
 import '../../core/toast.dart';
 
@@ -426,16 +426,12 @@ class _BulkCastSetupScreenState extends ConsumerState<BulkCastSetupScreen> {
                 itemBuilder: (context, index) {
                   final charName = actors[index].key;
                   final actorName = actors[index].value;
-                  final deepLink = PendingJoin.buildUri(
-                    code: joinCode,
+                  final inviteText = InviteText.forCharacter(
+                    productionTitle: title,
                     characterName: charName,
+                    joinCode: joinCode,
                     actorName: actorName,
                   );
-                  final inviteText =
-                      'You\'re invited to play $charName in "$title" '
-                      'on CastCircle!\n\n'
-                      'Tap to join: $deepLink\n\n'
-                      'Or open CastCircle and enter code: $joinCode';
 
                   return ListTile(
                     title: Text(actorName),

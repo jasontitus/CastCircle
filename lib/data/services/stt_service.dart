@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'speaker_level.dart';
 import 'stt_channel.dart';
 import 'debug_log_service.dart';
 
@@ -92,17 +93,27 @@ class SttService {
   // The native tap reports mic energy ~12×/s. We smooth it with a
   // 1-pole low-pass for UI and track how long the input has been
   // below the speech threshold for end-of-utterance detection.
-  double _smoothedLevel = 0;
+  final SpeakerLevel _level = SpeakerLevel();
   bool _recordOnlyCapture = false;
 
   DateTime? _silenceStart;
   bool _hasSpeechInUtterance = false;
 
-  /// Mic input below this (smoothed RMS, 0..1) counts as silence.
-  static const double silenceThreshold = 0.02;
+  /// Mic input below this (smoothed RMS, 0..1) counts as silence — until the
+  /// recognizer has heard this actor, after which [silenceLevel] may be
+  /// lower. Compare against [silenceLevel], not this.
+  static const double silenceThreshold = SpeakerLevel.ceiling;
+
+  /// The level below which the mic counts as silent for the current
+  /// utterance: [silenceThreshold], lowered for a quiet speaker.
+  double get silenceLevel => _level.silenceLevel;
+
+  /// The recognizer (or the live matcher on Android) produced words for the
+  /// current utterance. See [SpeakerLevel.speechRecognized].
+  void noteSpeechRecognized() => _level.speechRecognized();
 
   /// Smoothed mic input level (0..1) for UI animation.
-  double get inputLevel => _smoothedLevel;
+  double get inputLevel => _level.smoothed;
 
   /// Called with the smoothed input level (0..1) on every level event.
   void Function(double level)? onLevel;
@@ -124,13 +135,12 @@ class SttService {
   void Function(Duration silence)? onSilence;
 
   void _handleLevel(double level) {
-    // 1-pole low-pass: responsive but non-strobing for UI
-    _smoothedLevel = 0.7 * _smoothedLevel + 0.3 * level;
-    onLevel?.call(_smoothedLevel);
+    final smoothed = _level.add(level);
+    onLevel?.call(smoothed);
 
     if (!_isListening) return;
 
-    if (_smoothedLevel >= silenceThreshold) {
+    if (!_level.isQuiet) {
       _hasSpeechInUtterance = true;
       _silenceStart = null;
       onSilence?.call(Duration.zero);
@@ -189,7 +199,7 @@ class SttService {
     _lastPartial = '';
     _silenceStart = null;
     _hasSpeechInUtterance = false;
-    _smoothedLevel = 0;
+    _level.reset();
     _sttChannel.onLevel = _handleLevel;
 
     await _startAppleSession();
@@ -208,6 +218,7 @@ class SttService {
       onResult: (text, isFinal) {
         if (gen != _sessionGen) return;
         _lastPartial = text;
+        if (text.trim().isNotEmpty) _level.speechRecognized();
         _onResult?.call(mergeTranscripts(_carriedTranscript, text));
       },
       onDone: () {
@@ -266,7 +277,7 @@ class SttService {
     _lastPartial = '';
     _silenceStart = null;
     _hasSpeechInUtterance = false;
-    _smoothedLevel = 0;
+    _level.reset();
     onSilence = null;
     onLevel = null;
     _sttChannel.onLevel = null;
@@ -439,7 +450,7 @@ class SttService {
     _isListening = true;
     _hasSpeechInUtterance = false;
     _silenceStart = null;
-    _smoothedLevel = 0;
+    _level.reset();
     _sttChannel.onLevel = _handleLevel;
 
     final ok = await startRecording(path);
@@ -494,7 +505,7 @@ class SttService {
       _hasSpeechInUtterance = false;
       _currentLevelSessionId = null;
       _silenceStart = null;
-      _smoothedLevel = 0;
+      _level.reset();
       onSilence = null;
       onLevel = null;
       _sttChannel.onLevel = null;

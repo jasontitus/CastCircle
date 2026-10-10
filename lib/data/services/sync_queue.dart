@@ -453,7 +453,6 @@ class SyncQueue {
     _persistenceRetryTimer = null;
   }
 
-
   /// Sign-out teardown: stop processing, drop callbacks, and reset per-run
   /// state. Queued jobs are account-namespaced and stay durable — signing
   /// out must pause unsynced work, never silently purge it.
@@ -461,6 +460,25 @@ class SyncQueue {
     stop();
     onUploaded = null;
     onGaveUp = null;
+  }
+
+  /// Forget every queued upload for [productionIds]: those productions no
+  /// longer exist anywhere, so their takes have nowhere to go. Without this
+  /// a queued row outlives its production and is retried under whoever
+  /// signs in next.
+  Future<void> discardProductions(Set<String> productionIds) async {
+    if (productionIds.isEmpty) return;
+    bool discarded(SyncJob job) => productionIds.contains(job.productionId);
+    final keys = {
+      for (final job in _pending.where(discarded)) job.queueKey,
+      for (final job in _failed.where(discarded)) job.queueKey,
+    };
+    _pending.removeWhere(discarded);
+    _failed.removeWhere(discarded);
+    for (final key in keys) {
+      _queueDelete(key);
+    }
+    await _drainPersistence();
   }
 
   void enqueue({
@@ -617,7 +635,8 @@ class SyncQueue {
           await _drainPersistence();
           _dlog.log(
             LogCategory.network,
-            'SyncQueue: settled line=${job.lineId} → ${job.remoteUrl}',
+            // No URL: its path carries the character name.
+            'SyncQueue: settled line=${job.lineId}',
           );
           continue;
         }

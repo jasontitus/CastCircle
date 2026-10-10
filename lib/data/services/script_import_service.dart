@@ -459,7 +459,9 @@ class ScriptImportService {
         'PDF OCR (PaddleOCR): ${paddleResult.pageCount} pages, '
         '${paddleResult.failedPages} failed, '
         'stripped $strippedMargin margin notes + $strippedFurniture running '
-        'header/footer lines ${furniture.isEmpty ? '' : furniture.toList()}',
+        // Count only: the lines themselves are the play's title and
+        // licensee text.
+        'header/footer lines (${furniture.length} distinct)',
       );
     } else if (completedVisionOcr != null || Platform.isMacOS) {
       VisionPdfResult? pdfResult = completedVisionOcr;

@@ -9,6 +9,7 @@ import 'package:flutter_riverpod/legacy.dart';
 import 'package:go_router/go_router.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'core/theme/app_theme.dart';
+import 'core/toast.dart';
 import 'data/services/debug_log_service.dart';
 import 'data/services/deep_link_service.dart';
 import 'data/services/supabase_service.dart';
@@ -22,6 +23,7 @@ import 'features/script_editor/character_manager_screen.dart';
 import 'features/script_editor/scene_editor_screen.dart';
 import 'features/cast_manager/cast_manager_screen.dart';
 import 'features/cast_manager/voice_config_screen.dart';
+import 'features/feedback/feedback_screen.dart';
 import 'features/join/join_production_screen.dart';
 import 'features/recording_studio/recording_character_screen.dart';
 import 'features/recording_studio/recording_studio_screen.dart';
@@ -31,6 +33,8 @@ import 'features/rehearsal/rehearsal_screen.dart';
 import 'features/onboarding/model_setup_screen.dart';
 import 'features/onboarding/welcome_screen.dart';
 import 'features/settings/ai_models_screen.dart';
+import 'features/settings/account_deletion_flow.dart';
+import 'features/settings/delete_account_screen.dart';
 import 'features/settings/settings_screen.dart';
 import 'features/settings/kokoro_debug_screen.dart';
 import 'features/settings/debug_log_screen.dart';
@@ -75,8 +79,14 @@ const _screenNames = {
   '/ai-models': 'AI Models',
   '/setup-models': 'AI Setup',
   '/debug-log': 'Debug Log',
+  '/feedback': 'Send Feedback',
+  '/delete-account': 'Delete Account',
   '/kokoro-debug': 'Kokoro Debug',
 };
+
+/// Routes reachable before the auth gate is passed.
+@visibleForTesting
+bool isOpenRoute(String path) => path == '/feedback';
 
 GoRouter _buildRouter(Ref ref) => GoRouter(
   initialLocation: '/',
@@ -84,6 +94,10 @@ GoRouter _buildRouter(Ref ref) => GoRouter(
   redirect: (context, state) {
     final authed = ref.read(authGatePassedProvider);
     final onAuth = state.uri.toString() == '/auth';
+    // Someone who can't get past sign-in is exactly who needs to be able to
+    // say so: feedback sits outside the gate. The developer log screen does
+    // not — the feedback form shows the attached log itself.
+    if (!authed && isOpenRoute(state.uri.path)) return null;
     if (!authed && !onAuth) return '/auth';
     if (authed && onAuth) return '/';
     return null;
@@ -199,6 +213,16 @@ GoRouter _buildRouter(Ref ref) => GoRouter(
       path: '/debug-log',
       builder: (context, state) => const DebugLogScreen(),
     ),
+    GoRoute(
+      name: '/feedback',
+      path: '/feedback',
+      builder: (context, state) => const FeedbackScreen(),
+    ),
+    GoRoute(
+      name: '/delete-account',
+      path: '/delete-account',
+      builder: (context, state) => const DeleteAccountScreen(),
+    ),
   ],
 );
 
@@ -242,7 +266,37 @@ class _CastCircleAppState extends ConsumerState<CastCircleApp> {
     _authSub = supabase.authStateChanges.listen((state) {
       unawaited(_applyAccountIdentity(state.session?.user.id));
     });
+    await _settlePendingAccountDeletion();
+    if (!mounted) return;
     await _applyAccountIdentity(supabase.currentUser?.id);
+  }
+
+  /// If an account deletion was started on this device and never seen to
+  /// finish (the app was closed, the server stopped answering), find out now
+  /// and finish clearing the device. See [resumeInterruptedAccountDeletion].
+  Future<void> _settlePendingAccountDeletion() async {
+    final InterruptedDeletion outcome;
+    try {
+      outcome = await resumeInterruptedAccountDeletion(
+        ProviderScope.containerOf(context, listen: false),
+      );
+    } catch (e, stack) {
+      DebugLogService.instance.logError(
+        LogCategory.error,
+        'Settling a pending account deletion failed',
+        e,
+        stack,
+      );
+      return;
+    }
+    if (outcome != InterruptedDeletion.finalized || !mounted) return;
+    rootScaffoldMessengerKey.currentState?.showAutoToast(
+      const SnackBar(
+        content: Text('Your account was deleted.'),
+        duration: Duration(seconds: 6),
+      ),
+    );
+    ref.read(_routerProvider).go('/auth');
   }
 
   Future<void> _applyAccountIdentity(String? userId) async {

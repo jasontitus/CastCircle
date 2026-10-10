@@ -256,12 +256,8 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
     _dlog.log(LogCategory.rehearsal, 'Rehearsal starting');
     _dlog.startMemoryMonitoring();
 
-    final character = ref.read(rehearsalCharacterProvider) ?? 'unknown';
     final rehearsalMode = ref.read(rehearsalModeProvider);
-    AnalyticsService.instance.logRehearsalStarted(
-      character: character,
-      mode: rehearsalMode.name,
-    );
+    AnalyticsService.instance.logRehearsalStarted(mode: rehearsalMode.name);
 
     // Keep screen on during rehearsal
     WakelockPlus.enable();
@@ -2596,7 +2592,7 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
         return;
       }
       _micLevel.value = level;
-      if (level >= SttService.silenceThreshold) {
+      if (level >= _stt.silenceLevel) {
         _resetSilenceTimer(line, generation);
       }
     };
@@ -2662,6 +2658,9 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
     // Reset silence timer on each new result
     _resetSilenceTimer(line, generation);
     _lastRecognizedRaw = recognized;
+    // Words mean the mic is hearing this actor: from here "quiet" is judged
+    // against their own level, not a fixed one (see SpeakerLevel).
+    if (recognized.trim().isNotEmpty) _stt.noteSpeechRecognized();
 
     // Apply vocabulary correction before scoring
     final corrected = production != null
@@ -2823,7 +2822,7 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
     if (ref.read(rehearsalStateProvider) != RehearsalState.listeningForMe) {
       return;
     }
-    if (_stt.inputLevel >= SttService.silenceThreshold) {
+    if (_stt.inputLevel >= _stt.silenceLevel) {
       _quietStreak = 0;
       _matchConfirmTimer?.cancel();
       _matchConfirmTimer = Timer(const Duration(milliseconds: 300), () {
@@ -2938,7 +2937,7 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
       final pastCeiling =
           started != null &&
           DateTime.now().difference(started) > _listenMaxWait;
-      if (!pastCeiling && _stt.inputLevel >= SttService.silenceThreshold) {
+      if (!pastCeiling && _stt.inputLevel >= _stt.silenceLevel) {
         _silenceTimer = Timer(const Duration(milliseconds: 500), () {
           if (_isCurrentLineSession(generation)) {
             _resetSilenceTimer(line, generation);
@@ -3327,7 +3326,7 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
         return;
       }
       _micLevel.value = level;
-      if (level >= SttService.silenceThreshold) {
+      if (level >= _stt.silenceLevel) {
         _resetSilenceTimer(line, generation);
       }
     };

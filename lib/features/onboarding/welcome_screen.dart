@@ -286,8 +286,12 @@ class _WelcomeScreenState extends ConsumerState<WelcomeScreen> {
           ),
         ),
         const SizedBox(height: 8),
+        // Said here, once, before they need it: a beta tester who hits a
+        // problem later should already know there is somewhere to say so.
         Text(
-          'You can reopen this from the ⓘ button any time.',
+          'This is a beta — if something goes wrong, tap the feedback '
+          'button on the home screen. You can reopen this guide from the '
+          'ⓘ button any time.',
           style: theme.textTheme.bodySmall?.copyWith(
             color: theme.colorScheme.onSurface.withValues(alpha: 0.55),
           ),

@@ -25,15 +25,12 @@ class AnalyticsService {
     );
   }
 
-  void logRehearsalStarted({
-    required String character,
-    required String mode,
-    int? sceneCount,
-  }) {
+  // No character name on any event: it comes from the user's script, and
+  // the privacy policy says script content is not sent to analytics.
+  void logRehearsalStarted({required String mode, int? sceneCount}) {
     _analytics?.logEvent(
       name: 'rehearsal_started',
       parameters: {
-        'character': character,
         'mode': mode,
         if (sceneCount != null) 'scene_count': sceneCount,
       },
@@ -52,6 +49,21 @@ class AnalyticsService {
   /// walkthrough's call to action actually lands.
   void logDemoOpened() {
     _analytics?.logEvent(name: 'demo_production_opened');
+  }
+
+  /// Feedback left the form. [channel] is how: `in_app`, `email` or `share`
+  /// — a rising share of the fallbacks means the in-app send is failing.
+  void logFeedbackSent({required String kind, required String channel}) {
+    _analytics?.logEvent(
+      name: 'feedback_sent',
+      parameters: {'kind': kind, 'channel': channel},
+    );
+  }
+
+  /// An account was deleted from Settings. No parameters: the event must
+  /// not identify who.
+  void logAccountDeleted() {
+    _analytics?.logEvent(name: 'account_deleted');
   }
 
   void logModelDownloaded({required String modelId}) {
@@ -78,18 +90,15 @@ class AnalyticsService {
     );
   }
 
-  void logVoiceConfigured({required String character, required String voice}) {
+  void logVoiceConfigured({required String voice}) {
     _analytics?.logEvent(
       name: 'voice_configured',
-      parameters: {'character': character, 'voice': voice},
+      parameters: {'voice': voice},
     );
   }
 
-  void logRecordingCreated({required String character}) {
-    _analytics?.logEvent(
-      name: 'recording_created',
-      parameters: {'character': character},
-    );
+  void logRecordingCreated() {
+    _analytics?.logEvent(name: 'recording_created');
   }
 
   void logCloudSynced({required String direction}) {
