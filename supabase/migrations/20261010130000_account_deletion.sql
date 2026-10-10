@@ -170,22 +170,23 @@ begin
   end if;
 
   if exists (select 1 from auth.users u where u.id = caller) then
-    -- Same order as delete_production (production rows, then the table), so
-    -- the two cannot deadlock against each other.
+    -- Hold the caller's productions for the rest of the transaction.
     perform 1 from public.productions p
       where p.organizer_id = caller
       for update;
-    -- Wait for in-flight uploads and block new ones until the memberships
-    -- that authorize them are gone, so the list below covers every object
-    -- committed by then. (An upload the Storage service authorized earlier
-    -- and writes later can still slip past — docs/RELEASING.md has a sweep
-    -- for objects whose production is gone.) Only a call that goes on to
-    -- delete the account gets here, so it is not a lock anyone can hold in
-    -- a loop the way a refusing call would be.
-    lock table storage.objects in share row exclusive mode;
+    -- Deliberately NO `lock table storage.objects` here, unlike
+    -- delete_production. That lock stalls every upload in the project while
+    -- it is held, and this function can be made to fail after taking it (a
+    -- second session creating a production makes the final delete hit its
+    -- foreign key), so any signed-up account could hold it in a loop. The
+    -- cost of not locking: an upload that commits between the list below
+    -- and the membership deletes is on nobody's list. docs/RELEASING.md has
+    -- the sweep that finds those (and the Storage service could let one
+    -- through even with the lock).
 
-    -- clock_timestamp(), not now(): later than the lock, so later than the
-    -- creation of every object listed (see is_deleted_account_object).
+    -- clock_timestamp(), not now(): the moment of listing, so not earlier
+    -- than the creation of any object listed (see
+    -- is_deleted_account_object).
     insert into public.deleted_account_objects
       (user_id, object_name, created_at)
     select caller, object_name, clock_timestamp()

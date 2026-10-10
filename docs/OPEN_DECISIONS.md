@@ -234,4 +234,15 @@ with them.
 - **The developer log screen's crash-test menu ships in release builds**
   (Settings → Debug Log). It is behind sign-in again as of 2026-10-10, but
   any tester can still trigger a test crash.
+- **The guest-feedback cap is one global bucket** (applied to production
+  2026-10-10). Anyone with the app's public key can use it up — 30 rows an
+  hour, in one request — and keep real guests on the email fallback for as
+  long as they keep it up. It bounds storage, not abuse. The stronger
+  version is a per-sender sub-cap keyed on the gateway's client-IP header,
+  which means storing a hash of the address with each guest row: a privacy
+  trade and a second migration, so it is yours to call.
+- **`delete_production` takes a table lock on `storage.objects`** that
+  stalls every upload while held. An organizer can create and delete
+  productions in a loop to hold it most of the time. The new account
+  deletion deliberately does not take that lock (see its migration).
 

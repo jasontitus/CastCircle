@@ -331,9 +331,15 @@ list — as can audio left by production deletions before this release
 select o.name, o.owner_id, o.created_at
 from storage.objects o
 where o.bucket_id = 'recordings'
-  and not exists (select 1 from public.productions p
-                  where p.id = public.recording_object_production(o.name));
+  and (not exists (select 1 from public.productions p
+                   where p.id = public.recording_object_production(o.name))
+       or not exists (select 1 from auth.users u
+                      where u.id::text = o.owner_id::text));
 ```
+
+(Account deletion does not lock uploads out while it runs — a lock there
+could be held in a loop by any account to stall everyone's uploads — so
+this sweep, not the lock, is what catches a recording that lands mid-way.)
 
 A deletion that the device never saw finish is settled at the next launch
 (`resumeInterruptedAccountDeletion`): it asks the server whether the account
