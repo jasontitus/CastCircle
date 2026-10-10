@@ -40,9 +40,14 @@ begin;
 
 -- Files that outlived the account they belonged to. No foreign key to
 -- auth.users: the whole point is to survive that row.
+-- A row names one stored object by its storage id and the owner it had when
+-- listed, not just by path: the entry is a licence to remove THAT object,
+-- and must not carry over to whatever is stored under the same path later.
 create table if not exists public.deleted_account_objects (
   user_id uuid not null,
   object_name text not null,
+  object_id uuid not null,
+  object_owner text,
   created_at timestamptz not null default now(),
   primary key (user_id, object_name)
 );
@@ -61,14 +66,13 @@ create table if not exists public.deleted_accounts (
 alter table public.deleted_accounts enable row level security;
 revoke all on table public.deleted_accounts from anon, authenticated;
 
--- True when the object is on the caller's own post-deletion list. The
--- auth.uid() comparison stops it being used to probe someone else's list.
--- The created_at comparison ties the entry to the object that existed when
--- the account was deleted: if that object is removed and someone later
--- stores a new one under the same name, the old entry is no claim on it.
+-- True when this exact object is on the caller's own post-deletion list:
+-- same storage id, and still owned by whoever owned it when it was listed
+-- (an overwrite keeps the id but changes the owner). The auth.uid()
+-- comparison stops it being used to probe someone else's list.
 create or replace function public.is_deleted_account_object(
-  p_object_name text,
-  p_object_created_at timestamptz,
+  p_object_id uuid,
+  p_object_owner text,
   p_user_id uuid
 )
 returns boolean
@@ -81,8 +85,8 @@ as $$
     select 1 from public.deleted_account_objects pending
     where p_user_id = auth.uid()
       and pending.user_id = p_user_id
-      and pending.object_name = p_object_name
-      and p_object_created_at <= pending.created_at
+      and pending.object_id = p_object_id
+      and pending.object_owner is not distinct from p_object_owner
   );
 $$;
 
@@ -106,7 +110,7 @@ create policy "Members read recording objects"
         public.recording_object_production(name), auth.uid())
       or public.is_production_organizer(
         public.recording_object_production(name), auth.uid())
-      or public.is_deleted_account_object(name, created_at, auth.uid())
+      or public.is_deleted_account_object(id, owner_id::text, auth.uid())
     )
   );
 
@@ -121,7 +125,7 @@ create policy "Owners delete recording objects"
       or public.is_production_organizer(
         public.recording_object_production(name), auth.uid())
       or public.is_recording_cleanup_request(name, auth.uid())
-      or public.is_deleted_account_object(name, created_at, auth.uid())
+      or public.is_deleted_account_object(id, owner_id::text, auth.uid())
     )
   );
 
@@ -133,13 +137,13 @@ create policy "Owners delete recording objects"
 -- take someone else has since stored under that name. Internal: no role may
 -- call it.
 create or replace function public.account_deletion_objects(p_user_id uuid)
-returns setof text
+returns table (object_id uuid, object_name text, object_owner text)
 language sql
 stable
 security definer
 set search_path = ''
 as $$
-  select object.name
+  select object.id, object.name, object.owner_id::text
   from storage.objects object
   where object.bucket_id = 'recordings'
     and (
@@ -212,9 +216,10 @@ begin
     on conflict (user_id) do nothing;
 
     insert into public.deleted_account_objects
-      (user_id, object_name, created_at)
-    select caller, object_name, listed_at
-    from public.account_deletion_objects(caller) as object_name
+      (user_id, object_name, object_id, object_owner, created_at)
+    select caller, listed.object_name, listed.object_id, listed.object_owner,
+           listed_at
+    from public.account_deletion_objects(caller) as listed
     on conflict (user_id, object_name) do nothing;
 
     -- Before the productions go: the archive has no foreign key, and holds
@@ -268,29 +273,37 @@ begin
   -- committed too late for delete_my_account's list — the caller's own
   -- uploads, or anything under a production that was deleted with the
   -- account. Only objects created by then (plus a few seconds for a
-  -- transaction that was already open): a production id can be re-created
-  -- by someone else later, and what THEY store is not this account's.
+  -- transaction that was already open), and never under a production id
+  -- that exists again: an id can be re-created by someone else, and what
+  -- THEY store is not this account's.
   insert into public.deleted_account_objects
-    (user_id, object_name, created_at)
-  select caller, object.name, greatest(gone.deleted_at, object.created_at)
+    (user_id, object_name, object_id, object_owner, created_at)
+  select caller, object.name, object.id, object.owner_id::text,
+         gone.deleted_at
   from public.deleted_accounts gone
   join storage.objects object on object.bucket_id = 'recordings'
   where gone.user_id = caller
     and object.created_at <= gone.deleted_at + interval '10 seconds'
     and (
       object.owner_id::text = caller::text
-      or public.recording_object_production(object.name)
-           = any (gone.production_ids)
+      or (
+        public.recording_object_production(object.name)
+          = any (gone.production_ids)
+        and not exists (
+          select 1 from public.productions p
+          where p.id = public.recording_object_production(object.name)
+        )
+      )
     )
   on conflict (user_id, object_name) do nothing;
 
+  -- Forget an entry once ITS object is gone (by id — something else may sit
+  -- at that path by now).
   delete from public.deleted_account_objects pending
   where pending.user_id = caller
     and not exists (
       select 1 from storage.objects object
-      where object.bucket_id = 'recordings'
-        and object.name = pending.object_name
-        and object.created_at <= pending.created_at
+      where object.id = pending.object_id
     );
 
   -- Nothing left, and the window for stragglers is long past: forget that
@@ -315,13 +328,13 @@ $$;
 revoke all on function public.account_deletion_objects(uuid)
   from public, anon, authenticated;
 revoke all on function public.is_deleted_account_object(
-  text, timestamptz, uuid
+  uuid, text, uuid
 ) from public, anon;
 revoke all on function public.delete_my_account() from public, anon;
 revoke all on function public.complete_account_deletion() from public, anon;
 -- Policies run as the querying role, so it needs EXECUTE on the helper.
 grant execute on function public.is_deleted_account_object(
-  text, timestamptz, uuid
+  uuid, text, uuid
 ) to authenticated;
 grant execute on function public.delete_my_account() to authenticated;
 grant execute on function public.complete_account_deletion() to authenticated;
