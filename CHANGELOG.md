@@ -9,6 +9,50 @@ are described in detail; older history is condensed from commit notes.
 
 ---
 
+## Unreleased (after build 170)
+
+Found from a field session on build 170 (log and takes pulled from the phone;
+the take replayed through Apple's recognizer on a Mac):
+- **A long speech said in full ended at a 5% match and waited out the
+  timeout.** Apple's recognizer can start its text over inside a session,
+  with no final result and no error: after "believe none of us" its next
+  partial held one word. The line was scored against whatever the recognizer
+  currently showed. The transcript is now kept in segments (`LineTranscript`)
+  and a fresh start no longer discards what was heard; a revision or a
+  retracted guess is still honoured. Tests drive the real channel path with
+  the words of the take. Not yet run on a device.
+- **"Ha, ha! Are you honest?" timed out at 60% on every attempt.** Scoring
+  compared word for word, and the recognizer may write "ha ha" as "haha".
+  Words are now joined or split to the script's own words before scoring.
+  (What the recognizer wrote for that take is inferred from the score, not
+  observed.)
+- The log now records, as counts only, when the recognizer ends a session or
+  starts its text over mid-line.
+
+Generated voice:
+- **A semicolon got a pause of a second or more.** A line is spoken as
+  several clips, a semicolon was treated as a place to cut, and every clip
+  has ~0.3 s of quiet before the voice and ~0.7 s after. A semicolon no
+  longer cuts a line, and where a line does have to be cut the quiet at the
+  join is trimmed to the pause the voice itself makes there (~0.4 s at a
+  comma or semicolon, ~0.65 s at a full stop). Measured on two clips
+  generated on the phone: 1.05 s at the join before, 0.38 s after. Not yet
+  heard on a device.
+
+Demo script (audited word for word against Gutenberg #1524, compared with
+Folger and MIT: no wrong, missing or misattributed words):
+- Ophelia's "longed long to re-deliver" was spoken "ray deliver": the
+  pronunciation dictionary has "re" only as the musical note. The demo now
+  uses Folger's spelling, "redeliver".
+- Gutenberg's direction markup no longer shows: `[_Exit._]` is `[Exit.]`, and
+  directions inside a speech (`[_To Ophelia._]`, `[_Aside._]`) are
+  parenthesised, which the importer treats as directions.
+- `BARNARDO` cue was missing its full stop.
+- These are made by `scripts/make-demo-script.py`; a test fails if the
+  bundled file is not what the script generates.
+- Someone who already loaded the demo keeps the old text until they load it
+  again.
+
 ## 0.1.1+170 — 2026-10-10 (TestFlight)
 
 Found from a field session on build 169 (log, recorded takes and generated

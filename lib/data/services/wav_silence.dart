@@ -1,7 +1,7 @@
 import 'dart:io';
 import 'dart:typed_data';
 
-/// Prepends silence to a PCM WAV file.
+/// Adds or removes silence at the ends of a PCM WAV file.
 ///
 /// Why this exists: on Android the first line of a rehearsal lost its opening
 /// syllable. The audio output is asleep when playback starts — audio focus is
@@ -107,6 +107,133 @@ class WavSilence {
     } catch (_) {
       return source;
     }
+  }
+
+  /// Write [source] to [destination] with the quiet before the voice cut to
+  /// at most [lead] and the quiet after it to at most [trail]. A null side
+  /// is left as it is.
+  ///
+  /// Why this exists: a long line is spoken as several clips, and every clip
+  /// comes with ~0.3 s of quiet in front and ~0.7 s behind. Played back to
+  /// back that is a pause of a second or more at every join, where the same
+  /// voice pauses ~0.4 s at a semicolon and ~0.65 s at a full stop inside
+  /// one clip (measured on clips generated on a phone, 2026-10-10).
+  ///
+  /// Returns the path written, or [source] unchanged when the file isn't
+  /// 16-bit PCM, holds no voice at all, needs no trimming, or anything goes
+  /// wrong.
+  static Future<String> trimQuiet(
+    String source,
+    String destination, {
+    Duration? lead,
+    Duration? trail,
+  }) async {
+    try {
+      final bytes = await File(source).readAsBytes();
+      final info = _parse(bytes);
+      if (info == null) return source;
+      final frameSize = _frameSize(bytes, info);
+      final channels = _channels(bytes);
+      if (channels == 0 || frameSize != channels * 2) return source;
+
+      final frames = info.dataLength ~/ frameSize;
+      final frameRate = info.byteRate ~/ frameSize;
+      final window = frameRate ~/ 100; // 10 ms
+      if (window == 0 || frames < window) return source;
+
+      // Loudness of each 10 ms window.
+      final samples = ByteData.sublistView(
+        bytes,
+        info.dataStart,
+        info.dataStart + frames * frameSize,
+      );
+      final windows = frames ~/ window;
+      final level = Float64List(windows);
+      var loudest = 0.0;
+      for (var w = 0; w < windows; w++) {
+        var sum = 0.0;
+        final from = w * window * channels;
+        final count = window * channels;
+        for (var i = 0; i < count; i++) {
+          final v = samples.getInt16((from + i) * 2, Endian.little) / 32768.0;
+          sum += v * v;
+        }
+        level[w] = sum / count;
+        if (level[w] > loudest) loudest = level[w];
+      }
+      // Quiet = under 5% of the clip's loudest window, and never under
+      // -40 dBFS (squared here, as the levels are).
+      final quiet = loudest * 0.0025 > 0.0001 ? loudest * 0.0025 : 0.0001;
+      var first = 0;
+      while (first < windows && level[first] < quiet) {
+        first++;
+      }
+      if (first == windows) return source; // no voice in it
+      var last = windows - 1;
+      while (level[last] < quiet) {
+        last--;
+      }
+
+      var keepFrom = 0;
+      if (lead != null) {
+        final allowed = frameRate * lead.inMilliseconds ~/ 1000;
+        final start = first * window - allowed;
+        if (start > 0) keepFrom = start;
+      }
+      var keepTo = frames;
+      if (trail != null) {
+        final allowed = frameRate * trail.inMilliseconds ~/ 1000;
+        final end = (last + 1) * window + allowed;
+        if (end < frames) keepTo = end;
+      }
+      if (keepFrom == 0 && keepTo == frames) return source;
+
+      final kept = (keepTo - keepFrom) * frameSize;
+      final out = BytesBuilder()
+        ..add(bytes.sublist(0, info.dataStart))
+        ..add(
+          bytes.sublist(
+            info.dataStart + keepFrom * frameSize,
+            info.dataStart + keepTo * frameSize,
+          ),
+        );
+      final result = out.toBytes();
+      final view = ByteData.sublistView(result);
+      view.setUint32(4, result.length - 8, Endian.little); // RIFF size
+      view.setUint32(info.dataStart - 4, kept, Endian.little); // data size
+
+      await File(destination).writeAsBytes(result, flush: true);
+      return destination;
+    } catch (_) {
+      return source;
+    }
+  }
+
+  /// How long the voice should stop where one clip of a line hands over to
+  /// the next, judged by how the first clip's text ends: the pauses the
+  /// voice itself makes inside a clip.
+  static Duration pauseAfter(String chunkText) {
+    final text = chunkText.trimRight();
+    if (text.isEmpty) return const Duration(milliseconds: 120);
+    final end = text[text.length - 1];
+    if ('.!?'.contains(end)) return const Duration(milliseconds: 650);
+    if (',;:—–-'.contains(end)) return const Duration(milliseconds: 380);
+    return const Duration(milliseconds: 120); // cut between two words
+  }
+
+  /// Quiet left in front of a clip that continues a line.
+  static const joinLead = Duration(milliseconds: 60);
+
+  static int _channels(Uint8List bytes) {
+    final data = ByteData.sublistView(bytes);
+    var offset = 12;
+    while (offset + 8 <= bytes.length) {
+      final id = String.fromCharCodes(bytes.sublist(offset, offset + 4));
+      final size = data.getUint32(offset + 4, Endian.little);
+      if (id == 'fmt ') return data.getUint16(offset + 10, Endian.little);
+      offset = offset + 8 + size + (size.isOdd ? 1 : 0);
+    }
+    return 0;
   }
 
   /// Bytes per sample frame (channels x bits/8), read back out of the header.

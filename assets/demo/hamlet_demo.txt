@@ -61,7 +61,7 @@ O, farewell, honest soldier, who hath reliev’d you?
 FRANCISCO.
 Barnardo has my place. Give you good-night.
 
-[_Exit._]
+[Exit.]
 
 MARCELLUS.
 Holla, Barnardo!
@@ -127,7 +127,7 @@ Looks it not like the King? Mark it, Horatio.
 HORATIO.
 Most like. It harrows me with fear and wonder.
 
-BARNARDO
+BARNARDO.
 It would be spoke to.
 
 MARCELLUS.
@@ -148,7 +148,7 @@ See, it stalks away.
 HORATIO.
 Stay! speak, speak! I charge thee speak!
 
-[_Exit Ghost._]
+[Exit Ghost.]
 
 MARCELLUS.
 ’Tis gone, and will not answer.
@@ -265,7 +265,7 @@ Extorted treasure in the womb of earth,
 For which, they say, you spirits oft walk in death,
 Speak of it. Stay, and speak!
 
-[_The cock crows._]
+[The cock crows.]
 
 Stop it, Marcellus!
 
@@ -281,7 +281,7 @@ BARNARDO.
 HORATIO.
 ’Tis here!
 
-[_Exit Ghost._]
+[Exit Ghost.]
 
 MARCELLUS.
 ’Tis gone!
@@ -329,7 +329,7 @@ MARCELLUS.
 Let’s do’t, I pray, and I this morning know
 Where we shall find him most conveniently.
 
-[_Exeunt._]
+[Exeunt.]
 
 
 ACT III
@@ -393,7 +393,7 @@ And drive his purpose on to these delights.
 ROSENCRANTZ.
 We shall, my lord.
 
-[_Exeunt Rosencrantz and Guildenstern._]
+[Exeunt Rosencrantz and Guildenstern.]
 
 KING.
 Sweet Gertrude, leave us too,
@@ -418,11 +418,11 @@ To both your honours.
 OPHELIA.
 Madam, I wish it may.
 
-[_Exit Queen._]
+[Exit Queen.]
 
 POLONIUS.
 Ophelia, walk you here.—Gracious, so please you,
-We will bestow ourselves.—[_To Ophelia._] Read on this book,
+We will bestow ourselves.—(To Ophelia.) Read on this book,
 That show of such an exercise may colour
 Your loneliness.—We are oft to blame in this,
 ’Tis too much prov’d, that with devotion’s visage
@@ -430,7 +430,7 @@ And pious action we do sugar o’er
 The devil himself.
 
 KING.
-[_Aside._] O ’tis too true!
+(Aside.) O ’tis too true!
 How smart a lash that speech doth give my conscience!
 The harlot’s cheek, beautied with plastering art,
 Is not more ugly to the thing that helps it
@@ -440,7 +440,7 @@ O heavy burden!
 POLONIUS.
 I hear him coming. Let’s withdraw, my lord.
 
-[_Exeunt King and Polonius._]
+[Exeunt King and Polonius.]
 
 Enter Hamlet.
 
@@ -490,7 +490,7 @@ I humbly thank you; well, well, well.
 
 OPHELIA.
 My lord, I have remembrances of yours
-That I have longed long to re-deliver.
+That I have longed long to redeliver.
 I pray you, now receive them.
 
 HAMLET.
@@ -578,7 +578,7 @@ ignorance. Go to, I’ll no more on’t, it hath made me mad. I say, we
 will have no more marriages. Those that are married already, all but
 one, shall live; the rest shall keep as they are. To a nunnery, go.
 
-[_Exit._]
+[Exit.]
 
 OPHELIA.
 O, what a noble mind is here o’erthrown!

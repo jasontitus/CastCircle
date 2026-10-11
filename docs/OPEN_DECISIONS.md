@@ -246,3 +246,47 @@ with them.
   productions in a loop to hold it most of the time. The new account
   deletion deliberately does not take that lock (see its migration).
 
+---
+
+## 5. Found while fixing the demo (2026-10-10), not fixed
+
+### 5a. "re-" words are spoken "ray" in every script, not only the demo
+
+The iOS pronunciation dictionary knows a hyphenated word only if the whole
+hyphenated form is listed ("re-enter" is; "re-deliver" is not). Otherwise it
+speaks the parts, and "re" on its own is the musical note. The demo was fixed
+by spelling ("redeliver"); a user's own script still gets "ray". The fix
+belongs in `ios/Runner/MisakiVendored/English/EnglishG2P.swift`: when a
+hyphenated word is not listed, try it without the hyphen before falling back
+to its parts. Not done because there is no Mac harness for that code and it
+should not be changed blind. Android uses a different voice engine; not
+checked.
+
+### 5b. Ophelia's last speech has spellings the voice may stumble on
+
+"o'erthrown", "Th'expectancy", "Th'observ'd", "unmatch'd", "T'have" are not
+in the pronunciation dictionary, so they go to its guesser. Nobody has
+listened to that speech. If it sounds wrong, the choices are modern spellings
+(Folger prints "observed", "unmatched"; MIT prints "The expectancy",
+"To have") or fixing the guesser. "honour'd" and "compos'd" earlier in the
+scene come out right (checked from clips generated on the phone).
+
+### 5c. Gutenberg direction markup in a user's own import
+
+Importing a Gutenberg play shows `[_Exit._]` with its underscores, and a
+direction inside a speech (`[_Aside._]`) stays in the line's text; the full
+Hamlet has 40 such lines. Not spoken and not scored, only displayed. The demo
+is cleaned by its generator; the importer is unchanged.
+
+### 5d. Loading the demo again detaches its recordings
+
+Each load re-imports the script with new line ids, and recordings are stored
+against line ids. Recordings made in the demo are no longer attached after
+"Try the demo" is used a second time. Read from the code, not run.
+
+### 5e. Three-word lines fail on one misheard word
+
+"Are you fair?" scored 33% and waited out the timeout. With a 70% threshold a
+three-word line fails if a single word is misheard ("fair"/"fare" would be
+67%). Whether short lines should pass on a lower bar is a product choice.
+

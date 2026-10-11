@@ -588,7 +588,13 @@ class TtsService {
   static final _bracketRe = RegExp(r'\[[^\]]*\]');
   static final _unclosedRe = RegExp(r'[(\[][^)\]]*$');
   static final _wsRe = RegExp(r'\s+');
-  static final _sentenceSplitRe = RegExp(r'(?<=[.!?;])\s+');
+  // Not ';'. Every clip carries ~0.3 s of silence before the voice and
+  // ~0.7 s after it, so a chunk boundary is heard as a pause of a second or
+  // more. A semicolon inside a clip is ~0.4 s. Splitting there made
+  // "…more rich; their perfume lost" stop for three times that (field,
+  // build 170; measured from the clips generated on the phone). An over-long
+  // chunk is still split at ,;: further down.
+  static final _sentenceSplitRe = RegExp(r'(?<=[.!?])\s+');
 
   static String stripStageDirections(String text) {
     var t = text.replaceAll(_parenRe, ' '); // (closed)
@@ -960,6 +966,20 @@ class TtsService {
             );
             audioPath = padded;
           }
+        }
+
+        if (chunks.length > 1) {
+          // Each clip's own leading and trailing quiet would otherwise add
+          // up to a second-long pause at every join inside a line.
+          final last = i == chunks.length - 1;
+          final pause = WavSilence.pauseAfter(chunks[i]);
+          audioPath = await WavSilence.trimQuiet(
+            audioPath,
+            // One file per clip: the player may still hold the previous one.
+            p.join(await _tempDir(), 'tts_join_$i.wav'),
+            lead: i == 0 ? null : WavSilence.joinLead,
+            trail: last ? null : pause - WavSilence.joinLead,
+          );
         }
 
         await _audioPlayer.stop();

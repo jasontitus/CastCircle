@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:castcircle/data/models/script_models.dart';
 import 'package:castcircle/data/services/script_import_service.dart';
+import 'package:castcircle/data/services/tts_service.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 /// The demo is the first thing a new user sees, and it ships inside the app —
@@ -99,6 +100,79 @@ void main() {
       );
       expect(c.gender, want, reason: c.name);
     }
+  });
+
+  test('no print markup reaches the screen or the voice', () {
+    // The source is a Gutenberg transcription: directions are written
+    // [_Exit._], and the demo used to show the underscores and print
+    // "[_To Ophelia._]" in the middle of Polonius's line.
+    for (final line in script.lines) {
+      expect(line.text, isNot(contains('_')), reason: line.text);
+      if (line.lineType != LineType.dialogue) continue;
+      final spoken = TtsService.stripStageDirections(line.text);
+      expect(spoken, isNot(contains(RegExp(r'[\[\]()_]'))), reason: line.text);
+      expect(spoken, isNotEmpty, reason: line.text);
+    }
+  });
+
+  test('directions inside a speech are kept as directions, not spoken', () {
+    final aside = script.lines.singleWhere(
+      (l) => l.character.toUpperCase() == 'KING' && l.text.contains('too true'),
+    );
+    expect(TtsService.stripStageDirections(aside.text), startsWith('O ’tis'));
+    final toOphelia = script.lines.singleWhere(
+      (l) => l.text.contains('We will bestow ourselves'),
+    );
+    expect(
+      TtsService.stripStageDirections(toOphelia.text),
+      contains('ourselves.— Read on this book'),
+    );
+  });
+
+  test('words the voice is known to mispronounce are spelled so it does '
+      'not', () {
+    // "re-deliver" was read as "ray deliver": the pronunciation dictionary
+    // has "re" only as the musical note. Folger prints "redeliver".
+    final line = script.lines.singleWhere(
+      (l) => l.text.contains('remembrances of yours'),
+    );
+    expect(line.character.toUpperCase(), 'OPHELIA');
+    expect(line.text, contains('longed long to redeliver.'));
+    final spoken = script.lines.where((l) => l.lineType == LineType.dialogue);
+    for (final l in spoken) {
+      expect(l.text, isNot(contains(RegExp(r'\bre-', caseSensitive: false))));
+    }
+  });
+
+  test('the script is the one that was checked against the editions', () {
+    // 121 lines, 11 parts, word for word against Gutenberg #1524 and
+    // compared with Folger and MIT (2026-10-10). A different count means
+    // the text or the importer changed and needs checking again.
+    expect(script.lines, hasLength(121));
+    expect(script.characters, hasLength(11));
+    expect(
+      script.lines.where((l) => l.character.toUpperCase() == 'OPHELIA'),
+      hasLength(13),
+    );
+    expect(
+      script.lines
+          .singleWhere((l) => l.text == 'It would be spoke to.')
+          .character
+          .toUpperCase(),
+      'BARNARDO',
+    );
+  });
+
+  test('the bundled file is what the generator produces', () {
+    final generated = Process.runSync('python3', [
+      'scripts/make-demo-script.py',
+      '--check',
+    ]);
+    expect(
+      generated.exitCode,
+      0,
+      reason: '${generated.stdout}${generated.stderr}',
+    );
   });
 
   test('every dialogue line has a speaker', () {

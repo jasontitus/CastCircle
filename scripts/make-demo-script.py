@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Build the bundled demo script from the Project Gutenberg Hamlet.
 
-    python3 scripts/make-demo-script.py
+    python3 scripts/make-demo-script.py           # rebuild
+    python3 scripts/make-demo-script.py --check   # verify, write nothing
 
 Reads  assets/test_scripts/hamlet.txt   (Gutenberg #1524, public domain)
 Writes assets/demo/hamlet_demo.txt
@@ -45,6 +46,35 @@ def scene_bounds(lines):
     return bounds
 
 
+# The source is a faithful Gutenberg transcription, which carries print
+# conventions a rehearsal script should not show or speak. Each entry is
+# (exact source text, replacement, why); a miss is fatal so a changed source
+# cannot silently bring the problem back.
+FIXES = [
+    # A cue without its full stop. It parses today, but only by luck.
+    ('\nBARNARDO\n', '\nBARNARDO.\n', 'cue punctuation'),
+    # Folger's spelling. With the hyphen the voice reads the prefix as the
+    # musical note: "longed long to RAY deliver".
+    ('re-deliver', 'redeliver', 'pronunciation'),
+]
+
+
+def tidy(text):
+    """Gutenberg markup → what a printed script shows."""
+    for old, new, why in FIXES:
+        if old not in text:
+            sys.exit(f'✗ expected text not found ({why}): {old!r}')
+        text = text.replace(old, new)
+    # A direction on its own line: [_Exit Ghost._] → [Exit Ghost.]
+    text = re.sub(r'^\[_([^\]\n]*?)_\]$', r'[\1]', text, flags=re.M)
+    # A direction inside a speech: [_Aside._] → (Aside.), the form the
+    # importer shows as a direction and the voice and line matching skip.
+    text = re.sub(r'\[_([^\]\n]*?)_\]', r'(\1)', text)
+    if '[_' in text or '_]' in text:
+        sys.exit('✗ Gutenberg direction markup left in the demo')
+    return text
+
+
 def main():
     if not os.path.exists(SRC):
         sys.exit(f'✗ source not found: {SRC}')
@@ -73,7 +103,16 @@ def main():
         out.append('')
         out.append('')
 
-    text = '\n'.join(out).rstrip() + '\n'
+    text = tidy('\n'.join(out).rstrip() + '\n')
+    if '--check' in sys.argv[1:]:
+        # A hand edit to the asset would be lost on the next regeneration.
+        current = open(DST, encoding='utf-8').read() if os.path.exists(DST) else ''
+        if current != text:
+            sys.exit(f'✗ {os.path.relpath(DST, ROOT)} is not what this script '
+                     'generates; rerun it without --check')
+        print(f'✓ {os.path.relpath(DST, ROOT)} is up to date')
+        return
+
     os.makedirs(os.path.dirname(DST), exist_ok=True)
     with open(DST, 'w', encoding='utf-8') as fh:
         fh.write(text)

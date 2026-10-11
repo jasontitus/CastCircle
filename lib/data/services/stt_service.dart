@@ -1,8 +1,8 @@
 import 'dart:async';
 
-import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'line_transcript.dart';
 import 'speaker_level.dart';
 import 'stt_channel.dart';
 import 'debug_log_service.dart';
@@ -80,13 +80,12 @@ class SttService {
   // ── Carried transcript (mcpzim-style) ─────────────────
   //
   // Apple's recognizer auto-finalizes after ~0.6s of intra-utterance
-  // silence. Without carrying, each restarted session begins from
-  // scratch and a dramatic pause mid-line wipes the transcript (and
-  // the match score with it). We fold finalized text into a carried
-  // prefix and emit the merged transcript so the line accumulates
-  // seamlessly across pauses.
-  String _carriedTranscript = '';
-  String _lastPartial = '';
+  // silence, and can also start its text over inside a session. Without
+  // carrying, a dramatic pause mid-line wipes the transcript (and the
+  // match score with it). [LineTranscript] keeps what was heard and
+  // emits the merged transcript so the line accumulates across both.
+  final LineTranscript _transcript = LineTranscript();
+  int _loggedRestarts = 0;
 
   // ── Input level / endpointing ──────────────────────────
   //
@@ -150,16 +149,6 @@ class SttService {
     }
   }
 
-  /// Merge two transcript fragments with whitespace-aware joining.
-  @visibleForTesting
-  static String mergeTranscripts(String carried, String partial) {
-    final a = carried.trim();
-    final b = partial.trim();
-    if (a.isEmpty) return b;
-    if (b.isEmpty) return a;
-    return '$a $b';
-  }
-
   /// Start listening for speech. Calls [onResult] with recognized words
   /// in real-time as they are spoken.
   ///
@@ -195,8 +184,8 @@ class SttService {
     _onResult = onResult;
     _onDone = onDone;
     _vocabHints = vocabularyHints;
-    _carriedTranscript = '';
-    _lastPartial = '';
+    _transcript.reset();
+    _loggedRestarts = 0;
     _silenceStart = null;
     _hasSpeechInUtterance = false;
     _level.reset();
@@ -217,9 +206,18 @@ class SttService {
       contextualStrings: _vocabHints,
       onResult: (text, isFinal) {
         if (gen != _sessionGen) return;
-        _lastPartial = text;
+        final merged = _transcript.update(text);
+        if (_transcript.restartsInSession > _loggedRestarts) {
+          // Counts only — the words are the actor's script.
+          _loggedRestarts = _transcript.restartsInSession;
+          DebugLogService.instance.log(
+            LogCategory.stt,
+            'recognizer started its text over mid-session '
+            '(final=$isFinal): kept ${_transcript.closedWordCount} words',
+          );
+        }
         if (text.trim().isNotEmpty) _level.speechRecognized();
-        _onResult?.call(mergeTranscripts(_carriedTranscript, text));
+        _onResult?.call(merged);
       },
       onDone: () {
         if (gen != _sessionGen) return;
@@ -227,11 +225,13 @@ class SttService {
           // The recognizer auto-finalized (intra-utterance pause).
           // Carry the finalized text forward and restart so the
           // transcript keeps accumulating.
-          _carriedTranscript = mergeTranscripts(
-            _carriedTranscript,
-            _lastPartial,
+          _transcript.endSession();
+          _loggedRestarts = _transcript.restartsInSession;
+          DebugLogService.instance.log(
+            LogCategory.stt,
+            'recognizer session ended mid-line: carrying '
+            '${_transcript.closedWordCount} words into the next',
           );
-          _lastPartial = '';
           // Auto-restart after brief pause. Guard on the session generation:
           // if a NEW listen() started during the 200ms (next actor line),
           // this stale restart would tear down and recreate its native
@@ -273,8 +273,8 @@ class SttService {
     _onResult = null;
     _onDone = null;
     _vocabHints = null;
-    _carriedTranscript = '';
-    _lastPartial = '';
+    _transcript.reset();
+    _loggedRestarts = 0;
     _silenceStart = null;
     _hasSpeechInUtterance = false;
     _level.reset();
@@ -323,9 +323,12 @@ class SttService {
       _dialogueOnly(expected).replaceAll('-', ' '),
     ).split(_wsRe).where((w) => w.isNotEmpty).toList();
     if (exp.isEmpty) return true;
-    final spo = _normalize(
-      spoken.replaceAll('-', ' '),
-    ).split(_wsRe).where((w) => w.isNotEmpty).toList();
+    final spo = _asWritten(
+      exp,
+      _normalize(
+        spoken.replaceAll('-', ' '),
+      ).split(_wsRe).where((w) => w.isNotEmpty).toList(),
+    );
     if (spo.isEmpty) return false;
     // Anchor: the transcript must actually END at the line's ending — one
     // of the line's last two words must be among the last two heard words.
@@ -352,6 +355,48 @@ class SttService {
     return hits >= (tail.length <= 2 ? 1 : 2);
   }
 
+  /// [spoken] with its word boundaries put where the script has them.
+  ///
+  /// The recognizer decides for itself whether a sound is one word or two:
+  /// "Ha, ha!" comes back as "haha", "today" as "to day". Compared word for
+  /// word, a three-syllable mismatch like that cost two of the five words in
+  /// "Ha, ha! Are you honest?" — 60%, under the threshold on every attempt,
+  /// so a line said perfectly waited out the timeout (field, builds 169 and
+  /// 170). Only joins and splits that produce the script's own words are
+  /// made; everything else is left as heard.
+  static List<String> _asWritten(List<String> expected, List<String> spoken) {
+    if (spoken.length < 2 && expected.length < 2) return spoken;
+    final words = expected.toSet();
+    final pairs = <String, int>{};
+    for (var i = 0; i + 1 < expected.length; i++) {
+      pairs.putIfAbsent(expected[i] + expected[i + 1], () => i);
+    }
+    final out = <String>[];
+    for (var i = 0; i < spoken.length; i++) {
+      final word = spoken[i];
+      if (words.contains(word)) {
+        out.add(word);
+        continue;
+      }
+      final pair = pairs[word];
+      if (pair != null) {
+        out
+          ..add(expected[pair])
+          ..add(expected[pair + 1]);
+        continue;
+      }
+      if (i + 1 < spoken.length &&
+          !words.contains(spoken[i + 1]) &&
+          words.contains(word + spoken[i + 1])) {
+        out.add(word + spoken[i + 1]);
+        i++;
+        continue;
+      }
+      out.add(word);
+    }
+    return out;
+  }
+
   static double matchScore(String expected, String spoken) {
     // Stage directions in parentheses/brackets aren't spoken by the actor, so
     // don't count them as expected words (otherwise "(crossing)" would make
@@ -361,7 +406,10 @@ class SttService {
     if (normalizedExpected.isEmpty) return 1.0;
 
     final expectedWords = normalizedExpected.split(_wsRe);
-    final spokenWords = _normalize(spoken.replaceAll('-', ' ')).split(_wsRe);
+    final spokenWords = _asWritten(
+      expectedWords,
+      _normalize(spoken.replaceAll('-', ' ')).split(_wsRe),
+    );
 
     if (spokenWords.isEmpty ||
         (spokenWords.length == 1 && spokenWords[0].isEmpty)) {
@@ -445,8 +493,8 @@ class SttService {
     _onResult = null;
     _onDone = null;
     _vocabHints = null;
-    _carriedTranscript = '';
-    _lastPartial = '';
+    _transcript.reset();
+    _loggedRestarts = 0;
     _isListening = true;
     _hasSpeechInUtterance = false;
     _silenceStart = null;
@@ -499,8 +547,8 @@ class SttService {
       _onResult = null;
       _onDone = null;
       _vocabHints = null;
-      _carriedTranscript = '';
-      _lastPartial = '';
+      _transcript.reset();
+      _loggedRestarts = 0;
       _isListening = false;
       _hasSpeechInUtterance = false;
       _currentLevelSessionId = null;

@@ -12,48 +12,6 @@ void main() {
     });
   });
 
-  group('SttService.mergeTranscripts', () {
-    test('joins carried and partial with a single space', () {
-      expect(
-        SttService.mergeTranscripts('to be or not to be', 'that is'),
-        'to be or not to be that is',
-      );
-    });
-
-    test('handles empty sides', () {
-      expect(SttService.mergeTranscripts('', 'hello'), 'hello');
-      expect(SttService.mergeTranscripts('hello', ''), 'hello');
-      expect(SttService.mergeTranscripts('', ''), '');
-    });
-
-    test('trims stray whitespace from both fragments', () {
-      expect(
-        SttService.mergeTranscripts('  hello  ', '  world  '),
-        'hello world',
-      );
-    });
-
-    test('accumulates across multiple auto-finalizations', () {
-      // Simulates Apple's recognizer auto-finalizing at each dramatic
-      // pause: each restarted session only hears the next fragment, but
-      // the merged transcript keeps the whole line.
-      const line = 'To be or not to be that is the question';
-      var carried = '';
-      for (final fragment in [
-        'to be or not to be',
-        'that is',
-        'the question',
-      ]) {
-        carried = SttService.mergeTranscripts(carried, fragment);
-      }
-      expect(SttService.matchScore(line, carried), 1.0);
-
-      // Without carrying, the final fragment alone scores poorly —
-      // this is the regression the carried transcript fixes.
-      expect(SttService.matchScore(line, 'the question'), lessThan(0.5));
-    });
-  });
-
   group('SttService.matchScore', () {
     test('perfect match returns 1.0', () {
       expect(SttService.matchScore('Hello world', 'hello world'), 1.0);
@@ -117,6 +75,51 @@ void main() {
         );
       },
     );
+  });
+
+  group('word boundaries the recognizer draws differently', () {
+    test('"Ha, ha!" heard as "haha" is the line as written (field: 60% on '
+        'every attempt, so it waited out the timeout)', () {
+      const line = 'Ha, ha! Are you honest?';
+      expect(SttService.matchScore(line, 'haha are you honest'), 1.0);
+      expect(SttService.matchScore(line, 'Ha ha are you honest'), 1.0);
+    });
+
+    test('one script word heard as two', () {
+      expect(
+        SttService.matchScore(
+          'I cannot come today',
+          'I can not come '
+              'to day',
+        ),
+        1.0,
+      );
+    });
+
+    test('the ending counts when its last words were heard as one', () {
+      expect(
+        SttService.heardLineEnding(
+          'I laughed and said ha ha',
+          'I '
+              'laughed and said haha',
+        ),
+        isTrue,
+      );
+    });
+
+    test('words are only joined or split into the script\'s own words', () {
+      // "to" + "day" is not in this line, so nothing is joined, and the
+      // unrelated words still score as misses.
+      expect(
+        SttService.matchScore('Are you fair', 'are you to day'),
+        closeTo(2 / 3, 0.001),
+      );
+      // A real second word is not swallowed into a join.
+      expect(
+        SttService.matchScore('today is fine', 'to is fine'),
+        closeTo(2 / 3, 0.001),
+      );
+    });
   });
 
   group('SttService.heardLineEnding', () {
