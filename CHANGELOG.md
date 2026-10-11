@@ -9,7 +9,7 @@ are described in detail; older history is condensed from commit notes.
 
 ---
 
-## Unreleased (after build 170)
+## 0.1.1+171 — 2026-10-11 (TestFlight)
 
 Found from a field session on build 170 (log and takes pulled from the phone;
 the take replayed through Apple's recognizer on a Mac):
