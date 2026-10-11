@@ -37,6 +37,16 @@ the take replayed through Apple's recognizer on a Mac):
   got (to tell a recognizer that went quiet from a line that was misheard:
   the open "Are you fair?" question).
 
+Recording:
+- **"Couldn't record your line — check microphone access" one line after
+  Restart Scene.** Restart Scene, Back and Pause left the line without
+  ending its recording, and the recorder refuses to start while one is
+  active (also in the build 170 log). The recording now ends with whatever
+  leaves the line, in one place (`LineCapture`); a start that is refused
+  clears a leftover recording and tries once more; and a line left while the
+  recorder is starting no longer leaves a recording running. Not yet run on
+  a device.
+
 Generated voice:
 - **A semicolon got a pause of a second or more.** A line is spoken as
   several clips, a semicolon was treated as a place to cut, and every clip

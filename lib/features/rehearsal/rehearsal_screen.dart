@@ -1,3 +1,4 @@
+import 'line_capture.dart';
 import 'dart:async';
 import 'dart:io';
 import 'dart:ui' as ui;
@@ -95,7 +96,10 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
 
   // Rehearsal audio capture: record the user's lines for later use
   final Map<String, _CapturedLine> _capturedAudio = {};
-  bool _isCapturingAudio = false;
+  late final LineCapture _capture = LineCapture(
+    stop: _stt.stopRecording,
+    log: (message) => _dlog.log(LogCategory.rehearsal, message),
+  );
   bool _hasPromptedUpload = false; // only prompt once per session
   // Android: "download the live-matching model" tip, once per rehearsal
   bool _liveAsrNoticeShown = false;
@@ -624,6 +628,8 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
     _matchConfirmTimer = null;
     _strongMatchDeadline?.cancel();
     _strongMatchDeadline = null;
+    // A recording belongs to the attempt it was started for.
+    _capture.abandon();
   }
 
   bool _isCurrentLineSession(int generation) =>
@@ -2622,8 +2628,8 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
         if (ref.read(rehearsalStateProvider) == RehearsalState.listeningForMe) {
           // A failed start/restart must not leave a recording running, or let
           // the pending listen() continuation start one after recognition ended.
+          _stopCaptureForLine(line); // before the line is left: keep the take
           _invalidateLineSession();
-          _stopCaptureForLine(line);
           _stt.stop(discard: true);
           ref.read(rehearsalStateProvider.notifier).state =
               RehearsalState.ready;
@@ -2983,11 +2989,6 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
 
   void _advanceLine(int totalLines) {
     _invalidateLineSession();
-    // Stop any in-progress audio capture before advancing
-    if (_isCapturingAudio) {
-      _stt.stopRecording(); // fire-and-forget, file will be finalized
-      _isCapturingAudio = false;
-    }
     _tts.stop(reason: 'advanceLine');
     _stt.stop(discard: true);
     try {
@@ -3102,10 +3103,6 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
       return; // not mid-rehearsal (complete/paused) — nothing to pause
     }
     _invalidateLineSession();
-    if (_isCapturingAudio) {
-      _stt.stopRecording(); // finalize whatever was captured
-      _isCapturingAudio = false;
-    }
     _tts.stop(reason: 'audioInterruption');
     _stt.stop(discard: true);
     try {
@@ -3373,7 +3370,7 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
         asrFuture.then((_) {
           if (asrStarted != true ||
               !_isCurrentLineSession(generation) ||
-              !_isCapturingAudio) {
+              !_capture.isActive) {
             return;
           }
           if (ref.read(rehearsalStateProvider) !=
@@ -3394,10 +3391,12 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
       'Capture(Android): starting for ${line.id.substring(0, 8)}... '
       '(live matching: $liveMatching)',
     );
-    final started = await _stt.startLineCapture(path);
-    if (!_isCurrentLineSession(generation)) return;
-    if (started) {
-      _isCapturingAudio = true;
+    final outcome = await _capture.begin(
+      () => _stt.startLineCapture(path),
+      stillWanted: () => _isCurrentLineSession(generation),
+    );
+    if (outcome == CaptureStart.abandoned) return;
+    if (outcome == CaptureStart.started) {
       // Hard fallback so a silent/never-ending mic still advances.
       // Stamp the ceiling here too — this is Android's listen start, and a
       // stale stamp from the previous line would trip pastCeiling instantly.
@@ -3432,12 +3431,14 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
         LogCategory.rehearsal,
         'Capture: starting for ${line.id.substring(0, 8)}...',
       );
-      final ok = await _stt.startRecording(path);
-      if (!_isCurrentLineSession(generation)) return;
+      final outcome = await _capture.begin(
+        () => _stt.startRecording(path),
+        stillWanted: () => _isCurrentLineSession(generation),
+      );
+      if (outcome == CaptureStart.abandoned) return;
+      final ok = outcome == CaptureStart.started;
       _dlog.log(LogCategory.rehearsal, 'Capture: startRecording returned $ok');
-      if (ok) {
-        _isCapturingAudio = true;
-      } else {
+      if (!ok) {
         // Never silent: recording didn't start, so the actor isn't being
         // captured — surface it instead of carrying on as if we are.
         _dlog.logError(
@@ -3465,11 +3466,12 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
   }
 
   Future<void> _stopCaptureForLine(ScriptLine line) async {
-    if (!_isCapturingAudio) {
+    if (!_capture.isActive) {
       _dlog.log(LogCategory.rehearsal, 'Capture: stop skipped (not capturing)');
       return;
     }
-    _isCapturingAudio = false;
+    // Claimed now, before anything can leave the line and end it unsaved.
+    final stopped = _capture.end();
 
     // Android live matching: stop feeding the recognizer and flush the
     // utterance. Any final words it emits are dropped by the stale-line guard
@@ -3481,7 +3483,7 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
 
     try {
       _dlog.log(LogCategory.rehearsal, 'Capture: stopping...');
-      final result = await _stt.stopRecording();
+      final result = await stopped;
       if (result != null) {
         final path = result['path'] as String?;
         final durationMs = result['durationMs'] as int? ?? 0;
