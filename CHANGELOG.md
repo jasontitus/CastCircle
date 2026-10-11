@@ -21,13 +21,21 @@ the take replayed through Apple's recognizer on a Mac):
   and a fresh start no longer discards what was heard; a revision or a
   retracted guess is still honoured. Tests drive the real channel path with
   the words of the take. Not yet run on a device.
-- **"Ha, ha! Are you honest?" timed out at 60% on every attempt.** Scoring
-  compared word for word, and the recognizer may write "ha ha" as "haha".
-  Words are now joined or split to the script's own words before scoring.
-  (What the recognizer wrote for that take is inferred from the score, not
-  observed.)
+- **"Ha, ha! Are you honest?" timed out at 60% on every attempt.** The
+  recognizer does not write laughter down: replayed, the take comes back as
+  "Are you honest", 3 of the line's 5 words. Laughter and hesitation sounds
+  ("ha", "hm", "um"…) are no longer words a line is scored on. (An earlier
+  guess, that it wrote "haha" as one word, was wrong; joining and splitting
+  words to the script's own stays, for "can not"/"cannot".)
+- The nunnery fix is also tested against the recognizer's own 140 results
+  for the take (`test/fixtures/nunnery_recognizer_results.json`). They
+  showed a second thing: the recognizer rewriting its opening words while
+  losing one ("Go thou ways" → "Goth ways"), which is a revision and is now
+  treated as one.
 - The log now records, as counts only, when the recognizer ends a session or
-  starts its text over mid-line.
+  starts its text over mid-line, and how many results and words each line
+  got (to tell a recognizer that went quiet from a line that was misheard:
+  the open "Are you fair?" question).
 
 Generated voice:
 - **A semicolon got a pause of a second or more.** A line is spoken as

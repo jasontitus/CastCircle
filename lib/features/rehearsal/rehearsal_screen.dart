@@ -2869,7 +2869,10 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
     _dlog.log(
       LogCategory.stt,
       'line ended ($how): '
-      '${_loggedFirstResultForLine ? 'score=${(_matchScore.value * 100).toStringAsFixed(0)}%' : 'NO recognition results at all'}',
+      '${_loggedFirstResultForLine ? 'score=${(_matchScore.value * 100).toStringAsFixed(0)}%' : 'NO recognition results at all'}'
+      // Counts only. One result and a low score is a recognizer that went
+      // quiet; many results and a low score is a line that was misheard.
+      '${_stt.resultCount > 0 ? ' results=${_stt.resultCount} words=${_stt.heardWordCount}' : ''}',
     );
   }
 

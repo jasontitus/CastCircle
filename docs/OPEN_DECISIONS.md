@@ -284,9 +284,13 @@ Each load re-imports the script with new line ids, and recordings are stored
 against line ids. Recordings made in the demo are no longer attached after
 "Try the demo" is used a second time. Read from the code, not run.
 
-### 5e. Three-word lines fail on one misheard word
+### 5e. "Are you fair?" scored 33% on the phone and nobody knows why
 
-"Are you fair?" scored 33% and waited out the timeout. With a 70% threshold a
-three-word line fails if a single word is misheard ("fair"/"fare" would be
-67%). Whether short lines should pass on a lower bar is a product choice.
-
+The same take replayed through Apple's recognizer on the Mac comes back as
+"Are you fair", a full match. On the phone the first result was three
+characters long and the score never moved off 33% before the timeout. So
+either the phone's recognizer stalled after one word, or something between
+it and the score changed the words (the learned per-actor corrections are
+the suspect: they are learned from other lines and applied to every line).
+Not investigated. Separately, with a 70% pass mark a three-word line fails
+on one misheard word, which is a product choice.

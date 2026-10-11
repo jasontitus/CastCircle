@@ -86,6 +86,16 @@ class SttService {
   // emits the merged transcript so the line accumulates across both.
   final LineTranscript _transcript = LineTranscript();
   int _loggedRestarts = 0;
+  int _resultCount = 0;
+
+  /// Recognizer results received for the line being listened to, and the
+  /// words heard so far. For the log: a line that fails with one result is a
+  /// recognizer that stopped talking, not a line that was misheard.
+  int get resultCount => _resultCount;
+  int get heardWordCount {
+    final text = _transcript.text.trim();
+    return text.isEmpty ? 0 : text.split(_wsRe).length;
+  }
 
   // ── Input level / endpointing ──────────────────────────
   //
@@ -186,6 +196,7 @@ class SttService {
     _vocabHints = vocabularyHints;
     _transcript.reset();
     _loggedRestarts = 0;
+    _resultCount = 0;
     _silenceStart = null;
     _hasSpeechInUtterance = false;
     _level.reset();
@@ -206,6 +217,7 @@ class SttService {
       contextualStrings: _vocabHints,
       onResult: (text, isFinal) {
         if (gen != _sessionGen) return;
+        _resultCount++;
         final merged = _transcript.update(text);
         if (_transcript.restartsInSession > _loggedRestarts) {
           // Counts only — the words are the actor's script.
@@ -319,9 +331,11 @@ class SttService {
     // Hyphens become spaces BEFORE normalizing: _normalize deletes them,
     // gluing "good-humoured" into one token the recognizer (which emits
     // "good humoured") could never produce.
-    final exp = _normalize(
-      _dialogueOnly(expected).replaceAll('-', ' '),
-    ).split(_wsRe).where((w) => w.isNotEmpty).toList();
+    final exp = _scoredWords(
+      _normalize(
+        _dialogueOnly(expected).replaceAll('-', ' '),
+      ).split(_wsRe).where((w) => w.isNotEmpty).toList(),
+    );
     if (exp.isEmpty) return true;
     final spo = _asWritten(
       exp,
@@ -357,13 +371,11 @@ class SttService {
 
   /// [spoken] with its word boundaries put where the script has them.
   ///
-  /// The recognizer decides for itself whether a sound is one word or two:
-  /// "Ha, ha!" comes back as "haha", "today" as "to day". Compared word for
-  /// word, a three-syllable mismatch like that cost two of the five words in
-  /// "Ha, ha! Are you honest?" — 60%, under the threshold on every attempt,
-  /// so a line said perfectly waited out the timeout (field, builds 169 and
-  /// 170). Only joins and splits that produce the script's own words are
-  /// made; everything else is left as heard.
+  /// The recognizer decides for itself whether a sound is one word or two
+  /// ("cannot" as "can not", "today" as "to day"), and compared word for
+  /// word each such difference costs the line a word or two. Only joins and
+  /// splits that produce the script's own words are made; everything else is
+  /// left as heard.
   static List<String> _asWritten(List<String> expected, List<String> spoken) {
     if (spoken.length < 2 && expected.length < 2) return spoken;
     final words = expected.toSet();
@@ -397,6 +409,25 @@ class SttService {
     return out;
   }
 
+  /// Laughter and hesitation, as a script spells them. The recognizer does
+  /// not write these down: for "Ha, ha! Are you honest?" it returned "Are you
+  /// honest" (the take replayed through SFSpeechRecognizer, 2026-10-10), so
+  /// the line scored 3 of 5 — under the threshold on every attempt, and a
+  /// line said perfectly waited out the timeout (field, builds 169 and 170).
+  static const _unwrittenSounds = {
+    'ha', 'hah', 'haha', 'heh', 'hee', 'hm', 'hmm', 'mm', 'mhm', 'uh', 'um', //
+    'er', 'erm',
+  };
+
+  /// The words of a line an actor can be held to: everything but
+  /// [_unwrittenSounds], unless the line is nothing else.
+  static List<String> _scoredWords(List<String> expected) {
+    final words = expected
+        .where((word) => !_unwrittenSounds.contains(word))
+        .toList();
+    return words.isEmpty ? expected : words;
+  }
+
   static double matchScore(String expected, String spoken) {
     // Stage directions in parentheses/brackets aren't spoken by the actor, so
     // don't count them as expected words (otherwise "(crossing)" would make
@@ -405,7 +436,7 @@ class SttService {
     final normalizedExpected = _normalize(dialogueExpected);
     if (normalizedExpected.isEmpty) return 1.0;
 
-    final expectedWords = normalizedExpected.split(_wsRe);
+    final expectedWords = _scoredWords(normalizedExpected.split(_wsRe));
     final spokenWords = _asWritten(
       expectedWords,
       _normalize(spoken.replaceAll('-', ' ')).split(_wsRe),

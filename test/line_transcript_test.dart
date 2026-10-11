@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:castcircle/data/services/line_transcript.dart';
@@ -188,6 +189,54 @@ void main() {
     });
   });
 
+  group('the recognizer\'s own results for the take', () {
+    // Every result SFSpeechRecognizer produced for the recorded take, in
+    // order, captured by scripts/stt-replay with the app's request settings
+    // (macOS, on-device, 2026-10-10).
+    final results =
+        (jsonDecode(
+                  File(
+                    'test/fixtures/nunnery_recognizer_results.json',
+                  ).readAsStringSync(),
+                )
+                as List)
+            .cast<Map<String, dynamic>>();
+
+    test('the capture shows the failure: its text starts over, and what is '
+        'left at the end is 5% of the line', () {
+      final lengths = [
+        for (final r in results) (r['text'] as String).split(' ').length,
+      ];
+      var biggestDrop = 0;
+      for (var i = 1; i < lengths.length; i++) {
+        final drop = lengths[i - 1] - lengths[i];
+        if (drop > biggestDrop) biggestDrop = drop;
+      }
+      expect(biggestDrop, greaterThan(50));
+      expect(results.where((r) => r['final'] == true), hasLength(1));
+      expect(
+        SttService.matchScore(line, results.last['text'] as String),
+        closeTo(0.05, 0.02),
+      );
+    });
+
+    test('kept whole, the same results are a match with the ending heard, '
+        'and the score never falls back', () {
+      final transcript = LineTranscript();
+      var best = 0.0;
+      for (final result in results) {
+        final text = transcript.update(result['text'] as String);
+        final score = SttService.matchScore(line, text);
+        expect(score, greaterThanOrEqualTo(best - 0.03), reason: text);
+        if (score > best) best = score;
+        if (result['final'] == true) transcript.endSession();
+      }
+      expect(transcript.restartsInSession, 1);
+      expect(SttService.matchScore(line, transcript.text), greaterThan(0.7));
+      expect(SttService.heardLineEnding(line, transcript.text), isTrue);
+    });
+  });
+
   group('SttService, driven through the platform channel', () {
     const channel = MethodChannel('com.lineguide/apple_stt');
     final messenger =
@@ -248,6 +297,15 @@ void main() {
       await partials(_growing(_take.sublist(6).join(' ')));
 
       expect(listenSessions, hasLength(1), reason: 'no new session was needed');
+      // What the log reports for the line: every result, every word kept.
+      expect(
+        SttService.instance.resultCount,
+        _take.join(' ').split(' ').length,
+      );
+      expect(
+        SttService.instance.heardWordCount,
+        _take.join(' ').split(' ').length,
+      );
       expect(
         SttService.matchScore(line, heard.last),
         greaterThanOrEqualTo(beforeRestart),
@@ -285,6 +343,8 @@ void main() {
       await partials(['are you fair']);
 
       expect(heard.last, 'are you fair');
+      expect(SttService.instance.resultCount, 1);
+      expect(SttService.instance.heardWordCount, 3);
     });
   });
 }

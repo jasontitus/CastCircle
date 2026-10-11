@@ -78,11 +78,30 @@ void main() {
   });
 
   group('word boundaries the recognizer draws differently', () {
-    test('"Ha, ha!" heard as "haha" is the line as written (field: 60% on '
-        'every attempt, so it waited out the timeout)', () {
+    test('"Ha, ha! Are you honest?" passes on what the recognizer returns '
+        'for it: "Are you honest" (field: 60% on every attempt, so it waited '
+        'out the timeout)', () {
       const line = 'Ha, ha! Are you honest?';
+      expect(SttService.matchScore(line, 'Are you honest'), 1.0);
+      expect(SttService.heardLineEnding(line, 'Are you honest'), isTrue);
+      // ...and equally when the laugh is written down, either way.
       expect(SttService.matchScore(line, 'haha are you honest'), 1.0);
       expect(SttService.matchScore(line, 'Ha ha are you honest'), 1.0);
+      // The words still have to be said.
+      expect(SttService.matchScore(line, 'ha ha'), 0.0);
+      expect(SttService.matchScore(line, 'are you'), closeTo(2 / 3, 0.001));
+    });
+
+    test('a line that is only laughter is still a line', () {
+      expect(SttService.matchScore('Ha, ha!', 'ha ha'), 1.0);
+      expect(SttService.matchScore('Ha, ha!', 'what'), 0.0);
+    });
+
+    test('a line ending in laughter ends at its last real word', () {
+      expect(
+        SttService.heardLineEnding('You thought so? Ha, ha!', 'you thought so'),
+        isTrue,
+      );
     });
 
     test('one script word heard as two', () {
@@ -96,13 +115,9 @@ void main() {
       );
     });
 
-    test('the ending counts when its last words were heard as one', () {
+    test('the ending counts when its last word was heard as two', () {
       expect(
-        SttService.heardLineEnding(
-          'I laughed and said ha ha',
-          'I '
-              'laughed and said haha',
-        ),
+        SttService.heardLineEnding('I shall come today', 'I shall come to day'),
         isTrue,
       );
     });

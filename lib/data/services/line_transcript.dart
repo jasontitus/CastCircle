@@ -58,8 +58,13 @@ class LineTranscript {
       }
     } else {
       final liveWords = _words(_live);
-      if (nextWords.length < liveWords.length) {
-        if (nextWords.isEmpty || _startsElsewhere(nextWords, liveWords)) {
+      if (nextWords.isEmpty && liveWords.isNotEmpty) {
+        _close(_live);
+      } else if (nextWords.length * 2 <= liveWords.length) {
+        // Only a collapse can be a fresh start. Losing a word or two is the
+        // recognizer revising, even when it rewrites the opening ("Go thou
+        // ways" becoming "Goth ways" in the captured take).
+        if (_startsElsewhere(nextWords, liveWords)) {
           _close(_live);
         } else {
           _beforeShrink = _live;
