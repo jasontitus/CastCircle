@@ -6,6 +6,8 @@ import 'package:castcircle/data/database/app_database.dart'
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:castcircle/data/services/supabase_service.dart'
+    show RecordingInUseException;
 import 'package:castcircle/data/services/sync_queue.dart';
 
 /// In-memory uploader so queue behavior can be tested without Supabase.
@@ -50,6 +52,33 @@ class FakeUploader implements RecordingUploader {
   Future<void> discardUpload(SyncJob job, String remoteUrl) async {
     if (failDiscard) throw Exception('discard failed');
     discardedUrls.add(remoteUrl);
+  }
+}
+
+/// Knows which upload the cloud uses for a line, like the server does.
+class CloudUploader extends FakeUploader {
+  final Map<String, String> current = {};
+
+  /// The next metadata save is applied, but its reply gets lost.
+  bool loseReply = false;
+  void Function()? duringMetadata;
+
+  @override
+  Future<void> saveMetadata(SyncJob job, String remoteUrl) async {
+    await super.saveMetadata(job, remoteUrl);
+    current[job.lineId] = remoteUrl;
+    duringMetadata?.call();
+    await Future<void>.delayed(Duration.zero);
+    if (loseReply) {
+      loseReply = false;
+      throw Exception('connection closed');
+    }
+  }
+
+  @override
+  Future<void> discardUpload(SyncJob job, String remoteUrl) async {
+    if (current.containsValue(remoteUrl)) throw const RecordingInUseException();
+    await super.discardUpload(job, remoteUrl);
   }
 }
 
@@ -441,7 +470,8 @@ void main() {
       await queue.processQueue();
       expect(queue.failed, hasLength(1));
       expect(queue.failed.single.orphanedRemoteUrls, hasLength(1));
-      expect(uploader.uploads.map((job) => job.localPath), [oldPath]);
+      expect(uploader.uploads.map((job) => job.localPath), [oldPath, newPath]);
+      expect(uploader.savedUrls, hasLength(1), reason: 'cleanup never blocks');
 
       uploader.failDiscard = false;
       await queue.retryNow();
@@ -836,6 +866,97 @@ void main() {
       await db.customStatement("UPDATE productions SET organizer_id = 'me'");
       await queue.processQueue();
       expect(uploader.uploads, hasLength(1));
+    });
+
+    group('when the reply to a finished upload got lost', () {
+      late CloudUploader cloud;
+
+      setUp(() {
+        uploader = cloud = CloudUploader()..loseReply = true;
+        queue = SyncQueue.forTesting(
+          cloud,
+          database: db,
+          currentUserId: () => me,
+          deleteFromCloud: (row) async {
+            if (deleteError case final error?) throw error;
+            deleted.add(row.audioUrl);
+            cloud.current.removeWhere((_, url) => url == row.audioUrl);
+          },
+        );
+      });
+
+      Future<String> uploadedWithoutReply() async {
+        await enqueue();
+        await queue.processQueue();
+        expect(queue.failed.single.cloudMetadataSaved, isFalse);
+        return cloud.current['line-1']!;
+      }
+
+      Future<void> settle() async {
+        await queue.retryNow();
+        await pumpEventQueue();
+      }
+
+      test('deleting the take removes it for the cast', () async {
+        final url = await uploadedWithoutReply();
+        await queue.cancel('prod-1', 'line-1');
+        await settle();
+        expect(cloud.current, isEmpty);
+        expect(deleted, [url]);
+        expect(cloud.discardedUrls, [url], reason: 'and leaves no file');
+        expect(queue.pendingCount, 0);
+      });
+
+      test('recording again is not held up by the old file', () async {
+        final old = await uploadedWithoutReply();
+        await enqueue();
+        await settle();
+        expect(cloud.uploads, hasLength(2));
+        expect(cloud.current['line-1'], isNot(old));
+        expect(cloud.discardedUrls, [old]);
+        expect(deleted, isEmpty);
+        expect(queue.pendingCount, 0);
+      });
+
+      test('deleting the new take as well removes the old one', () async {
+        final old = await uploadedWithoutReply();
+        cloud.ready = false;
+        await enqueue();
+        await queue.cancel('prod-1', 'line-1');
+        cloud.ready = true;
+        await settle();
+        expect(cloud.current, isEmpty);
+        expect(deleted, [old]);
+        expect(queue.pendingCount, 0);
+      });
+
+      test('deleting it while the reply is awaited removes it too', () async {
+        cloud.duringMetadata = () =>
+            unawaited(queue.cancel('prod-1', 'line-1'));
+        await enqueue();
+        await queue.processQueue();
+        await settle();
+        expect(cloud.savedUrls, hasLength(1));
+        expect(cloud.current, isEmpty);
+        expect(queue.pendingCount, 0);
+      });
+    });
+
+    test('a cleanup that keeps failing never warns about a take', () async {
+      final warnings = <SyncJob>[];
+      queue.onGaveUp = (job, _) => warnings.add(job);
+      uploader
+        ..failDiscard = true
+        ..onUploadStarted = (_) => unawaited(queue.cancel('prod-1', 'line-1'));
+      await enqueue();
+      for (var i = 0; i < 7; i++) {
+        await queue.retryNow();
+      }
+      expect(warnings, isEmpty);
+      expect(queue.pendingCount, 1);
+      uploader.failDiscard = false;
+      await queue.retryNow();
+      expect(queue.pendingCount, 0);
     });
   });
 

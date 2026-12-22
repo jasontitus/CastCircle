@@ -39,12 +39,12 @@ class SyncJob {
   String? remoteUrl;
   bool cloudMetadataSaved;
 
-  /// Uploaded objects superseded before metadata commit. Kept with the
-  /// replacement job until the server-side cleanup outbox accepts them.
+  /// Uploads of earlier takes. Kept with the replacement job until its own
+  /// take is saved; only then does the cloud no longer use any of them.
   final List<String> orphanedRemoteUrls;
 
-  /// The take was deleted. The job only remains until its uploaded objects
-  /// are cleaned up.
+  /// Nothing to upload any more: the take was deleted, or has arrived. The job
+  /// only remains until its uploaded objects are cleaned up.
   bool cancelled;
 
   SyncJob({
@@ -140,6 +140,9 @@ abstract class RecordingUploader {
   bool get isReady;
   Future<String> upload(SyncJob job);
   Future<void> saveMetadata(SyncJob job, String remoteUrl);
+
+  /// Remove an upload that is nobody's take. Throws [RecordingInUseException]
+  /// when it is one after all.
   Future<void> discardUpload(SyncJob job, String remoteUrl);
 }
 
@@ -637,7 +640,6 @@ class SyncQueue {
       }
 
       final needCleanup = <String>{};
-      queueLoop:
       while (true) {
         _held = await _jobsOnHold();
         final job = _nextJob();
@@ -646,17 +648,10 @@ class SyncQueue {
         Object? failure;
         var superseded = false;
         try {
-          while (job.orphanedRemoteUrls.isNotEmpty) {
-            final orphanedUrl = job.orphanedRemoteUrls.first;
-            await _uploader.discardUpload(job, orphanedUrl);
-            if (!_pending.contains(job)) continue queueLoop;
-            job.orphanedRemoteUrls.removeAt(0);
-            _queueUpsert(job, PersistedSyncJobState.pending);
-            await _drainPersistence();
-            if (_mutations.isNotEmpty) return;
-          }
-
           if (job.cancelled) {
+            failure = await _discardOrphans(job);
+            if (!_pending.contains(job)) continue;
+            if (failure != null) throw failure;
             _pending.remove(job);
             _queueDelete(job.queueKey);
             await _drainPersistence();
@@ -723,17 +718,7 @@ class SyncQueue {
             } on RecordingSupersededException {
               superseded = true;
             }
-            if (!_pending.contains(job)) {
-              if (job.cancelled && !superseded) {
-                await deleteFromCloud(
-                  productionId: job.productionId,
-                  lineId: job.lineId,
-                  userId: job.userId,
-                  audioUrl: job.remoteUrl!,
-                );
-              }
-              continue;
-            }
+            if (!_pending.contains(job)) continue;
             job.cloudMetadataSaved = true;
             _queueUpsert(job, PersistedSyncJobState.pending);
             await _drainPersistence();
@@ -742,6 +727,9 @@ class SyncQueue {
 
           // The cloud kept a newer take, so this URL is not the line's.
           if (!superseded) await onUploaded?.call(job, job.remoteUrl!);
+
+          failure = await _discardOrphans(job);
+          if (failure != null) job.cancelled = true; // only cleaning up now
         } catch (error) {
           failure = error;
         }
@@ -763,11 +751,17 @@ class SyncQueue {
         await _drainPersistence();
         _dlog.logError(
           LogCategory.network,
-          'SyncQueue: ${job.remoteUrl == null ? 'upload' : 'post-upload persistence'} '
+          'SyncQueue: ${job.cancelled
+              ? 'cleanup'
+              : job.remoteUrl == null
+              ? 'upload'
+              : 'post-upload persistence'} '
           'failed line=${job.lineId} (attempt ${job.retryCount}/5)',
           failure,
         );
-        if (job.retryCount == _quickAttempts) onGaveUp?.call(job, failure);
+        if (job.retryCount == _quickAttempts && !job.cancelled) {
+          onGaveUp?.call(job, failure);
+        }
       }
       for (final productionId in needCleanup) {
         await _flushCleanup(productionId);
@@ -786,6 +780,26 @@ class SyncQueue {
     } else {
       _scheduleUploadRetry();
     }
+  }
+
+  /// Discard the uploads [job] no longer needs. Returns the error that left
+  /// some of them for later.
+  Future<Object?> _discardOrphans(SyncJob job) async {
+    Object? failure;
+    for (final url in job.orphanedRemoteUrls.toList()) {
+      try {
+        await _uploader.discardUpload(job, url);
+      } on RecordingInUseException {
+        // It goes when its take is deleted or replaced, not from here.
+      } catch (error) {
+        failure = error;
+        continue;
+      }
+      if (!_pending.contains(job)) return null;
+      job.orphanedRemoteUrls.remove(url);
+      _queueUpsert(job, PersistedSyncJobState.pending);
+    }
+    return failure;
   }
 
   /// Takes found without a file. Reported once somebody is listening; at
@@ -863,18 +877,20 @@ class SyncQueue {
       _pending.remove(job);
       _failed.remove(job);
       final url = job.remoteUrl;
-      if (url != null && job.cloudMetadataSaved) {
-        await deleteFromCloud(
-          productionId: productionId,
-          lineId: lineId,
-          userId: job.userId,
-          audioUrl: url,
-        );
-      }
       final orphans = {
         ...job.orphanedRemoteUrls,
         if (url != null && !job.cloudMetadataSaved) url,
       };
+      // Any of these can be the take the cast hears: the reply that said so
+      // may have been lost. Those are deleted; the rest is only a file.
+      for (final audioUrl in {...orphans, ?url}) {
+        await deleteFromCloud(
+          productionId: productionId,
+          lineId: lineId,
+          userId: job.userId,
+          audioUrl: audioUrl,
+        );
+      }
       if (orphans.isEmpty) {
         _queueDelete(job.queueKey);
         continue;
