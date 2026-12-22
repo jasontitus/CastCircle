@@ -11,6 +11,7 @@ import '../../data/models/script_models.dart';
 import '../../data/services/debug_log_service.dart';
 import '../../data/services/recording_paths.dart';
 import '../../data/services/stt_adaptation_service.dart';
+import '../../data/services/stt_service.dart';
 import '../../data/services/audio_level_service.dart';
 import '../../data/services/playback_session.dart';
 import '../../providers/production_providers.dart';
@@ -823,10 +824,19 @@ class _RecordingStudioScreenState extends ConsumerState<RecordingStudioScreen> {
         ),
       ),
       actions: [
-        FilledButton(
+        TextButton(
           onPressed: () => Navigator.pop(context),
           child: const Text('OK'),
         ),
+        // The steps above stay useful where this is not possible (macOS).
+        if (Platform.isAndroid || Platform.isIOS)
+          FilledButton(
+            onPressed: () {
+              Navigator.pop(context);
+              unawaited(SttService.instance.openAppSettings());
+            },
+            child: const Text('Open Settings'),
+          ),
       ],
     ),
   );
