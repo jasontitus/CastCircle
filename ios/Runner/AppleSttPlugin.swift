@@ -390,6 +390,9 @@ class AppleSttPlugin: NSObject {
     private var authorized = false
     private var recordingStartTime: Date?
     private var recordingPath: String?
+    /// Dart's id for the open capture. It outlives the recognition session it
+    /// was started in, which can restart while the actor is speaking.
+    private var recordingSessionId: Int?
     private var tapFormat: AVAudioFormat?
     /// Bumped by every listen/stop, so a listen that had to wait for an open
     /// capture to close does not turn the microphone on after a stop.
@@ -490,7 +493,11 @@ class AppleSttPlugin: NSObject {
         case "startRecording":
             let args = call.arguments as? [String: Any] ?? [:]
             let path = args["path"] as? String ?? ""
-            startRecording(path: path, result: result)
+            startRecording(
+                path: path,
+                sessionId: args["sessionId"] as? Int,
+                result: result
+            )
         case "stopRecording":
             stopRecording(result: result)
         case "isAvailable":
@@ -623,9 +630,14 @@ class AppleSttPlugin: NSObject {
         ) else {
             // The input format changed (AirPods connected) under an open
             // capture. One file cannot hold two formats: give up that take so
-            // the actor can still be heard, then try once more.
+            // the actor can still be heard, say so, then try once more.
             if recordingPath != nil {
                 NSLog("AppleStt: input format changed, discarding open capture")
+                if let lostSessionId = recordingSessionId {
+                    channel.invokeMethod("onRecordingLost", arguments: [
+                        "sessionId": lostSessionId,
+                    ])
+                }
                 discardOpenCapture { [weak self] in
                     guard let self = self,
                           self.listenRequest == thisRequest else {
@@ -824,7 +836,11 @@ class AppleSttPlugin: NSObject {
 
     /// Start recording audio to a file alongside STT.
     /// The audio is captured from the same AVAudioEngine tap.
-    private func startRecording(path: String, result: @escaping FlutterResult) {
+    private func startRecording(
+        path: String,
+        sessionId: Int?,
+        result: @escaping FlutterResult
+    ) {
         guard audioEngine.isRunning, activeSession != nil,
               let format = tapFormat else {
             NSLog(
@@ -853,7 +869,11 @@ class AppleSttPlugin: NSObject {
                     result(false)
                     return
                 }
-                self.startRecording(path: path, result: result)
+                self.startRecording(
+                    path: path,
+                    sessionId: sessionId,
+                    result: result
+                )
             }
             return
         }
@@ -882,6 +902,7 @@ class AppleSttPlugin: NSObject {
                 return
             }
             recordingPath = path
+            recordingSessionId = sessionId
             recordingStartTime = Date()
             NSLog(
                 "AppleStt: Recording started (PCM %.0fHz %uch)",
@@ -908,6 +929,7 @@ class AppleSttPlugin: NSObject {
             return
         }
         recordingPath = nil
+        recordingSessionId = nil
         recordingStartTime = nil
         let closing = recordingPipeline.finish { capture in
             try? FileManager.default.removeItem(at: capture.cafURL)
@@ -955,6 +977,7 @@ class AppleSttPlugin: NSObject {
         }
 
         recordingPath = nil
+        recordingSessionId = nil
         recordingStartTime = nil
     }
 

@@ -16,6 +16,7 @@ class RehearsalTake {
     required this.durationMs,
     required this.matched,
     required this.sequence,
+    this.voiceHeard = true,
   });
 
   static const _prefix = 'rehearsal_';
@@ -36,10 +37,18 @@ class RehearsalTake {
   /// recording the next.
   final int sequence;
 
+  /// The level rose above that of the room. False is no proof of silence: a
+  /// quiet speaker may stay below what the microphone level can tell.
+  final bool voiceHeard;
+
   /// Whether this should be kept over [other], a take of the same line: a
-  /// matched one over one that is not, otherwise the later one.
-  bool isBetterThan(RehearsalTake other) =>
-      matched == other.matched ? sequence > other.sequence : matched;
+  /// matched one over one that is not, then one with a voice in it over one
+  /// that may be silent, otherwise the later one.
+  bool isBetterThan(RehearsalTake other) {
+    if (matched != other.matched) return matched;
+    if (!matched && voiceHeard != other.voiceHeard) return voiceHeard;
+    return sequence > other.sequence;
+  }
 
   Future<void> deleteFile() => deleteTemporaryFile(path);
 

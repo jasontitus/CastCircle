@@ -65,6 +65,33 @@ void main() {
     await stt.stop();
   });
 
+  test('the iPhone plugin reports a dropped recording with its session', () {
+    final swift = File(
+      'ios/Runner/AppleSttPlugin.swift',
+    ).readAsStringSync().replaceAll(RegExp(r'\s+'), '');
+    expect(
+      swift,
+      contains('invokeMethod("onRecordingLost",arguments:["sessionId":'),
+    );
+    expect(swift, contains('recordingSessionId=sessionId'));
+  });
+
+  // Asking opens a system activity, which pauses and resumes the app; a
+  // resume tries the line again. So only `initialize` may ask.
+  test('AndroidSttPlugin asks for the microphone in one place', () {
+    final kotlin = File(
+      'android/app/src/main/kotlin/com/tiltastech/lineguide/'
+      'AndroidSttPlugin.kt',
+    ).readAsStringSync();
+    expect('requestPermissions('.allMatches(kotlin).length, 1);
+    final initialize = kotlin.substring(
+      kotlin.indexOf('"initialize" ->'),
+      kotlin.indexOf('"listen" ->'),
+    );
+    expect(initialize, contains('requestPermissions('));
+    expect(kotlin, contains('"microphoneAllowed" ->'));
+  });
+
   test('AndroidSttPlugin sends a session id with every session event', () {
     final kotlin = File(
       'android/app/src/main/kotlin/com/tiltastech/lineguide/'

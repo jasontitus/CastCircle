@@ -88,8 +88,31 @@ class TtsService {
   Future<void>? _unloading;
 
   /// True after the model was unloaded only to free memory. It is still on
-  /// disk, so the next [init] or [speak] loads it again.
+  /// disk, so the next [init] or [speak] loads it again. Stays true until
+  /// that has worked.
   bool _reloadOnDemand = false;
+
+  /// First start in progress, shared by everyone who asks for it.
+  Future<void>? _initializing;
+
+  /// Load in progress, shared by everyone who needs the voices.
+  Future<bool>? _loading;
+  DateTime _loadStartedAt = DateTime(0);
+
+  /// Nobody waits longer than this for a load; lines then use the system
+  /// voice, and Kokoro once it is there.
+  static const _longestLoadWait = Duration(seconds: 30);
+
+  /// After a failed load, lines go on with the system voice for a while, and
+  /// after a few failures until the next [init]. Each attempt can hold a line
+  /// up for seconds.
+  static const _retryAfter = Duration(minutes: 1);
+  static const _maxFailedLoads = 3;
+  int _failedLoads = 0;
+  DateTime _loadFailedAt = DateTime(0);
+
+  @visibleForTesting
+  static DateTime Function() now = DateTime.now;
 
   /// Listenable mirror of [_kokoroLoaded] for screens that rebuild when the
   /// on-device model becomes (or stops being) ready.
@@ -119,6 +142,9 @@ class TtsService {
       0; // gen at time of current speak(), used by system TTS completion
   bool _usingSystemTts =
       false; // true only when system TTS is actively speaking
+
+  @visibleForTesting
+  Function? get completionHandler => _completionHandler;
 
   TtsEngine get activeEngine => _activeEngine;
   bool get isKokoroLoaded => _kokoroLoaded;
@@ -152,10 +178,68 @@ class TtsService {
 
   /// Try to load Kokoro after model files are downloaded.
   /// Call this when the model download completes post-init.
-  Future<bool> tryLoadKokoro() async {
+  Future<bool> tryLoadKokoro() {
+    final running = _loading;
+    if (running != null) return running;
+    if (_kokoroLoaded) return Future.value(true);
+    _loadStartedAt = now();
+    late final Future<bool> loading;
+    loading = _loadKokoro().whenComplete(() {
+      if (identical(_loading, loading)) _loading = null;
+    });
+    return _loading = loading;
+  }
+
+  Future<bool> _loadKokoro() async {
+    var loaded = false;
+    try {
+      loaded = await _loadAnyKokoro();
+    } catch (e, stack) {
+      DebugLogService.instance.logError(
+        LogCategory.tts,
+        'Kokoro load failed',
+        e,
+        stack,
+      );
+    }
+    if (loaded) {
+      _reloadOnDemand = false;
+      _failedLoads = 0;
+    } else {
+      _failedLoads++;
+      _loadFailedAt = now();
+    }
+    return loaded;
+  }
+
+  /// Bring back voices that were unloaded to free memory. [persistent] tries
+  /// even after repeated failures.
+  Future<void> _reloadKokoro({required bool persistent}) async {
+    if (_kokoroLoaded || !_reloadOnDemand) return;
+    if (_loading == null && !persistent) {
+      if (_failedLoads >= _maxFailedLoads) return;
+      if (_failedLoads > 0 && now().difference(_loadFailedAt) < _retryAfter) {
+        return;
+      }
+    }
+    final loading = tryLoadKokoro();
+    final wait = _longestLoadWait - now().difference(_loadStartedAt);
+    if (wait <= Duration.zero) return;
+    await loading.timeout(
+      wait,
+      onTimeout: () {
+        DebugLogService.instance.logError(
+          LogCategory.tts,
+          'Kokoro is still loading; not waiting for it any longer',
+        );
+        return false;
+      },
+    );
+  }
+
+  Future<bool> _loadAnyKokoro() async {
     await _unloading;
     if (_kokoroLoaded) return true;
-    _reloadOnDemand = false;
     final dlog = DebugLogService.instance;
     dlog.log(LogCategory.tts, 'tryLoadKokoro: attempting post-download load');
 
@@ -205,12 +289,16 @@ class TtsService {
     'bm_lewis',
   ];
 
-  Future<void> init() async {
-    if (_initialized) {
-      if (_reloadOnDemand) await tryLoadKokoro();
-      return;
-    }
+  /// Get ready to speak. Called again later (a rehearsal opens), it brings
+  /// back voices that were unloaded to free memory.
+  Future<void> init() {
+    if (_initialized) return _reloadKokoro(persistent: true);
+    return _initializing ??= _initialize().whenComplete(
+      () => _initializing = null,
+    );
+  }
 
+  Future<void> _initialize() async {
     // Try to load Kokoro on device: MLX on Apple platforms, sherpa-onnx on
     // Android.
     final dlog = DebugLogService.instance;
@@ -547,7 +635,7 @@ class TtsService {
 
     if (!_kokoroLoaded && _reloadOnDemand) {
       final gen = _speakGen;
-      await tryLoadKokoro();
+      await _reloadKokoro(persistent: false);
       if (gen != _speakGen) {
         if (precomputedChunks != null) {
           unawaited(releasePreparedKokoro(precomputedChunks));
@@ -1239,13 +1327,27 @@ class TtsService {
     // _fireCompletion which provides the _isSpeaking guard.
   }
 
+  /// Stop calling back a screen that is closing. A newer screen may have put
+  /// its own handlers here already; those stay.
+  void removeHandlers({
+    required Function completion,
+    required void Function() playbackStarted,
+  }) {
+    if (_completionHandler == completion) _completionHandler = null;
+    if (onPlaybackStarted == playbackStarted) onPlaybackStarted = null;
+  }
+
   /// Unload the Kokoro model from memory (keeps the files on disk). Falls back
   /// to system TTS until [tryLoadKokoro] loads it again.
   ///
   /// [reloadOnDemand] is for freeing memory while the voice is still wanted:
   /// the next [init] or [speak] loads it again.
   Future<void> unloadKokoro({bool reloadOnDemand = false}) async {
-    if (!reloadOnDemand) _reloadOnDemand = false;
+    if (!reloadOnDemand) {
+      _reloadOnDemand = false;
+      // Its files are about to go: do not let a load finish after this.
+      await _loading;
+    }
     final running = _unloading;
     if (running != null) return running;
     if (!_kokoroLoaded) return;
@@ -1283,6 +1385,7 @@ class TtsService {
   /// Delete the on-device Kokoro model to free storage.
   Future<void> deleteModel() async {
     try {
+      _reloadOnDemand = false;
       _setKokoroLoaded(false);
       _activeEngine = TtsEngine.system;
     } catch (e) {

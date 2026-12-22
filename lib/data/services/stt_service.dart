@@ -6,6 +6,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'stt_channel.dart';
 import 'debug_log_service.dart';
+import 'voice_level_detector.dart';
 
 /// Speech-to-text service.
 ///
@@ -34,6 +35,10 @@ class SttService {
 
   /// Open this app's page in the system settings (permissions).
   Future<bool> openAppSettings() => _sttChannel.openAppSettings();
+
+  /// Whether the microphone may be used, without asking for it. Null when the
+  /// platform cannot say.
+  Future<bool?> microphoneAllowed() => _sttChannel.microphoneAllowed();
   String get locale => _locale;
 
   /// Initialize the STT engine.
@@ -93,20 +98,16 @@ class SttService {
 
   // ── Input level / endpointing ──────────────────────────
   //
-  // The native tap reports mic energy ~12×/s. We smooth it with a
-  // 1-pole low-pass for UI and track how long the input has been
-  // below the speech threshold for end-of-utterance detection.
-  double _smoothedLevel = 0;
+  // The native tap reports mic energy ~12×/s. The detector smooths it and
+  // tells speech from quiet; here we track how long it has been quiet for
+  // end-of-utterance detection.
+  final _voice = VoiceLevelDetector();
   bool _recordOnlyCapture = false;
 
   DateTime? _silenceStart;
-  bool _hasSpeechInUtterance = false;
 
-  /// Mic input below this (smoothed RMS, 0..1) counts as silence.
-  static const double silenceThreshold = 0.02;
-
-  /// Smoothed mic input level (0..1) for UI animation.
-  double get inputLevel => _smoothedLevel;
+  /// Whether the microphone hears someone speaking right now.
+  bool get hearsVoice => _voice.hearsVoice;
 
   /// Called with the smoothed input level (0..1) on every level event.
   void Function(double level)? onLevel;
@@ -116,6 +117,16 @@ class SttService {
   set onAudioInterruption(
     void Function(bool began, bool shouldResume)? callback,
   ) => _sttChannel.onAudioInterruption = callback;
+
+  /// The phone dropped the recording of the current line, for example because
+  /// a headset with another audio format was connected. Listening goes on.
+  set onRecordingLost(void Function()? callback) =>
+      _sttChannel.onRecordingLost = callback == null
+      ? null
+      : (sessionId) {
+          if (sessionId != _recordingLevelSessionId) return; // an older line
+          callback();
+        };
 
   /// Input route lost (headphones unplugged) — pass-through.
   set onAudioRouteLost(void Function()? callback) =>
@@ -128,19 +139,19 @@ class SttService {
   void Function(Duration silence)? onSilence;
 
   void _handleLevel(double level) {
-    // 1-pole low-pass: responsive but non-strobing for UI
-    _smoothedLevel = 0.7 * _smoothedLevel + 0.3 * level;
-    onLevel?.call(_smoothedLevel);
+    _voice.add(level);
+    onLevel?.call(_voice.level);
 
     if (!_isListening) return;
 
-    if (_smoothedLevel >= silenceThreshold) {
-      _hasSpeechInUtterance = true;
+    if (_voice.hearsVoice) {
       _silenceStart = null;
       onSilence?.call(Duration.zero);
-    } else if (_hasSpeechInUtterance) {
+    } else if (_voice.heardVoice) {
       _silenceStart ??= DateTime.now();
       onSilence?.call(DateTime.now().difference(_silenceStart!));
+    } else {
+      _silenceStart = null;
     }
   }
 
@@ -192,8 +203,7 @@ class SttService {
     _carriedTranscript = '';
     _lastPartial = '';
     _silenceStart = null;
-    _hasSpeechInUtterance = false;
-    _smoothedLevel = 0;
+    _voice.startLine(adaptive: false);
     _sttChannel.onLevel = _handleLevel;
 
     await _startAppleSession();
@@ -269,8 +279,7 @@ class SttService {
     _carriedTranscript = '';
     _lastPartial = '';
     _silenceStart = null;
-    _hasSpeechInUtterance = false;
-    _smoothedLevel = 0;
+    _voice.startLine(adaptive: false);
     onSilence = null;
     onLevel = null;
     _sttChannel.onLevel = null;
@@ -441,9 +450,9 @@ class SttService {
     _carriedTranscript = '';
     _lastPartial = '';
     _isListening = true;
-    _hasSpeechInUtterance = false;
     _silenceStart = null;
-    _smoothedLevel = 0;
+    // Android's microphone is not boosted for us; see [VoiceLevelDetector].
+    _voice.startLine(adaptive: true);
     _sttChannel.onLevel = _handleLevel;
 
     final ok = await startRecording(path);
@@ -495,10 +504,9 @@ class SttService {
       _carriedTranscript = '';
       _lastPartial = '';
       _isListening = false;
-      _hasSpeechInUtterance = false;
       _currentLevelSessionId = null;
       _silenceStart = null;
-      _smoothedLevel = 0;
+      _voice.startLine(adaptive: false);
       onSilence = null;
       onLevel = null;
       _sttChannel.onLevel = null;

@@ -6,7 +6,6 @@ import 'package:castcircle/features/rehearsal/rehearsal_screen.dart';
 import 'package:castcircle/features/rehearsal/rehearsal_settings.dart';
 import 'package:castcircle/providers/production_providers.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'support/fake_just_audio.dart';
@@ -286,17 +285,50 @@ void main() {
     await app.settle(tester, const Duration(seconds: 8));
     expect(app.state, RehearsalState.sceneComplete);
     final index = app.lineIndex;
-    const media = MethodChannel('com.lineguide/media_controls');
-    for (final command in ['skip', 'playPause']) {
-      await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
-        media.name,
-        media.codec.encodeMethodCall(MethodCall('onMediaCommand', command)),
-        (_) {},
-      );
-      await tester.pump();
-    }
+    await app.headset(tester, 'skip');
+    await app.headset(tester, 'playPause');
     expect(app.lineIndex, index);
     expect(app.state, RehearsalState.sceneComplete);
+    await app.close(tester);
+  });
+
+  testWidgets('headset buttons wait while the actor is asked about takes', (
+    tester,
+  ) async {
+    await app.open(tester, script, character: 'FRANCISCO');
+    await app.settle(tester, const Duration(seconds: 1));
+    await app.speech.say(tester, mine);
+    await app.settle(tester, const Duration(seconds: 3));
+    expect(app.lineIndex, 3);
+    app.speech.finishing = const Duration(milliseconds: 300);
+    await app.speech.say(tester, 'You come');
+    await app.tap(tester, 'Leave rehearsal');
+
+    // Before the question, while it is up, and after the answer.
+    Future<void> pressAll(String when) async {
+      final spoken = app.spoken.length;
+      for (final command in ['skip', 'jumpBack', 'playPause']) {
+        await app.headset(tester, command);
+        await app.settle(tester, const Duration(milliseconds: 700));
+        expect(app.lineIndex, 3, reason: '$command $when');
+        expect(app.state, RehearsalState.paused, reason: '$command $when');
+        expect(app.speech.openPath, isNull, reason: '$command $when');
+      }
+      expect(app.spoken.length, spoken, reason: when);
+    }
+
+    await app.headset(tester, 'skip');
+    expect(app.lineIndex, 3);
+    await app.settle(tester);
+    expect(find.text('Stay here'), findsOneWidget);
+    await pressAll('with the question open');
+
+    await tester.tap(find.text('Discard'));
+    await tester.pump();
+    await app.headset(tester, 'skip');
+    expect(app.lineIndex, 3, reason: 'on the way out');
+    await app.settle(tester);
+    expect(find.text('HUB'), findsOneWidget);
     await app.close(tester);
   });
 
