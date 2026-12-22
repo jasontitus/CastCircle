@@ -44,9 +44,9 @@ class ProductionRepository {
   }
 
   Stream<List<models.Production>> watchAllProductions() {
-    return _db.watchAllProductions(accountNamespace).map(
-      (rows) => rows.map(_productionFromRow).toList(),
-    );
+    return _db
+        .watchAllProductions(accountNamespace)
+        .map((rows) => rows.map(_productionFromRow).toList());
   }
 
   Future<void> saveProduction(models.Production production) async {
@@ -540,10 +540,7 @@ class ProductionRepository {
   Future<Map<String, models.Recording>> getRecordings(
     String productionId,
   ) async {
-    final rows = await _db.getRecordingsOf(
-      productionId,
-      accountNamespace,
-    );
+    final rows = await _db.getRecordingsOf(productionId, accountNamespace);
     final map = <String, models.Recording>{};
     for (final row in rows) {
       map[row.scriptLineId] = _recordingFromRow(
@@ -580,34 +577,6 @@ class ProductionRepository {
     await _db.deleteRecording(id);
     return url;
   });
-
-  /// This account's take of [scriptLineId], if it has one.
-  Future<models.Recording?> getRecording(
-    String productionId,
-    String scriptLineId,
-  ) async {
-    final row = (await _db.getRecordingsOf(
-      productionId,
-      accountNamespace,
-    )).lastWhereOrNull((row) => row.scriptLineId == scriptLineId);
-    if (row == null) return null;
-    return _recordingFromRow(row, await _resolveRecordingPath(row.localPath));
-  }
-
-  /// Make [take] the latest of its line again, not uploaded yet. Returns null
-  /// when it has been deleted or replaced meanwhile.
-  Future<models.Recording?> resendRecording(models.Recording take) async {
-    final now = DateTime.now();
-    if (await _db.resendRecording(take.id, now) == 0) return null;
-    return models.Recording(
-      id: take.id,
-      scriptLineId: take.scriptLineId,
-      character: take.character,
-      localPath: take.localPath,
-      durationMs: take.durationMs,
-      recordedAt: now,
-    );
-  }
 
   /// Queue the deletion of a take's cloud copy, so it happens even if the app
   /// is offline or closed right after.

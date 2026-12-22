@@ -7,7 +7,9 @@ import 'package:castcircle/data/models/production_models.dart';
 import 'package:castcircle/data/models/script_models.dart' show Recording;
 import 'package:castcircle/data/repositories/production_repository.dart';
 import 'package:castcircle/data/services/demo_production_service.dart';
+import 'package:castcircle/data/services/stt_adaptation_service.dart';
 import 'package:castcircle/data/services/sync_queue.dart';
+import 'package:castcircle/features/recording_studio/studio_take.dart';
 import 'package:castcircle/main.dart'
     show databaseProvider, sharedPreferencesProvider;
 import 'package:castcircle/providers/production_providers.dart';
@@ -471,97 +473,54 @@ void main() {
       expect((await repository.getRecordings('p'))['l1']!.remoteUrl, isNull);
     });
 
-    group('changed while a background upload was running', () {
-      const url = 'https://x/recordings/take1.m4a';
-      late SyncQueue queue;
+    test('keeping the old take while a sync sends the new one sends the old '
+        'one again', () async {
+      await repository.saveProduction(_production('p', organizer: 'anna'));
+      final queue = SyncQueue.forTesting(
+        _Uploads(),
+        database: db,
+        currentUserId: () => 'anna',
+      );
+      addTearDown(queue.reset);
+      String file(String name) =>
+          (File('${documents.path}/$name')..createSync()).path;
+      final old = _take(
+        'old',
+        path: file('old.m4a'),
+      ).copyWith(remoteUrl: 'https://x/recordings/old.m4a');
+      final rejected = _take(
+        'rejected',
+        path: file('new.m4a'),
+        at: DateTime(2026, 2),
+      );
+      await notifier.add(old);
+      await notifier.add(rejected);
+      await queue.enqueueMissing(
+        account: 'anna',
+        productionId: 'p',
+        take: rejected,
+      );
+      final studio = StudioTake(
+        line: testLine('l1', 'To be'),
+        character: 'HAMLET',
+        productionId: 'p',
+        shared: true,
+        partialPath: '/nowhere/partial.m4a',
+        previous: old,
+        recordings: notifier,
+        queue: queue,
+        adaptation: SttAdaptationService(db),
+      )..saved = rejected;
+      await studio.keepOld(notifier.state['l1']);
 
-      setUp(() async {
-        await repository.saveProduction(_production('p', organizer: 'anna'));
-        queue = SyncQueue.forTesting(
-          _Uploads(),
-          database: db,
-          currentUserId: () => 'anna',
-        );
-        addTearDown(queue.reset);
-      });
-
-      Future<Set<String>> uploaded([Recording? take]) async {
-        await reconcileUploadedTake(
-          repository: repository,
-          queue: queue,
-          productionId: 'p',
-          uploaded: take ?? _take('take1'),
-          audioUrl: url,
-          userId: 'anna',
-          onResend: (take) => notifier.refresh('p', take),
-        );
-        return queue.pendingCloudDeletes();
-      }
-
-      test('the cloud copy goes too', () async {
-        await notifier.add(_take('take1'));
-        expect(await uploaded(), isEmpty);
-        await notifier.remove('l1');
-        expect(await uploaded(), {url});
-      });
-
-      test('a newer take replaces it by itself', () async {
-        await notifier.add(_take('take1'));
-        await notifier.remove('l1');
-        await notifier.add(_take('take2'));
-        expect(await uploaded(), isEmpty);
-      });
-
-      group('and the actor kept the old take:', () {
-        final rejected = _take('take2', at: DateTime(2026, 2));
-        late Recording old;
-        setUp(() {
-          final file = File('${documents.path}/take1.m4a')..createSync();
-          old = _take('take1', path: file.path);
-        });
-
-        for (final shared in [true, false]) {
-          test('the old one goes up again as the latest '
-              '(shared before: $shared)', () async {
-            await notifier.add(shared ? old.copyWith(remoteUrl: url) : old);
-            expect(await uploaded(rejected), isEmpty);
-
-            final job = queue.pending.single;
-            expect(job.recordingId, 'take1');
-            expect(job.localPath, old.localPath);
-            expect(job.userId, 'anna');
-            expect(job.recordedAt.isAfter(rejected.recordedAt), isTrue);
-            // Not uploaded yet, so a sync sends it if this job is lost.
-            for (final take in [
-              notifier.state['l1']!,
-              (await repository.getRecordings('p'))['l1']!,
-            ]) {
-              expect(take.id, 'take1');
-              expect(take.remoteUrl, isNull);
-              expect(take.recordedAt.isAfter(rejected.recordedAt), isTrue);
-            }
-          });
-        }
-
-        test('nothing is sent when its file is gone', () async {
-          await notifier.add(_take('take1').copyWith(remoteUrl: url));
-          await uploaded(rejected);
-          expect(queue.pending, isEmpty);
-          expect(notifier.state['l1']!.remoteUrl, url);
-        });
-
-        test('nothing is sent while the actor still has the new one', () async {
-          await notifier.add(rejected.copyWith(remoteUrl: url));
-          await uploaded(rejected);
-          expect(queue.pending, isEmpty);
-        });
-      });
-
-      test('leaving the production is not deleting the take', () async {
-        await notifier.add(_take('take1'));
-        await repository.deleteProduction('p');
-        expect(await uploaded(), isEmpty);
-      });
+      final job = queue.pending.single;
+      expect(job.localPath, old.localPath);
+      expect(job.userId, 'anna');
+      expect(job.recordedAt.isAfter(rejected.recordedAt), isTrue);
+      // Not uploaded yet, so a sync sends it if this job is lost.
+      final stored = (await repository.getRecordings('p'))['l1']!;
+      expect(stored.id, job.recordingId);
+      expect(stored.remoteUrl, isNull);
     });
 
     test('a take without a production is an error, not a silent loss', () {

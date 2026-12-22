@@ -9,6 +9,7 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
 import '../database/app_database.dart';
+import '../models/script_models.dart' as models;
 import 'debug_log_service.dart';
 import 'demo_production_service.dart';
 import 'recording_paths.dart';
@@ -31,7 +32,7 @@ class SyncJob {
   String localPath;
   final int durationMs;
   final DateTime createdAt;
-  final DateTime recordedAt;
+  DateTime recordedAt;
   int retryCount;
 
   /// Set as soon as the bytes upload succeeds. Persisting this before later
@@ -419,6 +420,7 @@ class SyncQueue {
       _currentUserId = _supabaseUserId,
       _connectivityChanges = Connectivity().onConnectivityChanged,
       _deleteFromCloud = _deleteSupabaseRecording,
+      _takeInCloudAt = _supabaseTakeAt,
       _flushCleanup = SupabaseService.instance.flushRecordingCleanupDeferred;
 
   static String? _supabaseUserId() {
@@ -434,6 +436,16 @@ class SyncQueue {
         audioUrl: row.audioUrl,
       );
 
+  static Future<DateTime?> _supabaseTakeAt(SyncJob job) async {
+    final supabase = SupabaseService.instance;
+    final me = supabase.currentUser?.id;
+    for (final row in await supabase.fetchRecordings(job.productionId)) {
+      if (row['line_id'] != job.lineId || row['user_id'] != me) continue;
+      return DateTime.tryParse(row['recorded_at'] as String? ?? '');
+    }
+    return null;
+  }
+
   @visibleForTesting
   SyncQueue.forTesting(
     this._uploader, {
@@ -443,12 +455,14 @@ class SyncQueue {
     AppDatabase? database,
     String? Function()? currentUserId,
     Future<void> Function(RecordingDeleteRow row)? deleteFromCloud,
+    Future<DateTime?> Function(SyncJob job)? takeInCloudAt,
     Future<void> Function(String productionId)? flushCleanup,
     Stream<List<ConnectivityResult>> connectivityChanges = const Stream.empty(),
   }) : _database = database,
        _connectivityChanges = connectivityChanges,
        _currentUserId = currentUserId ?? (() => null),
        _deleteFromCloud = deleteFromCloud ?? ((_) async {}),
+       _takeInCloudAt = takeInCloudAt ?? ((_) async => null),
        _flushCleanup = flushCleanup ?? ((_) async {}),
        _persistence =
            persistence ??
@@ -472,6 +486,9 @@ class SyncQueue {
   final AppDatabase? _database;
   final String? Function() _currentUserId;
   final Future<void> Function(RecordingDeleteRow row) _deleteFromCloud;
+
+  /// When the take of this line that the cloud has was recorded.
+  final Future<DateTime?> Function(SyncJob job) _takeInCloudAt;
   final Future<void> Function(String productionId) _flushCleanup;
   final Stream<List<ConnectivityResult>> _connectivityChanges;
   final _dlog = DebugLogService.instance;
@@ -503,6 +520,10 @@ class SyncQueue {
   int get durableGeneration => _durableGeneration;
 
   Future<void> Function(SyncJob job, String remoteUrl)? onUploaded;
+
+  /// The cloud has a later take of the line by the same person, so it did not
+  /// take this one.
+  void Function(SyncJob job)? onSuperseded;
 
   /// A take has failed several times. It stays queued and is still retried.
   void Function(SyncJob job, Object error)? onGaveUp;
@@ -558,6 +579,7 @@ class SyncQueue {
     stop();
     _lastUserId = null;
     onUploaded = null;
+    onSuperseded = null;
     onGaveUp = null;
     onFileMissing = null;
   }
@@ -613,6 +635,37 @@ class SyncQueue {
       '${replaced ? ' (replaced prior take)' : ''}',
     );
     if (!_processing) unawaited(_processQueue());
+  }
+
+  /// [enqueue] a take that a sync did not find in the cloud, unless it was
+  /// uploaded, queued, replaced or deleted since the sync looked.
+  Future<void> enqueueMissing({
+    required String account,
+    required String productionId,
+    required models.Recording take,
+  }) async {
+    await _restorePersisted();
+    if (_database case final database?) {
+      final stored = await database.getRecording(take.id);
+      if (stored == null || stored.remoteUrl != null) return;
+    }
+    final queued = [..._pending, ..._failed].any(
+      (job) =>
+          !job.cancelled &&
+          job.isTakeOf(productionId, take.scriptLineId, account) &&
+          !job.recordedAt.isBefore(take.recordedAt),
+    );
+    if (queued) return;
+    enqueue(
+      account: account,
+      productionId: productionId,
+      characterName: take.character,
+      lineId: take.scriptLineId,
+      recordingId: take.id,
+      localPath: take.localPath,
+      durationMs: take.durationMs,
+      recordedAt: take.recordedAt,
+    );
   }
 
   @visibleForTesting
@@ -672,6 +725,7 @@ class SyncQueue {
             await _drainPersistence();
             continue;
           }
+          if (await _dropIfGivenUp(job)) continue;
 
           if (job.remoteUrl == null) {
             job.localPath = await RecordingPaths.locate(job.localPath);
@@ -728,6 +782,7 @@ class SyncQueue {
             _queueUpsert(job, PersistedSyncJobState.pending);
             await _drainPersistence();
             if (_mutations.isNotEmpty) return;
+            if (await _dropIfGivenUp(job)) continue;
           }
 
           if (!job.cloudMetadataSaved) {
@@ -738,14 +793,19 @@ class SyncQueue {
               superseded = true;
             }
             if (!_pending.contains(job)) continue;
+            if (superseded && await _makeLatest(job)) continue;
+            if (!_pending.contains(job)) continue;
             job.cloudMetadataSaved = true;
             _queueUpsert(job, PersistedSyncJobState.pending);
             await _drainPersistence();
             if (_mutations.isNotEmpty) return;
           }
 
-          // The cloud kept a newer take, so this URL is not the line's.
-          if (!superseded) await onUploaded?.call(job, job.remoteUrl!);
+          if (superseded) {
+            onSuperseded?.call(job);
+          } else {
+            await onUploaded?.call(job, job.remoteUrl!);
+          }
 
           failure = await _discardOrphans(job);
           if (failure != null) job.cancelled = true; // only cleaning up now
@@ -788,6 +848,7 @@ class SyncQueue {
     } catch (error) {
       _lastPersistenceError = error;
       _schedulePersistenceRetry();
+      return;
     }
 
     // Persistence owns the retry cadence while any generation is dirty.
@@ -799,6 +860,46 @@ class SyncQueue {
     } else {
       _scheduleUploadRetry();
     }
+  }
+
+  /// Drop [job] when its take was deleted or replaced on this device and the
+  /// queue did not hear of it, for example because the app was closed.
+  Future<bool> _dropIfGivenUp(SyncJob job) async {
+    final database = _database;
+    final take = job.recordingId;
+    if (database == null || take == null) return false;
+    if (await database.getRecording(take) != null) return false;
+    // Whoever leaves a production does not delete their takes.
+    final left = !await database.hasProduction(job.productionId);
+    if (!_pending.contains(job)) return true;
+    if (left) {
+      job.productionGone = true;
+      _pending.remove(job);
+      _queueDelete(job.queueKey);
+    } else {
+      await _cancelJob(job);
+    }
+    return true;
+  }
+
+  /// The cloud refused the take of [job] because it has a later one. When that
+  /// one is from the future, the clock of this device is behind: a take made
+  /// just now is the latest all the same, so say so.
+  Future<bool> _makeLatest(SyncJob job) async {
+    final now = DateTime.now();
+    final age = now.difference(job.recordedAt);
+    if (age.isNegative || age > const Duration(minutes: 2)) return false;
+    final other = await _takeInCloudAt(job);
+    if (other == null || !other.isAfter(now)) return false;
+    if (!_pending.contains(job)) return true;
+    job
+      ..recordedAt = other.toLocal().add(const Duration(seconds: 1))
+      ..remoteUrl = null; // the server has already dropped the file
+    if (job.recordingId case final take?) {
+      await _database?.setRecordedAt(take, job.recordedAt);
+    }
+    _queueUpsert(job, PersistedSyncJobState.pending);
+    return true;
   }
 
   /// Discard the uploads [job] no longer needs. Returns the error that left
@@ -897,38 +998,42 @@ class SyncQueue {
     bool isTake(SyncJob job) => job.isTakeOf(productionId, lineId, me);
     final jobs = [..._pending.where(isTake), ..._failed.where(isTake)];
     for (final job in jobs) {
-      job.cancelled = true;
-      _pending.remove(job);
-      _failed.remove(job);
-      final url = job.remoteUrl;
-      final orphans = {
-        ...job.orphanedRemoteUrls,
-        if (url != null && !job.cloudMetadataSaved) url,
-      };
-      // Any of these can be the take the cast hears: the reply that said so
-      // may have been lost. Those are deleted; the rest is only a file.
-      for (final audioUrl in {...orphans, ?url}) {
-        await deleteFromCloud(
-          productionId: productionId,
-          lineId: lineId,
-          userId: job.userId,
-          audioUrl: audioUrl,
-        );
-      }
-      if (orphans.isEmpty) {
-        _queueDelete(job.queueKey);
-        continue;
-      }
-      final cleanup = job.snapshot()
-        ..orphanedRemoteUrls.clear()
-        ..orphanedRemoteUrls.addAll(orphans);
-      _pending.add(cleanup);
-      _queueUpsert(cleanup, PersistedSyncJobState.pending);
+      await _cancelJob(job);
     }
     if (jobs.isEmpty) return;
     _dlog.log(LogCategory.network, 'SyncQueue: cancelled line=$lineId');
     await _drainPersistence();
     if (!_processing) unawaited(_processQueue());
+  }
+
+  Future<void> _cancelJob(SyncJob job) async {
+    job.cancelled = true;
+    _pending.remove(job);
+    _failed.remove(job);
+    final url = job.remoteUrl;
+    final orphans = {
+      ...job.orphanedRemoteUrls,
+      if (url != null && !job.cloudMetadataSaved) url,
+    };
+    // Any of these can be the take the cast hears: the reply that said so
+    // may have been lost. Those are deleted; the rest is only a file.
+    for (final audioUrl in {...orphans, ?url}) {
+      await deleteFromCloud(
+        productionId: job.productionId,
+        lineId: job.lineId,
+        userId: job.userId,
+        audioUrl: audioUrl,
+      );
+    }
+    if (orphans.isEmpty) {
+      _queueDelete(job.queueKey);
+      return;
+    }
+    final cleanup = job.snapshot()
+      ..orphanedRemoteUrls.clear()
+      ..orphanedRemoteUrls.addAll(orphans);
+    _pending.add(cleanup);
+    _queueUpsert(cleanup, PersistedSyncJobState.pending);
   }
 
   /// Delete the cloud copy of a take. Recorded durably first, so it happens
@@ -1000,7 +1105,12 @@ class SyncQueue {
           'line=${row.lineId}',
           error,
         );
-        await database.markRecordingDeleteFailed(row, error);
+        try {
+          await database.markRecordingDeleteFailed(row, error);
+        } catch (_) {
+          // The note is still there, so it is tried again. A full device must
+          // not keep the takes below from being sent.
+        }
       }
     }
   }
