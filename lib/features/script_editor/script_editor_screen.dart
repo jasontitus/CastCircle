@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
@@ -7,17 +8,17 @@ import 'package:go_router/go_router.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:path/path.dart' as p;
 import 'package:share_plus/share_plus.dart';
-import 'package:uuid/uuid.dart';
 
 import '../../core/responsive.dart';
 import '../../core/theme/app_theme.dart';
 import '../../data/models/production_models.dart';
 import '../../data/models/script_models.dart';
-import '../../data/services/analytics_service.dart';
+import '../../data/services/debug_log_service.dart';
 import '../../data/services/script_export.dart';
 import '../../data/services/supabase_service.dart';
 import '../../providers/production_providers.dart';
-import '../script_import/pdf_page_view.dart';
+import 'line_editor.dart';
+import 'script_edit.dart';
 import 'validation_panel.dart';
 import '../../core/toast.dart';
 
@@ -44,27 +45,13 @@ class _ScriptEditorScreenState extends ConsumerState<ScriptEditorScreen> {
   bool _showDirections = true;
   bool _reorderMode = false;
   bool _showLowConfidenceOnly = false;
-  ScriptLine? _selectedLine; // for tablet master-detail
-
-  /// Detail-panel text controller, owned here and re-targeted only when the
-  /// selected line changes. Creating one inside _buildDetailPanel leaked a
-  /// controller per rebuild AND wiped the user's in-progress edit on every
-  /// rebuild.
-  TextEditingController? _detailController;
-  String? _detailControllerLineId;
-
-  TextEditingController _detailControllerFor(ScriptLine line) {
-    if (_detailControllerLineId != line.id) {
-      _detailController?.dispose();
-      _detailController = TextEditingController(text: line.text);
-      _detailControllerLineId = line.id;
-    }
-    return _detailController!;
-  }
+  String? _selectedLineId; // for tablet master-detail
+  final _detailController = LineEditorController();
 
   @override
   void dispose() {
-    _detailController?.dispose();
+    // Undo belongs to this screen; don't leave it behind on the next one.
+    scheduleMicrotask(ScriptUndo.withdraw);
     super.dispose();
   }
 
@@ -134,6 +121,7 @@ class _ScriptEditorScreenState extends ConsumerState<ScriptEditorScreen> {
         title: Text(script.title),
         leading: IconButton(
           icon: const Icon(Icons.arrow_back),
+          tooltip: 'Back',
           onPressed: () => context.pop(),
         ),
         actions: [
@@ -281,7 +269,7 @@ class _ScriptEditorScreenState extends ConsumerState<ScriptEditorScreen> {
             height: 56,
             child: ListView(
               scrollDirection: Axis.horizontal,
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
               children: [
                 FilterChip(
                   label: const Text('All'),
@@ -375,7 +363,9 @@ class _ScriptEditorScreenState extends ConsumerState<ScriptEditorScreen> {
                   const SizedBox(width: 8),
                   Expanded(
                     child: Text(
-                      'Long press and drag to reorder',
+                      _canReorder
+                          ? 'Long press and drag to reorder'
+                          : 'Choose "All" above to reorder lines',
                       style: Theme.of(context).textTheme.bodySmall?.copyWith(
                         color: Theme.of(
                           context,
@@ -392,94 +382,45 @@ class _ScriptEditorScreenState extends ConsumerState<ScriptEditorScreen> {
             ),
           // Script lines (with optional detail panel on tablets)
           Expanded(
-            child: Responsive.isWide(context)
+            child: _useDetailPanel(context)
                 ? Row(
                     children: [
                       // Line list (left side)
                       Expanded(
                         flex: 3,
-                        child: ListView.builder(
-                          padding: const EdgeInsets.symmetric(horizontal: 16),
-                          itemCount: filteredLines.length,
-                          itemBuilder: (context, index) {
-                            final line = filteredLines[index];
-                            final isSelected = _selectedLine?.id == line.id;
-                            return Container(
-                              decoration: isSelected
-                                  ? BoxDecoration(
-                                      color: Theme.of(context)
-                                          .colorScheme
-                                          .primaryContainer
-                                          .withValues(alpha: 0.3),
-                                      borderRadius: BorderRadius.circular(8),
-                                    )
-                                  : null,
-                              child: GestureDetector(
-                                onTap: () =>
-                                    setState(() => _selectedLine = line),
-                                child: AbsorbPointer(
-                                  child: _buildLineCard(
-                                    context,
-                                    line,
-                                    charColors,
-                                  ),
-                                ),
-                              ),
-                            );
-                          },
+                        child: _buildLineList(
+                          context,
+                          script,
+                          filteredLines,
+                          charColors,
+                          onTap: _selectLine,
                         ),
                       ),
                       const VerticalDivider(width: 1),
                       // Detail panel (right side)
                       Expanded(
                         flex: 2,
-                        child: _selectedLine != null
-                            ? _buildDetailPanel(
-                                context,
-                                _selectedLine!,
-                                charColors,
-                              )
+                        child: _selectedLineId != null
+                            ? _buildDetailPanel(_selectedLineId!)
                             : Center(
                                 child: Text(
                                   'Select a line to edit',
                                   style: TextStyle(
-                                    color: Theme.of(context)
-                                        .colorScheme
-                                        .onSurface
-                                        .withValues(alpha: 0.4),
+                                    color: Theme.of(
+                                      context,
+                                    ).colorScheme.onSurfaceVariant,
                                   ),
                                 ),
                               ),
                       ),
                     ],
                   )
-                : _reorderMode && _selectedCharacter == null
-                ? ReorderableListView.builder(
-                    padding: const EdgeInsets.symmetric(horizontal: 16),
-                    itemCount: filteredLines.length,
-                    onReorder: (oldIndex, newIndex) {
-                      _reorderLines(script, filteredLines, oldIndex, newIndex);
-                    },
-                    itemBuilder: (context, index) {
-                      return _buildLineCard(
-                        context,
-                        filteredLines[index],
-                        charColors,
-                        key: ValueKey(filteredLines[index].id),
-                        showDragHandle: true,
-                      );
-                    },
-                  )
-                : ListView.builder(
-                    padding: const EdgeInsets.symmetric(horizontal: 16),
-                    itemCount: filteredLines.length,
-                    itemBuilder: (context, index) {
-                      return _buildLineCard(
-                        context,
-                        filteredLines[index],
-                        charColors,
-                      );
-                    },
+                : _buildLineList(
+                    context,
+                    script,
+                    filteredLines,
+                    charColors,
+                    onTap: (line) => _editLine(context, line),
                   ),
           ),
         ],
@@ -487,117 +428,116 @@ class _ScriptEditorScreenState extends ConsumerState<ScriptEditorScreen> {
     );
   }
 
-  /// Tablet detail panel: shows PDF page + edit fields inline.
-  Widget _buildDetailPanel(
+  /// A phone on its side is wide enough for the panel, but too low for it.
+  static bool _useDetailPanel(BuildContext context) =>
+      Responsive.isWide(context) && MediaQuery.sizeOf(context).height >= 480;
+
+  Widget _buildLineList(
     BuildContext context,
-    ScriptLine line,
-    Map<String, Color> charColors,
-  ) {
-    final production = ref.read(currentProductionProvider);
-    final pdfPath = _effectivePdfPath(production);
-    final hasPdf =
-        pdfPath != null &&
-        line.sourcePage != null &&
-        File(pdfPath).existsSync();
-    final textController = _detailControllerFor(line);
+    ParsedScript script,
+    List<ScriptLine> lines,
+    Map<String, Color> charColors, {
+    required ValueChanged<ScriptLine> onTap,
+  }) {
+    const padding = EdgeInsets.symmetric(horizontal: 16);
+    if (_reorderMode && _canReorder) {
+      return ReorderableListView.builder(
+        padding: padding,
+        itemCount: lines.length,
+        onReorder: (oldIndex, newIndex) =>
+            _reorderLines(script, lines, oldIndex, newIndex),
+        itemBuilder: (context, index) => _buildLineCard(
+          context,
+          lines[index],
+          charColors,
+          key: ValueKey(lines[index].id),
+          showDragHandle: true,
+          onTap: onTap,
+        ),
+      );
+    }
+    return ListView.builder(
+      padding: padding,
+      itemCount: lines.length,
+      itemBuilder: (context, index) =>
+          _buildLineCard(context, lines[index], charColors, onTap: onTap),
+    );
+  }
 
+  /// Lines can only be put in order while all of them are showing.
+  bool get _canReorder => _selectedCharacter == null && !_showLowConfidenceOnly;
+
+  /// Show [line] in the tablet panel, after saving what was typed there.
+  void _selectLine(ScriptLine line) {
+    if (line.id == _selectedLineId || !_detailController.commit()) return;
+    setState(() => _selectedLineId = line.id);
+  }
+
+  Widget _buildDetailPanel(String lineId) {
     return Padding(
-      padding: const EdgeInsets.all(16),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          // Header
-          Row(
-            children: [
-              if (line.character.isNotEmpty) ...[
-                CircleAvatar(
-                  backgroundColor: charColors[line.character] ?? Colors.grey,
-                  radius: 6,
-                ),
-                const SizedBox(width: 8),
-                Text(
-                  line.character,
-                  style: TextStyle(
-                    fontWeight: FontWeight.bold,
-                    color: charColors[line.character],
-                  ),
-                ),
-                const SizedBox(width: 8),
-              ],
-              Text(
-                'Line #${line.orderIndex}  ${line.pageLineRef}',
-                style: Theme.of(context).textTheme.bodySmall,
-              ),
-              if (line.ocrConfidence != null && line.ocrConfidence! < 0.85) ...[
-                const SizedBox(width: 8),
-                Icon(
-                  Icons.warning_amber_rounded,
-                  size: 16,
-                  color: Colors.amber.shade700,
-                ),
-                Text(
-                  ' ${(line.ocrConfidence! * 100).toInt()}%',
-                  style: TextStyle(fontSize: 12, color: Colors.amber.shade700),
-                ),
-              ],
-            ],
-          ),
-          const SizedBox(height: 12),
-
-          // PDF page viewer (if available)
-          if (hasPdf)
-            Expanded(
-              flex: 3,
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(8),
-                child: Container(
-                  decoration: BoxDecoration(
-                    border: Border.all(
-                      color: Theme.of(context).colorScheme.outline,
-                      width: 0.5,
-                    ),
-                    borderRadius: BorderRadius.circular(8),
-                  ),
-                  child: PdfPageView(
-                    key: ValueKey('editor-src-${line.id}'),
-                    pdfPath: pdfPath,
-                    pageNumber: line.sourcePage!,
-                    lineOnPage: line.sourceLineOnPage,
-                    highlightText: line.text,
-                  ),
-                ),
-              ),
-            ),
-          if (hasPdf) const SizedBox(height: 12),
-
-          // Text editor
-          Expanded(
-            flex: hasPdf ? 1 : 3,
-            child: TextField(
-              controller: textController,
-              maxLines: null,
-              expands: true,
-              textAlignVertical: TextAlignVertical.top,
-              decoration: const InputDecoration(
-                labelText: 'Line text',
-                border: OutlineInputBorder(),
-                alignLabelWithHint: true,
-              ),
-            ),
-          ),
-          const SizedBox(height: 12),
-
-          // Save button
-          FilledButton(
-            onPressed: () {
-              _updateLine(line, line.character, textController.text.trim());
-              setState(() => _selectedLine = null);
-            },
-            child: const Text('Save'),
-          ),
-        ],
+      padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+      child: PopScope(
+        onPopInvokedWithResult: (didPop, _) {
+          // Leaving the screen keeps what was typed.
+          if (didPop) _detailController.commit();
+        },
+        child: LineEditor(
+          key: ValueKey(lineId),
+          lineId: lineId,
+          controller: _detailController,
+          screenRef: ref,
+          pdfPath: _existingPdfPath(),
+          closeAfterSave: false,
+          onShowLine: (id) => setState(() => _selectedLineId = id),
+          onClose: () => setState(() => _selectedLineId = null),
+        ),
       ),
     );
+  }
+
+  /// The phone's version of the panel.
+  void _editLine(BuildContext context, ScriptLine line) {
+    var lineId = line.id;
+    final controller = LineEditorController();
+    final pdfPath = _existingPdfPath();
+    final hasPage = pdfPath != null && line.sourcePage != null;
+
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      // When the sheet embeds the page viewer, its drag-to-dismiss fights
+      // InteractiveViewer for every vertical pan (same fix as the OCR
+      // review sheet). The sheet has explicit pop buttons + tap-outside.
+      enableDrag: !hasPage,
+      constraints: hasPage
+          ? BoxConstraints(maxHeight: MediaQuery.of(context).size.height * 0.92)
+          : null,
+      builder: (sheetContext) => StatefulBuilder(
+        builder: (sheetContext, setSheetState) => Padding(
+          padding: EdgeInsets.only(
+            bottom: MediaQuery.of(sheetContext).viewInsets.bottom,
+            left: 16,
+            right: 16,
+            top: 8,
+          ),
+          child: LineEditor(
+            key: ValueKey(lineId),
+            lineId: lineId,
+            controller: controller,
+            screenRef: ref,
+            pdfPath: pdfPath,
+            onShowLine: (id) => setSheetState(() => lineId = id),
+            onClose: () => Navigator.pop(sheetContext),
+          ),
+        ),
+      ),
+    );
+  }
+
+  String? _existingPdfPath() {
+    final path = _effectivePdfPath(ref.read(currentProductionProvider));
+    return path != null && File(path).existsSync() ? path : null;
   }
 
   List<ScriptLine>? _filteredCache;
@@ -628,9 +568,7 @@ class _ScriptEditorScreenState extends ConsumerState<ScriptEditorScreen> {
       return _lowOcrCache;
     }
     _lowOcrKey = script.lines;
-    return _lowOcrCache = script.lines
-        .where((l) => l.ocrConfidence != null && l.ocrConfidence! < 0.85)
-        .length;
+    return _lowOcrCache = script.lines.where(isLowOcr).length;
   }
 
   List<ScriptLine> _filteredLines(ParsedScript script) {
@@ -642,7 +580,7 @@ class _ScriptEditorScreenState extends ConsumerState<ScriptEditorScreen> {
     for (final l in script.lines) {
       if (!_showDirections && l.lineType == LineType.stageDirection) continue;
       if (_showLowConfidenceOnly) {
-        if (l.ocrConfidence != null && l.ocrConfidence! < 0.85) out.add(l);
+        if (isLowOcr(l)) out.add(l);
         continue;
       }
       if (char != null) {
@@ -683,32 +621,32 @@ class _ScriptEditorScreenState extends ConsumerState<ScriptEditorScreen> {
     final toIdx = allLines.indexWhere((l) => l.id == targetLine.id);
     if (fromIdx < 0 || toIdx < 0) return;
 
-    // Move the line
+    // Move the line. Dropped into another scene, it becomes part of it.
     allLines.removeAt(fromIdx);
-    // Both branches of the old conditional were toIdx — the value is
-    // correct in both directions after the newIndex-- adjustment above.
-    final insertAt = toIdx;
-    allLines.insert(insertAt, movedLine);
-
-    // Reassign orderIndex
-    final reindexed = <ScriptLine>[];
-    for (var i = 0; i < allLines.length; i++) {
-      reindexed.add(allLines[i].copyWith(orderIndex: i));
-    }
-
-    // Update script
-    ref.read(currentScriptProvider.notifier).state = ParsedScript(
-      title: script.title,
-      lines: reindexed,
-      characters: script.characters,
-      // A reorder moves lines across scene boundaries — remap so each scene
-      // still covers its own lines (see ParsedScript.remapScenes).
-      scenes: ParsedScript.remapScenes(script.scenes, script.lines, reindexed),
-      rawText: script.rawText,
+    final neighbours = [
+      if (toIdx > 0) allLines[toIdx - 1],
+      if (toIdx < allLines.length) allLines[toIdx],
+    ];
+    final sameScene = neighbours.any(
+      (l) => l.act == movedLine.act && l.scene == movedLine.scene,
+    );
+    allLines.insert(
+      toIdx,
+      sameScene
+          ? movedLine
+          : movedLine.copyWith(
+              act: neighbours.first.act,
+              scene: neighbours.first.scene,
+            ),
     );
 
-    // Persist
-    persistScript(ref);
+    applyScriptEdit(
+      ref,
+      rebuildScript(script, [
+        for (final (index, line) in allLines.indexed)
+          line.copyWith(orderIndex: index),
+      ]),
+    );
   }
 
   Widget _buildLineCard(
@@ -717,12 +655,46 @@ class _ScriptEditorScreenState extends ConsumerState<ScriptEditorScreen> {
     Map<String, Color> charColors, {
     Key? key,
     bool showDragHandle = false,
+    required ValueChanged<ScriptLine> onTap,
+  }) {
+    final selected = _useDetailPanel(context) && _selectedLineId == line.id;
+    final card = _buildLineContent(
+      context,
+      line,
+      charColors,
+      showDragHandle: showDragHandle,
+    );
+    return Padding(
+      key: key,
+      padding: const EdgeInsets.symmetric(vertical: 2),
+      child: Material(
+        color: selected
+            ? Theme.of(
+                context,
+              ).colorScheme.primaryContainer.withValues(alpha: 0.3)
+            : Colors.transparent,
+        borderRadius: BorderRadius.circular(8),
+        child: MergeSemantics(
+          child: InkWell(
+            onTap: () => onTap(line),
+            borderRadius: BorderRadius.circular(8),
+            child: card,
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildLineContent(
+    BuildContext context,
+    ScriptLine line,
+    Map<String, Color> charColors, {
+    required bool showDragHandle,
   }) {
     switch (line.lineType) {
       case LineType.header:
         return Padding(
-          key: key,
-          padding: const EdgeInsets.symmetric(vertical: 16),
+          padding: const EdgeInsets.symmetric(vertical: 14),
           child: Text(
             line.text,
             style: Theme.of(
@@ -733,8 +705,7 @@ class _ScriptEditorScreenState extends ConsumerState<ScriptEditorScreen> {
 
       case LineType.stageDirection:
         return Padding(
-          key: key,
-          padding: const EdgeInsets.symmetric(vertical: 4),
+          padding: const EdgeInsets.symmetric(vertical: 2),
           child: Card(
             color: Theme.of(
               context,
@@ -745,9 +716,7 @@ class _ScriptEditorScreenState extends ConsumerState<ScriptEditorScreen> {
                 line.text,
                 style: TextStyle(
                   fontStyle: FontStyle.italic,
-                  color: Theme.of(
-                    context,
-                  ).colorScheme.onSurface.withValues(alpha: 0.6),
+                  color: Theme.of(context).colorScheme.onSurfaceVariant,
                 ),
               ),
             ),
@@ -758,727 +727,105 @@ class _ScriptEditorScreenState extends ConsumerState<ScriptEditorScreen> {
       case LineType.song:
         final color =
             charColors[line.character] ?? Theme.of(context).colorScheme.primary;
-        final hasLowConfidence =
-            line.ocrConfidence != null && line.ocrConfidence! < 0.85;
-        return Padding(
-          key: key,
-          padding: const EdgeInsets.symmetric(vertical: 2),
-          child: InkWell(
-            onTap: () => _editLine(context, line),
-            borderRadius: BorderRadius.circular(8),
-            child: Container(
-              decoration: hasLowConfidence
-                  ? BoxDecoration(
-                      border: Border(
-                        left: BorderSide(
-                          color: Colors.amber.shade700,
-                          width: 3,
-                        ),
-                      ),
-                    )
-                  : null,
-              child: Padding(
-                padding: const EdgeInsets.symmetric(vertical: 8),
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    // Page:line reference
-                    SizedBox(
-                      width: 42,
-                      child: Text(
-                        line.pageLineRef,
-                        style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                          color: Theme.of(
-                            context,
-                          ).colorScheme.onSurface.withValues(alpha: 0.35),
-                          fontSize: 10,
-                          fontFeatures: [const FontFeature.tabularFigures()],
-                        ),
-                      ),
-                    ),
-                    // Character color bar
-                    Container(
-                      width: 3,
-                      height: 20,
-                      decoration: BoxDecoration(
-                        color: color,
-                        borderRadius: BorderRadius.circular(2),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    // Content
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Row(
-                            children: [
-                              Text(
-                                line.character,
-                                style: TextStyle(
-                                  fontWeight: FontWeight.bold,
-                                  color: color,
-                                  fontSize: 13,
-                                ),
-                              ),
-                              if (hasLowConfidence) ...[
-                                const SizedBox(width: 4),
-                                Tooltip(
-                                  message:
-                                      'OCR confidence: ${(line.ocrConfidence! * 100).toInt()}%',
-                                  child: Icon(
-                                    Icons.warning_amber_rounded,
-                                    size: 14,
-                                    color: Colors.amber.shade700,
-                                  ),
-                                ),
-                              ],
-                            ],
-                          ),
-                          const SizedBox(height: 2),
-                          if (line.stageDirection.isNotEmpty)
-                            Text(
-                              '(${line.stageDirection})',
-                              style: TextStyle(
-                                fontStyle: FontStyle.italic,
-                                fontSize: 12,
-                                color: Theme.of(
-                                  context,
-                                ).colorScheme.onSurface.withValues(alpha: 0.5),
-                              ),
-                            ),
-                          Text(line.text),
-                        ],
-                      ),
-                    ),
-                    if (showDragHandle)
-                      Padding(
-                        padding: const EdgeInsets.only(left: 4),
-                        child: Icon(
-                          Icons.drag_handle,
-                          size: 20,
-                          color: Theme.of(
-                            context,
-                          ).colorScheme.onSurface.withValues(alpha: 0.3),
-                        ),
-                      ),
-                  ],
-                ),
-              ),
-            ),
-          ),
-        );
-    }
-  }
-
-  void _editLine(BuildContext context, ScriptLine line) {
-    // Mutable so the sheet can STEP between low-OCR lines in place
-    // (Prev/Next) instead of closing and reopening for each one.
-    var current = line;
-    final textController = TextEditingController(text: current.text);
-    final script = ref.read(currentScriptProvider);
-    final production = ref.read(currentProductionProvider);
-    final charNames = script?.characters.map((c) => c.name).toList() ?? [];
-    var selectedChar = line.character;
-    final newCharController = TextEditingController();
-    var isNewChar =
-        !charNames.contains(selectedChar) && selectedChar.isNotEmpty;
-
-    // Check if we have a PDF source page to show
-    final pdfPath = _effectivePdfPath(production);
-    // Whether a page can be shown at all for this file; per-line presence is
-    // re-checked at build time (the walk can step to another line).
-    final hasPdfFile = pdfPath != null && File(pdfPath).existsSync();
-    final hasPdfPage = hasPdfFile && line.sourcePage != null;
-
-    // Sheet-scoped controllers: disposed when the sheet closes —
-    // they used to leak one pair per opened edit sheet for the whole
-    // editing session.
-    showModalBottomSheet(
-      context: context,
-      isScrollControlled: true,
-      useSafeArea: true,
-      // When the sheet embeds the page viewer, its drag-to-dismiss fights
-      // InteractiveViewer for every vertical pan (same fix as the OCR
-      // review sheet). The sheet has explicit pop buttons + tap-outside.
-      enableDrag: !hasPdfPage,
-      constraints: hasPdfPage
-          ? BoxConstraints(maxHeight: MediaQuery.of(context).size.height * 0.92)
-          : null,
-      builder: (context) {
-        return StatefulBuilder(
-          builder: (context, setModalState) => Padding(
-            padding: EdgeInsets.only(
-              bottom: MediaQuery.of(context).viewInsets.bottom,
-              left: 16,
-              right: 16,
-              top: 16,
-            ),
-            child: Column(
-              mainAxisSize: hasPdfPage ? MainAxisSize.max : MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
+        final hasLowConfidence = isLowOcr(line);
+        return Container(
+          decoration: hasLowConfidence
+              ? BoxDecoration(
+                  border: Border(
+                    left: BorderSide(color: Colors.amber.shade700, width: 3),
+                  ),
+                )
+              : null,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 8),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                // ── Header row ──
-                Row(
-                  children: [
-                    Expanded(
-                      child: Text(
-                        'Edit Line #${current.orderIndex}'
-                        '${current.sourcePage != null ? '  (p${current.sourcePage})' : ''}',
-                        style: Theme.of(context).textTheme.titleMedium,
-                      ),
-                    ),
-                    PopupMenuButton<String>(
-                      icon: Icon(_lineTypeIcon(current.lineType), size: 20),
-                      tooltip: 'Change line type',
-                      onSelected: (type) {
-                        _changeLineType(current, type);
-                        Navigator.pop(context);
-                      },
-                      itemBuilder: (context) => [
-                        const PopupMenuItem(
-                          value: 'dialogue',
-                          child: Text('Dialogue'),
-                        ),
-                        const PopupMenuItem(
-                          value: 'stageDirection',
-                          child: Text('Stage Direction'),
-                        ),
-                        const PopupMenuItem(
-                          value: 'header',
-                          child: Text('Header'),
-                        ),
-                        const PopupMenuItem(value: 'song', child: Text('Song')),
-                      ],
-                    ),
-                    IconButton(
-                      icon: const Icon(Icons.splitscreen, size: 20),
-                      tooltip: 'Split line',
-                      onPressed: () {
-                        Navigator.pop(context);
-                        _splitLine(context, current);
-                      },
-                    ),
-                    IconButton(
-                      icon: const Icon(
-                        Icons.delete_outline,
-                        size: 20,
-                        color: Colors.red,
-                      ),
-                      tooltip: 'Delete line',
-                      onPressed: () {
-                        _deleteLine(current);
-                        Navigator.pop(context);
-                      },
-                    ),
-                  ],
-                ),
-
-                // ── PDF page viewer (pinch-to-zoom) ──
-                if (hasPdfFile && current.sourcePage != null) ...[
-                  const SizedBox(height: 8),
-                  Expanded(
-                    child: ClipRRect(
-                      borderRadius: BorderRadius.circular(8),
-                      child: Container(
-                        decoration: BoxDecoration(
-                          border: Border.all(
-                            color: Theme.of(context).colorScheme.outline,
-                            width: 0.5,
-                          ),
-                          borderRadius: BorderRadius.circular(8),
-                        ),
-                        child: PdfPageView(
-                          key: ValueKey('editor-sheet-${current.id}'),
-                          pdfPath: pdfPath,
-                          pageNumber: current.sourcePage!,
-                          lineOnPage: current.sourceLineOnPage,
-                          highlightText: current.text,
-                        ),
-                      ),
+                // Page:line reference
+                SizedBox(
+                  width: 42,
+                  child: Text(
+                    line.pageLineRef,
+                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                      color: Theme.of(context).colorScheme.onSurfaceVariant,
+                      fontSize: 10,
+                      fontFeatures: [const FontFeature.tabularFigures()],
                     ),
                   ),
-                  // Walk-through over the remaining low-OCR lines, same as
-                  // the import review sheet — for the far more common case
-                  // of cleaning up a script AFTER the import was accepted.
-                  Builder(
-                    builder: (innerContext) {
-                      final flagged = _lowOcrLines();
-                      final at = flagged.indexWhere((l) => l.id == current.id);
-                      void goTo(ScriptLine next) {
-                        setModalState(() {
-                          current = next;
-                          textController.text = next.text;
-                          selectedChar = next.character;
-                          isNewChar =
-                              !charNames.contains(selectedChar) &&
-                              selectedChar.isNotEmpty;
-                        });
-                      }
-
-                      return Padding(
-                        padding: const EdgeInsets.only(top: 4),
-                        child: Wrap(
-                          alignment: WrapAlignment.spaceEvenly,
-                          crossAxisAlignment: WrapCrossAlignment.center,
-                          spacing: 4,
-                          runSpacing: 4,
-                          children: [
-                            TextButton.icon(
-                              onPressed: at > 0
-                                  ? () => goTo(flagged[at - 1])
-                                  : null,
-                              icon: const Icon(Icons.chevron_left),
-                              label: const Text('Prev'),
-                            ),
-                            if (at >= 0)
-                              Text(
-                                'Low OCR ${at + 1} of ${flagged.length}',
-                                style: Theme.of(
-                                  innerContext,
-                                ).textTheme.labelSmall,
+                ),
+                // Character color bar
+                Container(
+                  width: 3,
+                  height: 20,
+                  decoration: BoxDecoration(
+                    color: color,
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                // Content
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Flexible(
+                            child: Text(
+                              line.character,
+                              style: TextStyle(
+                                fontWeight: FontWeight.bold,
+                                color: color,
+                                fontSize: 13,
                               ),
-                            TextButton.icon(
-                              icon: const Icon(Icons.delete_outline, size: 18),
-                              label: const Text('Remove'),
-                              style: TextButton.styleFrom(
-                                foregroundColor: Theme.of(
-                                  innerContext,
-                                ).colorScheme.error,
-                              ),
-                              onPressed: () {
-                                _deleteLine(current);
-                                final remaining = _lowOcrLines();
-                                if (remaining.isEmpty) {
-                                  Navigator.pop(context);
-                                } else {
-                                  goTo(
-                                    remaining[at.clamp(
-                                      0,
-                                      remaining.length - 1,
-                                    )],
-                                  );
-                                }
-                              },
                             ),
-                            TextButton.icon(
-                              icon: const Icon(
-                                Icons.check_circle_outline,
-                                size: 18,
+                          ),
+                          if (hasLowConfidence) ...[
+                            const SizedBox(width: 4),
+                            Tooltip(
+                              message:
+                                  'OCR confidence: ${(line.ocrConfidence! * 100).toInt()}%',
+                              child: Icon(
+                                Icons.warning_amber_rounded,
+                                size: 14,
+                                color: Colors.amber.shade700,
                               ),
-                              label: const Text('Looks right'),
-                              onPressed: () {
-                                // Keep any typed correction, then clear the
-                                // flag and land on the next flagged line.
-                                final typed = textController.text.trim();
-                                if (typed.isNotEmpty && typed != current.text) {
-                                  _updateLine(current, selectedChar, typed);
-                                }
-                                _clearOcrFlag(current);
-                                final remaining = _lowOcrLines();
-                                if (remaining.isEmpty) {
-                                  Navigator.pop(context);
-                                } else {
-                                  goTo(
-                                    remaining[at.clamp(
-                                      0,
-                                      remaining.length - 1,
-                                    )],
-                                  );
-                                }
-                              },
-                            ),
-                            FilledButton.icon(
-                              onPressed: at >= 0 && at < flagged.length - 1
-                                  ? () => goTo(flagged[at + 1])
-                                  : null,
-                              icon: const Icon(Icons.chevron_right),
-                              label: const Text('Next'),
                             ),
                           ],
+                        ],
+                      ),
+                      const SizedBox(height: 2),
+                      if (line.stageDirection.isNotEmpty)
+                        Text(
+                          '(${line.stageDirection})',
+                          style: TextStyle(
+                            fontStyle: FontStyle.italic,
+                            fontSize: 12,
+                            color: Theme.of(
+                              context,
+                            ).colorScheme.onSurfaceVariant,
+                          ),
                         ),
-                      );
-                    },
-                  ),
-                  const SizedBox(height: 8),
-                ],
-
-                // ── Character selector ──
-                if (current.lineType == LineType.dialogue ||
-                    current.lineType == LineType.song) ...[
-                  DropdownButtonFormField<String>(
-                    value: isNewChar ? '__new__' : selectedChar,
-                    decoration: const InputDecoration(
-                      labelText: 'Character',
-                      border: OutlineInputBorder(),
-                      isDense: true,
-                    ),
-                    items: [
-                      ...charNames.map(
-                        (name) =>
-                            DropdownMenuItem(value: name, child: Text(name)),
-                      ),
-                      const DropdownMenuItem(
-                        value: '__new__',
-                        child: Text('+ New character...'),
-                      ),
+                      Text(line.text),
                     ],
-                    onChanged: (value) {
-                      setModalState(() {
-                        if (value == '__new__') {
-                          isNewChar = true;
-                          selectedChar = '';
-                        } else {
-                          isNewChar = false;
-                          selectedChar = value ?? '';
-                        }
-                      });
-                    },
-                  ),
-                  if (isNewChar) ...[
-                    const SizedBox(height: 8),
-                    TextField(
-                      controller: newCharController,
-                      textCapitalization: TextCapitalization.characters,
-                      decoration: const InputDecoration(
-                        labelText: 'New character name',
-                        border: OutlineInputBorder(),
-                        hintText: 'e.g. DARCY',
-                        isDense: true,
-                      ),
-                    ),
-                  ],
-                  const SizedBox(height: 8),
-                ],
-
-                // ── Text editor ──
-                TextField(
-                  controller: textController,
-                  maxLines: hasPdfPage ? 3 : 4,
-                  decoration: InputDecoration(
-                    labelText: 'Line text',
-                    border: const OutlineInputBorder(),
-                    isDense: true,
-                    suffixIcon:
-                        current.ocrConfidence != null &&
-                            current.ocrConfidence! < 0.85
-                        ? Tooltip(
-                            message:
-                                'OCR confidence: ${(current.ocrConfidence! * 100).toInt()}%',
-                            child: Icon(
-                              Icons.warning_amber_rounded,
-                              color: Colors.amber.shade700,
-                              size: 20,
-                            ),
-                          )
-                        : null,
                   ),
                 ),
-                const SizedBox(height: 12),
-
-                // ── Action buttons ──
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.end,
-                  children: [
-                    TextButton(
-                      onPressed: () => Navigator.pop(context),
-                      child: const Text('Cancel'),
+                if (showDragHandle)
+                  Padding(
+                    padding: const EdgeInsets.only(left: 4),
+                    child: Icon(
+                      Icons.drag_handle,
+                      size: 20,
+                      color: Theme.of(
+                        context,
+                      ).colorScheme.onSurface.withValues(alpha: 0.3),
                     ),
-                    const SizedBox(width: 8),
-                    FilledButton(
-                      onPressed: () {
-                        final finalChar = isNewChar
-                            ? newCharController.text.trim().toUpperCase()
-                            : selectedChar;
-                        _updateLine(
-                          current, // the line currently shown, not the one
-                          finalChar, // the sheet was opened with
-                          textController.text.trim(),
-                        );
-                        Navigator.pop(context);
-                      },
-                      child: const Text('Save'),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 12),
+                  ),
               ],
             ),
           ),
         );
-      },
-    ).whenComplete(() {
-      textController.dispose();
-      newCharController.dispose();
-    });
-  }
-
-  IconData _lineTypeIcon(LineType type) {
-    switch (type) {
-      case LineType.dialogue:
-        return Icons.chat_bubble_outline;
-      case LineType.stageDirection:
-        return Icons.directions_walk;
-      case LineType.header:
-        return Icons.title;
-      case LineType.song:
-        return Icons.music_note;
     }
-  }
-
-  void _changeLineType(ScriptLine line, String typeStr) {
-    final script = ref.read(currentScriptProvider);
-    if (script == null) return;
-
-    final newType = LineType.values.byName(typeStr);
-    final updatedLines = script.lines.map((l) {
-      if (l.id == line.id) {
-        return l.copyWith(
-          lineType: newType,
-          character:
-              newType == LineType.stageDirection || newType == LineType.header
-              ? ''
-              : l.character,
-        );
-      }
-      return l;
-    }).toList();
-
-    _rebuildScript(script, updatedLines);
-  }
-
-  void _splitLine(BuildContext context, ScriptLine line) {
-    final controller = TextEditingController(text: line.text);
-
-    showDialog(
-      // Dispose when the dialog closes — same leak class as the edit sheet
-      // controllers fixed earlier (this site was missed).
-      context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('Split Line'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const Text(
-              'Place your cursor where you want to split, '
-              'then tap Split.',
-            ),
-            const SizedBox(height: 12),
-            TextField(
-              controller: controller,
-              maxLines: 4,
-              decoration: const InputDecoration(
-                border: OutlineInputBorder(),
-                hintText: 'Tap to position cursor at split point',
-              ),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () {
-              final pos = controller.selection.baseOffset;
-              if (pos > 0 && pos < line.text.length) {
-                _applySplit(line, pos);
-              }
-              Navigator.pop(context);
-            },
-            child: const Text('Split'),
-          ),
-        ],
-      ),
-    ).whenComplete(controller.dispose);
-  }
-
-  void _applySplit(ScriptLine line, int splitPos) {
-    final script = ref.read(currentScriptProvider);
-    if (script == null) return;
-
-    final firstText = line.text.substring(0, splitPos).trim();
-    final secondText = line.text.substring(splitPos).trim();
-    if (firstText.isEmpty || secondText.isEmpty) return;
-
-    final newLine = ScriptLine(
-      // Fresh uuid, NOT "<id>_split": splitting the same line twice minted the
-      // same id twice — duplicate ValueKeys crash the reorder list, and the
-      // cloud push (which preserves ids) collapses or rejects the pair.
-      id: const Uuid().v4(),
-      act: line.act,
-      scene: line.scene,
-      lineNumber: line.lineNumber + 1,
-      orderIndex: line.orderIndex + 1,
-      character: line.character,
-      text: secondText,
-      lineType: line.lineType,
-      stageDirection: '',
-    );
-
-    final updatedLines = <ScriptLine>[];
-    for (final l in script.lines) {
-      if (l.id == line.id) {
-        updatedLines.add(l.copyWith(text: firstText));
-        updatedLines.add(newLine);
-      } else {
-        updatedLines.add(l);
-      }
-    }
-
-    _rebuildScript(script, updatedLines);
-  }
-
-  /// Lines still flagged as low-confidence OCR, in script order — the
-  /// walk-through list for the editor's page viewer (mirrors the import
-  /// review screen, for the far more common case of fixing a script AFTER
-  /// the import was accepted).
-  List<ScriptLine> _lowOcrLines() {
-    final script = ref.read(currentScriptProvider);
-    if (script == null) return const [];
-    return [
-      for (final l in script.lines)
-        if (l.ocrConfidence != null && l.ocrConfidence! < 0.85) l,
-    ];
-  }
-
-  /// "Looks right": the OCR text is fine as-is — clear the flag so the line
-  /// leaves the Low OCR filter and the walk-through. Text is untouched.
-  void _clearOcrFlag(ScriptLine line) {
-    final script = ref.read(currentScriptProvider);
-    if (script == null) return;
-    final updatedLines = [
-      for (final l in script.lines)
-        if (l.id == line.id)
-          l.copyWith(
-            ocrConfidence: () => null,
-            reviewStatus: OcrReviewStatus.ok,
-          )
-        else
-          l,
-    ];
-    ref.read(currentScriptProvider.notifier).state = ParsedScript(
-      title: script.title,
-      lines: updatedLines,
-      characters: script.characters,
-      scenes: script.scenes,
-      rawText: script.rawText,
-    );
-    scheduleScriptSave(ref);
-  }
-
-  void _deleteLine(ScriptLine line) {
-    final script = ref.read(currentScriptProvider);
-    if (script == null) return;
-    AnalyticsService.instance.logScriptEdited(action: 'delete_line');
-
-    final updatedLines = script.lines.where((l) => l.id != line.id).toList();
-    _rebuildScript(script, updatedLines);
-  }
-
-  void _rebuildScript(ParsedScript script, List<ScriptLine> updatedLines) {
-    final charCounts = <String, int>{};
-    for (final line in updatedLines) {
-      if (line.lineType == LineType.dialogue && line.character.isNotEmpty) {
-        charCounts[line.character] = (charCounts[line.character] ?? 0) + 1;
-      }
-    }
-    // Carry genders across the rebuild. ScriptCharacter defaults to female, so
-    // omitting this reset the WHOLE cast's gender on any line edit — and the
-    // autosave below then persisted it, giving every male character a female
-    // voice for the rest of the session.
-    final existingGenders = {
-      for (final c in script.characters) c.name: c.gender,
-    };
-    var colorIdx = 0;
-    final characters = charCounts.entries.toList()
-      ..sort((a, b) => b.value.compareTo(a.value));
-    final charList = characters
-        .map(
-          (e) => ScriptCharacter(
-            name: e.key,
-            colorIndex: colorIdx++,
-            lineCount: e.value,
-            gender: existingGenders[e.key] ?? CharacterGender.female,
-          ),
-        )
-        .toList();
-
-    ref.read(currentScriptProvider.notifier).state = ParsedScript(
-      title: script.title,
-      lines: updatedLines,
-      characters: charList,
-      // Positional scene ranges must follow line insertions/deletions or
-      // rehearsal plays the wrong slice (see ParsedScript.remapScenes).
-      // A no-op when the edit didn't change line count or order.
-      scenes: ParsedScript.remapScenes(
-        script.scenes,
-        script.lines,
-        updatedLines,
-      ),
-      rawText: script.rawText,
-    );
-    // Editor mutations used to live in memory only — an app kill, or
-    // simply opening another production, silently discarded them.
-    scheduleScriptSave(ref);
-  }
-
-  void _updateLine(ScriptLine original, String newChar, String newText) {
-    final script = ref.read(currentScriptProvider);
-    if (script == null) return;
-    AnalyticsService.instance.logScriptEdited(action: 'edit_line');
-
-    final updatedLines = script.lines.map((l) {
-      if (l.id == original.id) {
-        return l.copyWith(character: newChar, text: newText);
-      }
-      return l;
-    }).toList();
-
-    // Recalculate characters
-    final charCounts = <String, int>{};
-    for (final line in updatedLines) {
-      if (line.lineType == LineType.dialogue && line.character.isNotEmpty) {
-        charCounts[line.character] = (charCounts[line.character] ?? 0) + 1;
-      }
-    }
-    // Same gender preservation as _rebuildScript — without it, editing a
-    // single line's text resets every character's gender.
-    final existingGenders = {
-      for (final c in script.characters) c.name: c.gender,
-    };
-    var colorIdx = 0;
-    final characters = charCounts.entries.toList()
-      ..sort((a, b) => b.value.compareTo(a.value));
-    final charList = characters
-        .map(
-          (e) => ScriptCharacter(
-            name: e.key,
-            colorIndex: colorIdx++,
-            lineCount: e.value,
-            gender: existingGenders[e.key] ?? CharacterGender.female,
-          ),
-        )
-        .toList();
-
-    ref.read(currentScriptProvider.notifier).state = ParsedScript(
-      title: script.title,
-      lines: updatedLines,
-      characters: charList,
-      // Positional scene ranges must follow line insertions/deletions or
-      // rehearsal plays the wrong slice (see ParsedScript.remapScenes).
-      // A no-op when the edit didn't change line count or order.
-      scenes: ParsedScript.remapScenes(
-        script.scenes,
-        script.lines,
-        updatedLines,
-      ),
-      rawText: script.rawText,
-    );
-    // Editor mutations used to live in memory only — an app kill, or
-    // simply opening another production, silently discarded them.
-    scheduleScriptSave(ref);
   }
 
   Future<void> _export(
@@ -1534,10 +881,17 @@ class _ScriptEditorScreenState extends ConsumerState<ScriptEditorScreen> {
             : Rect.zero,
       );
     } catch (e) {
+      DebugLogService.instance.logError(
+        LogCategory.error,
+        'Script export failed',
+        e,
+      );
       if (!context.mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showAutoToast(SnackBar(content: Text('Export failed: $e')));
+      ScaffoldMessenger.of(context).showAutoToast(
+        const SnackBar(
+          content: Text("Couldn't export the script. Please try again."),
+        ),
+      );
     }
   }
 
