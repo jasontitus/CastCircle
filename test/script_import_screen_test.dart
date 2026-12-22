@@ -153,8 +153,17 @@ void main() {
     await app.close();
   });
 
+  /// The stored PDF of the production's script; now that of an earlier one.
+  File earlierPdf(AppHarness app) {
+    final id = app.container.read(currentProductionProvider)!.id;
+    return File('${app.documents.path}/scripts/$id.pdf')
+      ..createSync(recursive: true)
+      ..writeAsStringSync('earlier');
+  }
+
   testWidgets('an import that cannot be stored is not added later', (t) async {
     final (app, service) = await openImport(t);
+    final pdf = earlierPdf(app);
     final db = app.container.read(databaseProvider);
     await t.runAsync(
       () => db.customStatement(
@@ -168,6 +177,7 @@ void main() {
     await tapText(t, app, 'Accept Script');
     expect(find.textContaining("hasn't been added"), findsOneWidget);
     expect(app.container.read(currentScriptProvider), isNull);
+    expect(pdf.readAsStringSync(), 'earlier');
 
     await t.runAsync(() async {
       await db.customStatement('DROP TRIGGER full');
@@ -176,6 +186,26 @@ void main() {
     });
     await tapText(t, app, 'Accept Script');
     expect(app.location, contains('/production'));
+    expect(pdf.readAsStringSync(), 'pdf');
+    expect(app.container.read(currentProductionProvider)!.scriptPath, pdf.path);
+    await app.close();
+  });
+
+  testWidgets('a script whose PDF cannot be stored is added without it', (
+    t,
+  ) async {
+    final (app, service) = await openImport(t);
+    final pdf = earlierPdf(app);
+    Directory('${pdf.path}.incoming').createSync(); // in the way of the copy
+    await tapText(t, app, 'Import PDF');
+    service.result.complete(demoScript());
+    await app.settle();
+    await tapText(t, app, 'Accept Script');
+    expect(find.textContaining("PDF couldn't be stored"), findsOneWidget);
+    expect(find.textContaining("hasn't been added"), findsNothing);
+    expect(app.location, contains('/production'));
+    expect(app.container.read(currentScriptProvider), isNotNull);
+    expect(pdf.existsSync(), isFalse); // not the pages of this script
     await app.close();
   });
 

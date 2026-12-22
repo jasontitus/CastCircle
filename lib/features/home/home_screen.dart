@@ -788,7 +788,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
 
     // Persist the local row and, when signed in, its cloud-create outbox
     // atomically before navigating. The outbox owns retries across restarts
-    // and preserves this exact id/join code until Supabase confirms both.
+    // and preserves this exact id until Supabase confirms it.
     dlog.log(
       LogCategory.general,
       '_submitProduction: persisting production id=$productionId',

@@ -259,6 +259,39 @@ void main() {
     await app.close();
   });
 
+  testWidgets('a take that a later one replaced is not waiting to be shared', (
+    t,
+  ) async {
+    final (app, lines) = await openBrowser(t);
+    await t.runAsync(() async {
+      final recordings = app.container.read(recordingsProvider.notifier);
+      await recordings.markSuperseded(lines.first.id, 'take0');
+    });
+    await app.settle();
+    for (final reread in [false, true]) {
+      if (reread) {
+        await t.runAsync(
+          () => app.container
+              .read(recordingsProvider.notifier)
+              .loadForProduction('p1'),
+        );
+        await app.settle();
+      }
+      expect(find.text('Newer take on another device'), findsOneWidget);
+      expect(find.text('Not shared yet'), findsNothing);
+      expect(find.text('Retry uploads'), findsNothing);
+    }
+
+    await t.runAsync(
+      () => app.container
+          .read(recordingsProvider.notifier)
+          .markUploaded('p1', lines.first.id, 'https://example.test/0.m4a'),
+    );
+    await app.settle();
+    expect(find.text('Newer take on another device'), findsNothing);
+    await app.close();
+  });
+
   testWidgets('signed out, Retry uploads says to sign in', (t) async {
     signedIn = false;
     final (app, _) = await openBrowser(t);

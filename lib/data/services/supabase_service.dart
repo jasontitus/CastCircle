@@ -824,23 +824,30 @@ class SupabaseService {
     if (objectName == null) {
       throw ArgumentError('audioUrl does not identify a recordings object');
     }
-    final result = await _client.rpc(
-      'save_recording_metadata',
-      params: {
-        'p_production_id': productionId,
-        'p_line_id': lineId,
-        'p_user_id': userId,
-        'p_audio_url': audioUrl,
-        'p_object_name': objectName,
-        // The server finds the take being replaced itself.
-        'p_previous_audio_url': null,
-        'p_previous_object_name': null,
-        'p_duration_ms': durationMs,
-        'p_recorded_at': (recordedAt ?? DateTime.now())
-            .toUtc()
-            .toIso8601String(),
-      },
-    );
+    final Object? result;
+    try {
+      result = await _client.rpc(
+        'save_recording_metadata',
+        params: {
+          'p_production_id': productionId,
+          'p_line_id': lineId,
+          'p_user_id': userId,
+          'p_audio_url': audioUrl,
+          'p_object_name': objectName,
+          // The server finds the take being replaced itself.
+          'p_previous_audio_url': null,
+          'p_previous_object_name': null,
+          'p_duration_ms': durationMs,
+          'p_recorded_at': (recordedAt ?? DateTime.now())
+              .toUtc()
+              .toIso8601String(),
+        },
+      );
+    } on PostgrestException catch (error) {
+      // The function has no error code of its own for this.
+      if (!error.message.contains('caller-owned uploaded object')) rethrow;
+      throw const RecordingFileGoneException();
+    }
     final superseded =
         result is Map &&
         result['saved'] == false &&
@@ -1329,6 +1336,12 @@ class AccountDeletionIncompleteException implements Exception {
 /// not used. There is nothing left to upload.
 class RecordingSupersededException implements Exception {
   const RecordingSupersededException();
+}
+
+/// The uploaded file is no longer in the cloud, so it cannot become the take of
+/// its line. It has to be uploaded again.
+class RecordingFileGoneException implements Exception {
+  const RecordingFileGoneException();
 }
 
 /// This upload is the cloud's current take of its line, so it is not an unused

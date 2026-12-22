@@ -152,6 +152,9 @@ class ProductionRepository {
     Object error,
   ) => _db.markProductionCloudCreateFailed(productionId, error);
 
+  Future<void> setJoinCode(String productionId, String joinCode) =>
+      _db.setJoinCode(productionId, joinCode);
+
   Future<void> markProductionCloudCreateSynced(String productionId) =>
       _db.markProductionCloudCreateSynced(productionId);
 
@@ -575,6 +578,7 @@ class ProductionRepository {
         remoteUrl: Value(recording.remoteUrl),
         durationMs: Value(recording.durationMs),
         recordedAt: Value(recording.recordedAt),
+        superseded: Value(recording.superseded),
       ),
       accountNamespace: accountNamespace,
     );
@@ -592,6 +596,9 @@ class ProductionRepository {
   /// is offline or closed right after.
   Future<void> addRecordingDelete(RecordingDeleteRow row) =>
       _db.addRecordingDelete(row);
+
+  Future<void> markRecordingSuperseded(String id) =>
+      _db.markRecordingSuperseded(id);
 
   /// Persist the remote URL when the local take has not been superseded.
   Future<bool> markRecordingUploaded(
@@ -627,6 +634,7 @@ class ProductionRepository {
       remoteUrl: row.remoteUrl,
       durationMs: row.durationMs,
       recordedAt: row.recordedAt,
+      superseded: row.superseded,
     );
   }
 }

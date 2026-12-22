@@ -855,14 +855,14 @@ class _ScriptImportScreenState extends ConsumerState<ScriptImportScreen> {
     return colors[index.abs() % colors.length];
   }
 
-  /// Take the previewed import: promote the staged PDF, save the script, and
+  /// Take the previewed import: save the script, promote the staged PDF, and
   /// open the production hub.
   Future<void> _acceptScript(ParsedScript script) async {
     setState(() => _saving = true);
     try {
-      await _commitStagedPdf();
-      if (!mounted) return;
       await persistScript(ref, imported: script);
+      if (!mounted) return;
+      await _storePdfOfSavedScript();
       AnalyticsService.instance.logScriptImported(
         format: _importedPdfPath != null ? 'pdf' : 'text',
         lineCount: script.lines.length,
@@ -892,6 +892,41 @@ class _ScriptImportScreenState extends ConsumerState<ScriptImportScreen> {
     } finally {
       // Or the button sticks on "Saving..." forever after a failure.
       if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  /// Without its PDF the script is still complete, except for its pages.
+  Future<void> _storePdfOfSavedScript() async {
+    final productionId = ref.read(currentProductionProvider)?.id;
+    try {
+      await _commitStagedPdf();
+    } catch (e, stack) {
+      DebugLogService.instance.logError(
+        LogCategory.general,
+        'Storing the PDF of an imported script failed',
+        e,
+        stack,
+      );
+      if (mounted) {
+        ScaffoldMessenger.of(context).showAutoToast(
+          const SnackBar(
+            content: Text(
+              "The script is saved, but its PDF couldn't be stored, so you "
+              "won't be able to view its pages.",
+            ),
+            duration: Duration(seconds: 8),
+          ),
+        );
+      }
+      try {
+        // What is stored there are the pages of the script this one replaced.
+        final docsDir = await getApplicationDocumentsDirectory();
+        await File(
+          p.join(docsDir.path, 'scripts', '$productionId.pdf'),
+        ).delete();
+      } catch (_) {
+        // There was none.
+      }
     }
   }
 

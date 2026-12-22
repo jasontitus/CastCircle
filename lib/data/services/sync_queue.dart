@@ -48,6 +48,9 @@ class SyncJob {
   /// only remains until its uploaded objects are cleaned up.
   bool cancelled;
 
+  /// Found by a sync, not just recorded. Takes just recorded go first.
+  final bool foundBySync;
+
   /// The production was removed while this job was running.
   bool productionGone = false;
 
@@ -67,6 +70,7 @@ class SyncJob {
     this.cloudMetadataSaved = false,
     List<String>? orphanedRemoteUrls,
     this.cancelled = false,
+    this.foundBySync = false,
     String? queueKey,
   }) : recordedAt = recordedAt ?? createdAt,
        orphanedRemoteUrls = orphanedRemoteUrls ?? [] {
@@ -99,6 +103,7 @@ class SyncJob {
     'cloudMetadataSaved': cloudMetadataSaved,
     'orphanedRemoteUrls': orphanedRemoteUrls,
     'cancelled': cancelled,
+    'foundBySync': foundBySync,
     'queueKey': queueKey,
   };
 
@@ -133,6 +138,7 @@ class SyncJob {
           (json['orphanedRemoteUrls'] as List?)?.whereType<String>().toList() ??
           [],
       cancelled: json['cancelled'] as bool? ?? false,
+      foundBySync: json['foundBySync'] as bool? ?? false,
       queueKey: json['queueKey'] as String? ?? '$productionId/$lineId',
     );
   }
@@ -416,6 +422,7 @@ class SyncQueue {
     : _uploader = _SupabaseUploader(),
       _persistence = _DatabaseSyncQueuePersistence(AppDatabase()),
       _persistenceRetryDelay = const Duration(seconds: 2),
+      _timeLimit = const Duration(minutes: 5),
       _database = AppDatabase(),
       _currentUserId = _supabaseUserId,
       _connectivityChanges = Connectivity().onConnectivityChanged,
@@ -452,6 +459,7 @@ class SyncQueue {
     String? persistPath,
     SyncQueuePersistence? persistence,
     Duration persistenceRetryDelay = const Duration(milliseconds: 10),
+    Duration? timeLimit,
     AppDatabase? database,
     String? Function()? currentUserId,
     Future<void> Function(RecordingDeleteRow row)? deleteFromCloud,
@@ -469,7 +477,8 @@ class SyncQueue {
            (persistPath == null
                ? _NoopSyncQueuePersistence()
                : _JsonSyncQueuePersistence(persistPath)),
-       _persistenceRetryDelay = persistenceRetryDelay;
+       _persistenceRetryDelay = persistenceRetryDelay,
+       _timeLimit = timeLimit;
 
   static final instance = SyncQueue._();
 
@@ -480,6 +489,10 @@ class SyncQueue {
   final RecordingUploader _uploader;
   final SyncQueuePersistence _persistence;
   final Duration _persistenceRetryDelay;
+
+  /// For one request. Without a limit, a connection that died unnoticed would
+  /// hold up everything behind it.
+  final Duration? _timeLimit;
 
   /// Holds the cloud-delete outbox, and knows which productions are not in the
   /// cloud yet.
@@ -513,6 +526,12 @@ class SyncQueue {
   List<SyncJob> get pending => List.unmodifiable(_pending);
   List<SyncJob> get failed => List.unmodifiable(_failed);
   int get pendingCount => _pending.length + _failed.length;
+
+  /// Takes that would be sent if it worked.
+  int get unsentCount => [
+    ..._pending,
+    ..._failed,
+  ].where((job) => !job.cancelled && !_held.contains(job)).length;
   Object? get lastPersistenceError => _lastPersistenceError;
   bool get persistenceHealthy =>
       _lastPersistenceError == null && _mutations.isEmpty;
@@ -523,13 +542,16 @@ class SyncQueue {
 
   /// The cloud has a later take of the line by the same person, so it did not
   /// take this one.
-  void Function(SyncJob job)? onSuperseded;
+  FutureOr<void> Function(SyncJob job)? onSuperseded;
 
   /// A take has failed several times. It stays queued and is still retried.
   void Function(SyncJob job, Object error)? onGaveUp;
 
   /// The file of a queued take no longer exists, so it cannot be uploaded.
   void Function(SyncJob job)? onFileMissing;
+
+  /// Everything that could be sent now was tried.
+  void Function()? onRunEnded;
 
   /// Tries before the user is told; after that the queue slows down.
   static const _quickAttempts = 5;
@@ -582,6 +604,7 @@ class SyncQueue {
     onSuperseded = null;
     onGaveUp = null;
     onFileMissing = null;
+    onRunEnded = null;
   }
 
   void enqueue({
@@ -593,6 +616,7 @@ class SyncQueue {
     required String localPath,
     required int durationMs,
     DateTime? recordedAt,
+    bool foundBySync = false,
   }) {
     // The demo exists on this device only.
     if (productionId == DemoProductionService.productionId) return;
@@ -622,6 +646,7 @@ class SyncQueue {
       createdAt: now,
       recordedAt: recordedAt,
       orphanedRemoteUrls: orphanedRemoteUrls.toList(),
+      foundBySync: foundBySync,
     );
     _pending.add(job);
     for (final prior in priorJobs) {
@@ -665,6 +690,7 @@ class SyncQueue {
       localPath: take.localPath,
       durationMs: take.durationMs,
       recordedAt: take.recordedAt,
+      foundBySync: true,
     );
   }
 
@@ -681,6 +707,7 @@ class SyncQueue {
       if (identical(_processingFuture, processing)) {
         _processingFuture = null;
       }
+      onRunEnded?.call();
     });
     _processingFuture = processing;
     return processing;
@@ -709,6 +736,7 @@ class SyncQueue {
 
       final needCleanup = <String>{};
       while (true) {
+        if (_deletesAdded) await _drainCloudDeletes();
         _held = await _jobsOnHold();
         final job = _nextJob();
         if (job == null) break;
@@ -741,7 +769,7 @@ class SyncQueue {
           }
 
           if (job.remoteUrl == null) {
-            final url = await _uploader.upload(job);
+            final url = await _uploadInTime(job);
             if (job.productionGone) {
               await _uploader.discardUpload(job, url); // once is enough
               continue;
@@ -788,13 +816,25 @@ class SyncQueue {
           if (!job.cloudMetadataSaved) {
             needCleanup.add(job.productionId);
             try {
-              await _uploader.saveMetadata(job, job.remoteUrl!);
+              await _inTime(_uploader.saveMetadata(job, job.remoteUrl!));
             } on RecordingSupersededException {
               superseded = true;
+            } on RecordingFileGoneException {
+              if (!_pending.contains(job)) continue;
+              job.remoteUrl = null; // the next try uploads it again
+              rethrow;
             }
             if (!_pending.contains(job)) continue;
-            if (superseded && await _makeLatest(job)) continue;
-            if (!_pending.contains(job)) continue;
+            if (superseded) {
+              // The cloud deletes the file. Remembered before anything else is
+              // asked, or a lost connection would leave the job with its URL.
+              job.remoteUrl = null;
+              _queueUpsert(job, PersistedSyncJobState.pending);
+              await _drainPersistence();
+              if (_mutations.isNotEmpty) return;
+              if (await _makeLatest(job)) continue;
+              if (!_pending.contains(job)) continue;
+            }
             job.cloudMetadataSaved = true;
             _queueUpsert(job, PersistedSyncJobState.pending);
             await _drainPersistence();
@@ -802,7 +842,7 @@ class SyncQueue {
           }
 
           if (superseded) {
-            onSuperseded?.call(job);
+            await onSuperseded?.call(job);
           } else {
             await onUploaded?.call(job, job.remoteUrl!);
           }
@@ -843,7 +883,7 @@ class SyncQueue {
         }
       }
       for (final productionId in needCleanup) {
-        await _flushCleanup(productionId);
+        await _inTime(_flushCleanup(productionId), onTimeout: () {});
       }
     } catch (error) {
       _lastPersistenceError = error;
@@ -860,6 +900,30 @@ class SyncQueue {
     } else {
       _scheduleUploadRetry();
     }
+  }
+
+  Future<T> _inTime<T>(
+    Future<T> request, {
+    FutureOr<T> Function()? onTimeout,
+  }) => switch (_timeLimit) {
+    null => request,
+    final limit => request.timeout(limit, onTimeout: onTimeout),
+  };
+
+  Future<String> _uploadInTime(SyncJob job) {
+    final upload = _uploader.upload(job);
+    return _inTime(
+      upload,
+      onTimeout: () {
+        // It may still arrive, and the next try uploads another file.
+        unawaited(
+          upload
+              .then((url) => _uploader.discardUpload(job, url))
+              .catchError((_) {}),
+        );
+        throw TimeoutException('The upload took too long', _timeLimit);
+      },
+    );
   }
 
   /// Drop [job] when its take was deleted or replaced on this device and the
@@ -883,18 +947,19 @@ class SyncQueue {
   }
 
   /// The cloud refused the take of [job] because it has a later one. When that
-  /// one is from the future, the clock of this device is behind: a take made
-  /// just now is the latest all the same, so say so.
+  /// one is from the future, the clock of this device is behind, and a take
+  /// that was sent as soon as it was made is the latest all the same. While it
+  /// waited in the queue, a later one may have been made elsewhere: it only
+  /// counts as the latest when the clock is off by more than that wait.
   Future<bool> _makeLatest(SyncJob job) async {
-    final now = DateTime.now();
-    final age = now.difference(job.recordedAt);
+    final age = job.createdAt.difference(job.recordedAt);
     if (age.isNegative || age > const Duration(minutes: 2)) return false;
-    final other = await _takeInCloudAt(job);
-    if (other == null || !other.isAfter(now)) return false;
+    final now = DateTime.now();
+    final waited = now.difference(job.recordedAt);
+    final other = await _inTime(_takeInCloudAt(job));
+    if (other == null || !other.isAfter(now.add(waited))) return false;
     if (!_pending.contains(job)) return true;
-    job
-      ..recordedAt = other.toLocal().add(const Duration(seconds: 1))
-      ..remoteUrl = null; // the server has already dropped the file
+    job.recordedAt = other.toLocal().add(const Duration(seconds: 1));
     if (job.recordingId case final take?) {
       await _database?.setRecordedAt(take, job.recordedAt);
     }
@@ -908,7 +973,7 @@ class SyncQueue {
     Object? failure;
     for (final url in job.orphanedRemoteUrls.toList()) {
       try {
-        await _uploader.discardUpload(job, url);
+        await _inTime(_uploader.discardUpload(job, url));
       } on RecordingInUseException {
         // It goes when its take is deleted or replaced, not from here.
       } catch (error) {
@@ -940,10 +1005,9 @@ class SyncQueue {
   }
 
   SyncJob? _nextJob() {
-    for (final job in _pending) {
-      if (!_held.contains(job)) return job;
-    }
-    return null;
+    final ready = _pending.where((job) => !_held.contains(job));
+    return ready.where((job) => !job.foundBySync).firstOrNull ??
+        ready.firstOrNull;
   }
 
   /// Takes recorded by another account on this device, or for a production
@@ -1095,7 +1159,7 @@ class SyncQueue {
     for (final row in await database.loadRecordingDeletes()) {
       if (row.userId != me) continue;
       try {
-        await _deleteFromCloud(row);
+        await _inTime(_deleteFromCloud(row));
         await database.removeRecordingDelete(row);
       } catch (error) {
         _deletesRemain = true;
