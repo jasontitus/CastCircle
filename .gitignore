@@ -64,3 +64,6 @@ sample-scripts/*.pdf
 scripts/*.pdf
 android/.kotlin/
 .asr-eval/
+
+# Firebase CLI: written by every deploy
+.firebase/

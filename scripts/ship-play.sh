@@ -24,13 +24,13 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 # Which track, and whether the release goes live or waits in Play Console.
-LANE=beta            # fastlane lane 'beta' = internal track
+LANE=upload_internal # fastlane lane
 LANE_ARGS=""
 BUILD_ONLY=0
 GATE_FLAGS=""
 for arg in "$@"; do
   case "$arg" in
-    --closed)   LANE=closed_beta ;;
+    --closed)   LANE=upload_closed ;;
     --live)     LANE_ARGS="status:completed" ;;
     --validate) LANE_ARGS="${LANE_ARGS} validate:true" ;;
     --build)    BUILD_ONLY=1 ;;
@@ -38,7 +38,7 @@ for arg in "$@"; do
     *) echo "✗ unknown option: $arg" >&2; exit 2 ;;
   esac
 done
-if [[ "$LANE" == "beta" && -n "$LANE_ARGS" ]]; then
+if [[ "$LANE" == "upload_internal" && -n "$LANE_ARGS" ]]; then
   echo "✗ --live/--validate only apply to --closed (the internal lane has no such options)." >&2
   exit 2
 fi
@@ -180,6 +180,7 @@ if [[ "$ACTUAL_FINGERPRINT" != "$EXPECTED_FINGERPRINT" ]]; then
   echo "  actual   SHA-256: $ACTUAL_FINGERPRINT" >&2
   exit 1
 fi
+VERIFIED_SHA256="$(shasum -a 256 "$AAB" | awk '{print $1}')"
 echo "✓ AAB built ($(du -h "$AAB" | cut -f1)), upload-key SHA-256: $ACTUAL_FINGERPRINT"
 
 # 3. Everything Play will reject us for, checked here in seconds instead of
@@ -205,11 +206,14 @@ if [[ ! -f "$HOME/.google-play/play-store-key.json" ]]; then
   exit 1
 fi
 
-if [[ "$LANE" == "closed_beta" ]]; then
+if [[ "$LANE" == "upload_closed" ]]; then
   echo "▶ Uploading to Play CLOSED testing (alpha) via fastlane... ${LANE_ARGS:-(draft release)}"
 else
   echo "▶ Uploading to Play internal track via fastlane..."
 fi
+# The lane uploads exactly this file, and refuses if it changed since.
 # shellcheck disable=SC2086  # LANE_ARGS is intentionally word-split into fastlane options
-( cd fastlane && fastlane android "$LANE" $LANE_ARGS )
+( export CASTCIRCLE_VERIFIED_AAB="$PWD/$AAB" CASTCIRCLE_VERIFIED_SHA256="$VERIFIED_SHA256"
+  cd fastlane && fastlane android "$LANE" $LANE_ARGS )
 echo "✓ shipped to Play ($LANE)"
+echo "  Commit pubspec.yaml and the release notes, if you have not yet."

@@ -29,7 +29,7 @@ Build release AAB for Play Store
 [bundle exec] fastlane android beta
 ```
 
-Build and upload to Play Store internal test track
+Check, build and upload to the Play internal test track
 
 ### android closed_beta
 
@@ -37,7 +37,23 @@ Build and upload to Play Store internal test track
 [bundle exec] fastlane android closed_beta
 ```
 
-Build and upload to Play CLOSED testing (alpha track)
+Check, build and upload to Play CLOSED testing (alpha track)
+
+### android upload_internal
+
+```sh
+[bundle exec] fastlane android upload_internal
+```
+
+Used by scripts/ship-play.sh: upload the bundle it verified (internal)
+
+### android upload_closed
+
+```sh
+[bundle exec] fastlane android upload_closed
+```
+
+Used by scripts/ship-play.sh: upload the bundle it verified (closed)
 
 ### android promote
 
@@ -74,7 +90,7 @@ Upload metadata only (no screenshots)
 [bundle exec] fastlane ios beta
 ```
 
-Build and upload to TestFlight
+Not available: use scripts/ship-testflight.sh
 
 ### ios metadata
 
