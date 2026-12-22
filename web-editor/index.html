@@ -1861,7 +1861,11 @@ const SUPABASE_ANON_KEY = 'sb_publishable_f3YAIMI4GIEIPdDwnvfO3Q_stwSCxXI';
 const PASSWORD_RESET_URL = 'https://castcircle-app.web.app/?reset-password=1';
 const MIN_PASSWORD_LENGTH = 12; // same as the app
 const SESSION_KEY = 'sb-vngpbmqymdaxxnvqptsk-auth-token'; // the default of supabase-js
+const AUTH_PARAMETERS = ['access_token', 'refresh_token', 'expires_in', 'expires_at', 'token_type', 'type',
+  'provider_token', 'provider_refresh_token', 'code', 'sb_flow_id', 'error', 'error_code', 'error_description'];
 const REQUEST_TIMEOUT = 60000;
+const SLOWEST_UPLOAD = 10; // bytes per millisecond
+const NOT_LOADED = "The page hasn't loaded completely. Check your internet connection, then reload.";
 
 var sb = null;
 
@@ -1878,8 +1882,8 @@ let scriptScenes = [];        // {id, act, sceneName, location, description}; li
 let savedLines = [];          // the lines as they are in the cloud
 let lineage = 0;              // which loaded version the lines come from; Undo can go back to an older one
 let cloudLineage = 0;         // the one the cloud has
-let castMoves = [];           // characters renamed or merged: {id, from, into}
-let castMoved = [];           // those already done in the cast, with the cast rows
+let castMoves = [];           // characters renamed or merged: {id, from, into, isMerge}
+let castMoved = [];           // those already sent to the cast, with the rows they change
 let scriptTitle = 'Untitled';
 let selectedIndices = new Set();
 let focusIndex = 0;           // the one row Tab can reach
@@ -2217,6 +2221,7 @@ async function doAuth() {
   const email = document.getElementById('auth-email').value.trim();
   const password = document.getElementById('auth-password').value;
   showAuthMessage('');
+  if (!sb) { showAuthMessage(NOT_LOADED); return; }
   if (!email || !password) { showAuthMessage('Enter your email and password.'); return; }
   if (isSignUp && password.length < MIN_PASSWORD_LENGTH) {
     showAuthMessage(`Use at least ${MIN_PASSWORD_LENGTH} characters for the password.`);
@@ -2280,6 +2285,7 @@ async function resendConfirmation() {
 
 /// The reply is the same whether or not the account exists.
 async function requestPasswordReset(email) {
+  if (!sb) return { message: NOT_LOADED };
   if (!email) return { message: 'Enter your email address first.' };
   try {
     unwrap(await sb.auth.resetPasswordForEmail(email, { redirectTo: PASSWORD_RESET_URL }));
@@ -2455,7 +2461,7 @@ async function leaveResetScreen() {
 /// Saves before the open production goes away. Returns false to stay.
 async function leaveProduction() {
   commitInlineEdit();
-  if (isDirty && currentProductionId) {
+  if ((isDirty || saveInFlight) && currentProductionId) {
     const how = { quiet: true };
     let stay;
     const stayed = new Promise(resolve => {
@@ -2730,7 +2736,7 @@ function adoptScript({ head, lines, scenes }) {
   scriptLines = lines;
   scriptScenes = scenes;
   savedLines = JSON.parse(JSON.stringify(lines));
-  castMoves = castMoved.map(({ rows, ...move }) => move);
+  castMoves = castMoved.map(({ id, from, into, isMerge }) => ({ id, from, into, isMerge }));
   isDirty = false;
   unsavedSince = null;
   savePaused = false;
@@ -3093,13 +3099,17 @@ async function saveToCloud(how) {
   if (!isDirty) {
     if (how.quiet) return true;
     if (!castIsBehind()) toast('Everything is saved');
-    else if (await updateCast()) toast('The cast is up to date');
+    else if (await oneAtATime(updateCast())) toast('The cast is up to date');
     return true;
   }
   if (!how.quiet) savePaused = false;
-  saveInFlight = saveScript(how, []);
+  return oneAtATime(saveScript(how, []));
+}
+
+async function oneAtATime(work) {
+  saveInFlight = work;
   try {
-    return await saveInFlight;
+    return await work;
   } finally {
     saveInFlight = null;
   }
@@ -3278,36 +3288,98 @@ async function askAboutOlderVersion(productionId) {
 // A part in the cast is tied to its lines by the character's name alone, so a
 // character that is renamed or merged has to be renamed there too.
 
-const castIsBehind = (moves = castMoves) => moves.map(m => m.id).join() !== castMoved.map(m => m.id).join();
+const castIsBehind = (moves = castMoves) =>
+  castMoved.some(m => m.unconfirmed) || moves.map(m => m.id).join() !== castMoved.map(m => m.id).join();
 
-/// Brings the cast to the names in the script just saved. Says so if it fails.
+/// Remembers that a character got another name, for the cast.
+function moveInCast(from, into, isMerge) {
+  castMoves = [...castMoves, { id: crypto.randomUUID(), from, into, isMerge }];
+}
+
+/// An import can bring back a character that was renamed or merged here. The
+/// part in the cast then goes back as well.
+function forgetUndoneMoves() {
+  const names = new Set(getCharacters().map(c => c.name));
+  castMoves = castMoves.filter(({ from, into, isMerge }) =>
+    !names.has(from) || (names.has(into) && !isMerge));
+}
+
+/// The cast rows a move changes. The server allows a person one row per part,
+/// so when somebody plays both characters it deletes the row for the second.
+async function castRowsOf({ from, into }, productionId) {
+  const rows = unwrap(await sb.from('cast_members').select('*')
+    .eq('production_id', productionId).in('character_name', [from, into]));
+  const moving = rows.filter(m => m.character_name === from);
+  const people = new Set(moving.map(m => m.user_id).filter(Boolean));
+  return {
+    rows: moving.map(m => m.id),
+    dropped: rows.filter(m => m.character_name === into && people.has(m.user_id))
+      .map(m => ({ ...m, invitationId: crypto.randomUUID() })),
+  };
+}
+
+/// Brings the cast to the names in the script just saved. Returns false if it
+/// had to tell the person something.
 async function updateCast(moves = castMoves) {
   if (!castIsBehind(moves)) return true;
   const productionId = currentProductionId;
+  const done = castMoved;
+  const invited = [];
   const rename = async (from, into, rows) => {
-    let query = sb.from('cast_members').update({ character_name: into })
-      .eq('production_id', productionId).eq('character_name', from);
-    if (rows) query = query.in('id', rows);
-    return unwrap(await query.select('id')).map(row => row.id);
+    if (!rows.length) return;
+    unwrap(await sb.from('cast_members').update({ character_name: into })
+      .eq('production_id', productionId).eq('character_name', from).in('id', rows).select('id'));
   };
   try {
     // First take back what Undo has undone, then do what is new.
-    while (castMoved.some((move, i) => move.id !== moves[i]?.id)) {
-      const { from, into, rows } = castMoved.at(-1);
-      if (rows.length) await rename(into, from, rows);
-      castMoved.pop();
+    while (done.some((move, i) => move.id !== moves[i]?.id)) {
+      const { from, into, rows, dropped } = done.at(-1);
+      await rename(into, from, rows);
+      for (const member of dropped) {
+        if (await inviteAgain(member)) invited.push(member);
+      }
+      done.pop();
     }
-    for (const move of moves.slice(castMoved.length)) {
-      castMoved.push({ ...move, rows: await rename(move.from, move.into) });
+    for (const move of moves) {
+      let step = done.find(m => m.id === move.id);
+      if (step && !step.unconfirmed) continue;
+      if (!step) {
+        // Noted first: if the answer gets lost, the rename may still have arrived.
+        step = { ...move, ...await castRowsOf(move, productionId), unconfirmed: true };
+        done.push(step);
+      }
+      await rename(move.from, move.into, step.rows);
+      step.unconfirmed = false;
     }
     renderCastPanel();
-    return true;
+    if (!invited.length) return true;
+    const [{ display_name, character_name }] = invited;
+    toast(`${invited.length > 1 ? `${invited.length} people have` : `${display_name || 'Somebody'} has`} lost the part ${character_name}, ` +
+      'because it was merged. It is in the cast as an invitation again. Ask them to join with the code and take it.');
+    return false;
   } catch (e) {
     console.error('Cast not renamed:', e);
     toast('The script is saved, but the cast still has the old name of a character. ' +
       'Press Save to try again, or change the part in the app under Cast & Roles.');
     return false;
   }
+}
+
+/// Only the person themselves can take a part, so a deleted one comes back as
+/// an invitation. Returns false if the row is still there.
+async function inviteAgain({ invitationId, ...member }) {
+  const left = unwrap(await sb.from('cast_members').select('id').eq('production_id', member.production_id)
+    .eq('character_name', member.character_name).eq('user_id', member.user_id));
+  if (left.length) return false;
+  unwrap(await sb.rpc('create_cast_invitation', {
+    p_id: invitationId,
+    p_production_id: member.production_id,
+    p_character_name: member.character_name,
+    p_display_name: member.display_name,
+    p_contact_info: member.contact_info,
+    p_role: member.role === 'organizer' ? 'actor' : member.role,
+  }));
+  return true;
 }
 
 function decideLater() {
@@ -3543,6 +3615,7 @@ function parseScript(rawText, fileName) {
   const previous = { lines: scriptLines, scenes: scriptScenes };
   scriptLines = withKnownLineIds(result);
   scriptScenes = scenesAfterImport(scriptLines, previous);
+  forgetUndoneMoves();
   if (fileName) {
     scriptTitle = fileName.replace(/\.(txt|md|markdown)$/i, '')
       .replace(/[_-]/g, ' ')
@@ -3561,7 +3634,9 @@ function withKnownLineIds(imported) {
   const known = new Map(scriptLines.map(l => [l.id, l]));
   const idFor = matchLineIds(savedLines, imported);
   const used = new Set(idFor.values());
-  const unsaved = scriptLines.filter(l => !used.has(l.id));
+  const saved = new Map(savedLines.map(l => [l.id, l]));
+  const isNew = (l, old) => !old || ['lineType', 'character', 'text'].some(field => l[field] !== old[field]);
+  const unsaved = scriptLines.filter(l => !used.has(l.id) && isNew(l, saved.get(l.id)));
   for (const [id, old] of matchLineIds(unsaved, imported.filter(l => !idFor.has(l.id)))) idFor.set(id, old);
   for (const line of savedLines) if (!known.has(line.id)) known.set(line.id, line);
   const names = new Set([...imported, ...scriptLines].flatMap(l => l.lineType === 'dialogue' ? [l.character] : []));
@@ -3585,19 +3660,31 @@ function scenesAfterImport(lines, previous) {
   const isKnown = l => oldScenes.has(oldLines.get(l.id)?.sceneId);
 
   // A file that marks no scenes, like our own export, says nothing about them.
-  // If it is mostly this script, its scenes stay as they are.
-  if (!lines.some(l => l.scene) && lines.filter(isKnown).length * 2 > lines.length) {
-    let place = oldLines.get(lines.find(isKnown).id);
-    for (const line of lines) {
-      place = oldLines.get(line.id) ?? place;
-      Object.assign(line, { act: place.act, scene: place.scene, sceneId: place.sceneId });
+  // If it is mostly this script, its scenes stay as they are. An act that the
+  // script did not have is new.
+  let derived = lines;
+  if (!lines.some(l => l.scene)) {
+    const oldActs = new Set(previous.lines.map(l => normalizeWords(l.act)));
+    let isNewAct = false;
+    const inNewAct = new Set(lines.filter(line => {
+      if (line.lineType === 'header') isNewAct = !oldLines.has(line.id) && !oldActs.has(normalizeWords(line.act));
+      return isNewAct;
+    }));
+    const others = lines.filter(l => !inNewAct.has(l));
+    if (others.filter(isKnown).length * 2 > others.length) {
+      let place = oldLines.get(others.find(isKnown).id);
+      for (const line of others) {
+        place = oldLines.get(line.id) ?? place;
+        Object.assign(line, { act: place.act, scene: place.scene, sceneId: place.sceneId });
+      }
+      derived = [...inNewAct];
     }
-    return previous.scenes;
   }
 
-  const scenes = deriveScenes(lines);
-  const taken = new Set();
-  return scenes.map(scene => {
+  const kept = derived === lines ? [] : previous.scenes;
+  const scenes = deriveScenes(derived, kept.length);
+  const taken = new Set(kept.map(s => s.id));
+  return [...kept, ...scenes.map(scene => {
     const own = lines.filter(l => l.sceneId === scene.id);
     const counts = new Map();
     for (const line of own.filter(isKnown)) {
@@ -3614,7 +3701,7 @@ function scenesAfterImport(lines, previous) {
     const sameMarks = first.act === own[0].act && first.scene === own[0].scene;
     return sameMarks ? old : { ...scene, id: oldId, description: old.description,
       location: old.location === first.scene ? scene.location : old.location };
-  });
+  })];
 }
 
 const normalizeWords = text => (text || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
@@ -3655,6 +3742,7 @@ function matchLineIds(previous, imported) {
   }
 
   // Corrected lines sit between the same two matched neighbours.
+  const correctedBy = findCorrections(previous);
   let o = 0;
   let n = 0;
   for (let i = 0; i <= imported.length; i++) {
@@ -3662,13 +3750,11 @@ function matchLineIds(previous, imported) {
     if (!atEnd && matchOfNew[i] < 0) continue;
     const oldEnd = atEnd ? previous.length : matchOfNew[i];
     let from = o;
-    for (let j = n; j < i; j++) {
-      for (let k = from; k < oldEnd; k++) {
-        if (usedOld[k] || !isCorrection(previous[k], imported[j])) continue;
-        pair(k, j);
-        from = k + 1;
-        break;
-      }
+    for (let j = n; j < i && from < oldEnd; j++) {
+      const k = correctedBy(imported[j], from, oldEnd, usedOld);
+      if (k < 0) continue;
+      pair(k, j);
+      from = k + 1;
     }
     o = oldEnd + 1;
     n = i + 1;
@@ -3677,7 +3763,9 @@ function matchLineIds(previous, imported) {
   // Whatever is left with identical words was moved; pair in order.
   const leftovers = new Map();
   oldKeys.forEach((key, i) => {
-    if (!usedOld[i]) leftovers.set(key, [...(leftovers.get(key) || []), i]);
+    if (usedOld[i]) return;
+    if (!leftovers.has(key)) leftovers.set(key, []);
+    leftovers.get(key).push(i);
   });
   newKeys.forEach((key, i) => {
     if (matchOfNew[i] < 0 && leftovers.get(key)?.length) pair(leftovers.get(key).shift(), i);
@@ -3763,21 +3851,74 @@ function uniqueAnchors(oldKeys, newKeys, oldStart, oldEnd, newStart, newEnd) {
   return result.reverse();
 }
 
-function isCorrection(a, b) {
-  if (a.lineType !== b.lineType || normalizeWords(a.character) !== normalizeWords(b.character)) return false;
-  const left = normalizeWords(a.text).split(' ');
-  const right = normalizeWords(b.text).split(' ');
-  // One word out of three or fewer is too much change to call a typo.
-  if (left.length < 4 || right.length < 4) return false;
-  const remaining = new Map();
-  for (const word of left) remaining.set(word, (remaining.get(word) || 0) + 1);
-  let shared = 0;
-  for (const word of right) {
-    if (!remaining.get(word)) continue;
-    remaining.set(word, remaining.get(word) - 1);
-    shared++;
+/// Returns a function that finds the first unused previous line in a range
+/// that an imported line corrects, or -1: nearly the same words by the same
+/// character. Comparing every line with every other one takes very long when a
+/// script is replaced by a different one. Two versions of a line share most
+/// words, so at least one of the rarer words too: only lines that have one of
+/// those are compared.
+function findCorrections(previous) {
+  const FEWEST_WORDS = 4; // one word out of three is too much change to call a typo
+  const wordsOf = line => normalizeWords(line.text).split(' ');
+  const speakerOf = line => `${line.lineType}|${normalizeWords(line.character)}`;
+  const previousWords = previous.map(wordsOf);
+  const linesWith = new Map(); // speaker → word → the lines that have it, in script order
+  previousWords.forEach((words, i) => {
+    if (words.length < FEWEST_WORDS) return;
+    const speaker = speakerOf(previous[i]);
+    if (!linesWith.has(speaker)) linesWith.set(speaker, new Map());
+    const ofSpeaker = linesWith.get(speaker);
+    for (const word of new Set(words)) {
+      if (!ofSpeaker.has(word)) ofSpeaker.set(word, []);
+      ofSpeaker.get(word).push(i);
+    }
+  });
+
+  const isAlike = (left, length, counts) => {
+    const total = left.length + length;
+    if (2 * Math.min(left.length, length) / total < 0.7) return false;
+    const seen = new Map();
+    let shared = 0;
+    for (const word of left) {
+      const used = seen.get(word) || 0;
+      if (used >= (counts.get(word) || 0)) continue;
+      seen.set(word, used + 1);
+      shared++;
+    }
+    return 2 * shared / total >= 0.7;
+  };
+
+  return (line, start, end, used) => {
+    const words = wordsOf(line);
+    const ofSpeaker = linesWith.get(speakerOf(line));
+    if (words.length < FEWEST_WORDS || !ofSpeaker) return -1;
+    const counts = new Map();
+    for (const word of words) counts.set(word, (counts.get(word) || 0) + 1);
+
+    // 70% alike means that at least 7 of 13 words are shared, so any selection
+    // larger than the other 6 has a shared one. Look up the rarest.
+    const byRarity = words.map(word => [word, ofSpeaker.get(word) || []]).sort((a, b) => a[1].length - b[1].length);
+    const mustShareOne = words.length - Math.floor(words.length * 7 / 13) + 1;
+    let first = end;
+    for (const [, lines] of new Map(byRarity.slice(0, mustShareOne))) {
+      for (let i = lowerBound(lines, start); i < lines.length && lines[i] < first; i++) {
+        if (!used[lines[i]] && isAlike(previousWords[lines[i]], words.length, counts)) first = lines[i];
+      }
+    }
+    return first === end ? -1 : first;
+  };
+}
+
+/// The first position in a sorted list with at least this value.
+function lowerBound(sorted, value) {
+  let low = 0;
+  let high = sorted.length;
+  while (low < high) {
+    const mid = (low + high) >> 1;
+    if (sorted[mid] < value) low = mid + 1;
+    else high = mid;
   }
-  return 2 * shared / (left.length + right.length) >= 0.7;
+  return low;
 }
 
 // ══════════════════════════════════════════════════════════
@@ -3869,7 +4010,7 @@ function shortSceneName(scene) {
 
 /// Builds scenes from the act and scene written on the lines, by the same rule
 /// as the app: a new pair starts a scene, and a run without dialogue is none.
-function deriveScenes(lines) {
+function deriveScenes(lines, scenesBefore = 0) {
   const scenes = [];
   let start = 0;
   for (let i = 1; i <= lines.length; i++) {
@@ -3884,7 +4025,7 @@ function deriveScenes(lines) {
     const scene = {
       id: crypto.randomUUID(),
       act: first.act,
-      sceneName: sceneLabel(first.act, first.scene, scenes.length + 1),
+      sceneName: sceneLabel(first.act, first.scene, scenesBefore + scenes.length + 1),
       location: first.scene,
       description: '',
     };
@@ -3999,7 +4140,7 @@ function render() {
   // Something other than the person typing asked for this, such as a
   // recording that ended. Keep the text, and let them go on.
   const typing = isTyping()
-    ? { lineId: inlineEdit.lineId, caret: caretOffset(inlineEdit.textEl) }
+    ? { ...inlineEdit, content: [...inlineEdit.textEl.childNodes], selection: selectionEnds() }
     : null;
   commitInlineEdit();
 
@@ -4099,7 +4240,7 @@ function render() {
 
   area.innerHTML = html.join('');
   const typedAt = typing ? scriptLines.findIndex(l => l.id === typing.lineId) : -1;
-  if (typedAt >= 0) startInlineEdit(typedAt, typing.caret);
+  if (typedAt >= 0) resumeInlineEdit(typedAt, typing);
   else if (hadFocus) rowAt(focusIndex)?.focus({ preventScroll: true });
 
   // Update scene panel if visible
@@ -4510,8 +4651,7 @@ function confirmSetActScene() {
 // INLINE EDITING
 // ══════════════════════════════════════════════════════════
 
-/// `caret` puts the cursor there; otherwise all of the text is selected.
-function startInlineEdit(idx, caret = null) {
+function startInlineEdit(idx) {
   if (!mayEdit()) return;
   const textEl = document.querySelector(`.line-text[data-line-index="${idx}"]`);
   if (!textEl || inlineEdit?.textEl === textEl) return;
@@ -4530,10 +4670,6 @@ function startInlineEdit(idx, caret = null) {
 
   const range = document.createRange();
   range.selectNodeContents(textEl);
-  if (caret !== null && textEl.firstChild) {
-    range.setStart(textEl.firstChild, Math.min(caret, textEl.firstChild.length));
-    range.collapse(true);
-  }
   const sel = window.getSelection();
   sel.removeAllRanges();
   sel.addRange(range);
@@ -4548,14 +4684,21 @@ function typedText(textEl) {
   return copy.textContent.trim();
 }
 
-/// Where the cursor is in the line, in characters.
-function caretOffset(textEl) {
-  const { focusNode, focusOffset } = window.getSelection();
-  if (!textEl.contains(focusNode)) return 0;
-  const range = document.createRange();
-  range.setStart(textEl, 0);
-  range.setEnd(focusNode, focusOffset);
-  return range.toString().length;
+const selectionEnds = () => {
+  const { anchorNode, anchorOffset, focusNode, focusOffset } = window.getSelection();
+  return [anchorNode, anchorOffset, focusNode, focusOffset];
+};
+
+/// Goes on in a row that was drawn again, with the text exactly as it was
+/// typed, spaces at the ends included, and the cursor where it was.
+function resumeInlineEdit(idx, { textEl: oldEl, content, selection }) {
+  startInlineEdit(idx);
+  if (!inlineEdit) return;
+  const { textEl } = inlineEdit;
+  textEl.replaceChildren(...content);
+  inlineEdit.before = typedText(textEl);
+  const ends = selection.map(end => end === oldEl ? textEl : end);
+  if (textEl.contains(ends[0]) && textEl.contains(ends[2])) window.getSelection().setBaseAndExtent(...ends);
 }
 
 const isTyping = () => !!inlineEdit && document.activeElement === inlineEdit.textEl;
@@ -4564,10 +4707,10 @@ function onInlineKeyDown(e) {
   e.stopPropagation(); // these keys belong to the text, not to the script
   if (isSaveKey(e)) {
     e.preventDefault();
-    const { lineId, textEl } = inlineEdit;
-    const caret = caretOffset(textEl);
-    commitInlineEdit();
-    startInlineEdit(scriptLines.findIndex(l => l.id === lineId), caret);
+    const edit = inlineEdit;
+    inlineEdit = null; // as in finishInlineEdit
+    storeTyped(edit);
+    inlineEdit = { ...edit, before: typedText(edit.textEl) };
     saveToCloud({ ...MANUAL, typing: true });
     return;
   }
@@ -4587,23 +4730,28 @@ function commitInlineEdit() {
 /// release of a mouse button, and the button pressed must still be there.
 function finishInlineEdit(keep) {
   if (!inlineEdit) return;
-  const { lineId, textEl, before } = inlineEdit;
+  const edit = inlineEdit;
   inlineEdit = null; // first, as the steps below end up here again
-  let typed = typedText(textEl);
+  const { lineId, textEl } = edit;
   textEl.removeEventListener('keydown', onInlineKeyDown);
   textEl.removeEventListener('blur', commitInlineEdit);
   textEl.removeAttribute('contenteditable');
   textEl.classList.remove('line-text-editable');
+  if (keep) storeTyped(edit);
+  textEl.textContent = scriptLines.find(l => l.id === lineId)?.text ?? '';
+}
+
+/// Puts the typed text in the script and leaves the row as it is.
+function storeTyped({ lineId, textEl, before }) {
   // By id: the line may have moved, or be gone, since the typing began.
   const line = scriptLines.find(l => l.id === lineId);
-  if (line && keep && typed !== before) {
-    // Breaks are kept only where the edit dialog had put some.
-    if (!line.text.includes('\n')) typed = typed.replace(/\s*\n\s*/g, ' ');
-    pushUndo();
-    line.text = typed;
-    markDirty();
-  }
-  textEl.textContent = line?.text ?? '';
+  let typed = typedText(textEl);
+  if (!line || typed === before) return;
+  // Breaks are kept only where the edit dialog had put some.
+  if (!line.text.includes('\n')) typed = typed.replace(/\s*\n\s*/g, ' ');
+  pushUndo();
+  line.text = typed;
+  markDirty();
 }
 
 // ══════════════════════════════════════════════════════════
@@ -4905,8 +5053,8 @@ function giveAllLines(from, into) {
     return 0;
   }
   pushUndo();
+  moveInCast(from, into, getCharacters().some(c => c.name === into));
   const count = scriptLines.filter(line => replaceSpeaker(line, from, into)).length;
-  castMoves = [...castMoves, { id: crypto.randomUUID(), from, into }];
   if (filterChar === from) filterChar = into;
   markDirty();
   render();
@@ -4988,10 +5136,10 @@ function doReassign() {
     }
   } else {
     const oldChar = filterChar;
+    if (oldChar !== newName) moveInCast(oldChar, newName, getCharacters().some(c => c.name === newName));
     for (const line of scriptLines) {
       if (replaceSpeaker(line, oldChar, newName)) count++;
     }
-    if (oldChar !== newName) castMoves = [...castMoves, { id: crypto.randomUUID(), from: oldChar, into: newName }];
     filterChar = newName || null;
   }
 
@@ -5804,7 +5952,9 @@ function wireEvents() {
 /// A request that never gets an answer would block saving for good.
 async function fetchWithTimeout(url, options = {}) {
   const abort = new AbortController();
-  const timer = setTimeout(() => abort.abort(new TypeError('Failed to fetch: no answer')), REQUEST_TIMEOUT);
+  // A long script takes a while to send on a slow connection.
+  const limit = REQUEST_TIMEOUT + (options.body?.length || 0) / SLOWEST_UPLOAD;
+  const timer = setTimeout(() => abort.abort(new TypeError('Failed to fetch: no answer')), limit);
   const cancel = () => abort.abort(options.signal.reason);
   if (options.signal?.aborted) cancel();
   options.signal?.addEventListener('abort', cancel);
@@ -5821,8 +5971,7 @@ async function fetchWithTimeout(url, options = {}) {
 
 /// Links in our emails sign people in. Asks first if somebody else is signed
 /// in here. Runs before supabase-js reads the address.
-async function askAboutSignInLink(fragment) {
-  const token = fragment.get('access_token');
+async function askAboutSignInLink(token) {
   if (!token) return;
   let current = null;
   let linked = {};
@@ -5851,18 +6000,26 @@ async function askAboutSignInLink(fragment) {
   // Read before supabase-js takes the session out of the address.
   const query = new URLSearchParams(window.location.search);
   const fragment = new URLSearchParams(window.location.hash.slice(1));
-  const cameFromResetLink = fragment.get('type') === 'recovery';
+  const link = Object.fromEntries(fragment); // the last one counts, as in supabase-js
+  const cameFromResetLink = link.type === 'recovery';
   const linkFailed = [query, fragment].some(p => p.has('error') || p.has('error_code'));
   const linkNotice = linkFailed
     ? 'That link has expired or was already used. Sign in, and we can send a new one if you need it.'
     : query.has('code') ? 'Email confirmed. Go back to the app and sign in.' : '';
-  if (await askAboutSignInLink(fragment) === 'stay') return; // the page loads again without the link
+  // supabase-js reads all of these from the query as well. Our links have the
+  // session in the fragment, so the query is not for it.
+  const inQuery = [...query.keys()].filter(name => AUTH_PARAMETERS.includes(name));
+  inQuery.forEach(name => query.delete(name));
+  if (inQuery.length) {
+    history.replaceState(null, '', window.location.pathname + (query.size ? `?${query}` : '') + window.location.hash);
+  }
+  if (await askAboutSignInLink(link.access_token) === 'stay') return; // the page loads again without the link
 
   // Wait for supabase-js
   const deadline = Date.now() + 15000;
   while (!window.supabase || !window.supabase.createClient) {
     if (Date.now() > deadline) {
-      showAuthMessage("Couldn't load the page completely. Check your internet connection, then reload.");
+      showAuthMessage(NOT_LOADED);
       return;
     }
     await new Promise(r => setTimeout(r, 100));
@@ -5897,7 +6054,6 @@ async function askAboutSignInLink(fragment) {
       return;
     }
     if (linkNotice) {
-      for (const name of ['code', 'error', 'error_code', 'error_description']) query.delete(name);
       history.replaceState(null, '', window.location.pathname + (query.size ? `?${query}` : ''));
       if (currentUser) toast(linkFailed ? 'That link has expired or was already used.' : linkNotice);
       else showAuthMessage(linkNotice, !linkFailed);

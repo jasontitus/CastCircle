@@ -129,7 +129,7 @@ class Server {
   addMember(user, character, name) {
     this.cast_members.push({
       id: randomUUID(), production_id: PLAY, user_id: user?.id ?? null, character_name: character,
-      display_name: name, role: 'actor', created_at: String(this.cast_members.length).padStart(4, '0'),
+      display_name: name, contact_info: null, role: 'actor', created_at: String(this.cast_members.length).padStart(4, '0'),
     });
     return this.cast_members.at(-1);
   }
@@ -243,7 +243,9 @@ class Server {
 
   create_cast_invitation(args, user) {
     if (this.production(args.p_production_id)?.organizer_id !== user.id) fail('Only the production organizer may create invitations');
-    const row = this.addMember(null, args.p_character_name, args.p_display_name);
+    const sent = this.cast_members.find(m => m.id === args.p_id); // an answer got lost
+    if (sent) return sent;
+    const row = Object.assign(this.addMember(null, args.p_character_name, args.p_display_name), args.p_id && { id: args.p_id }, { contact_info: args.p_contact_info });
     this.writes.push('create_cast_invitation');
     return row;
   }
@@ -383,6 +385,7 @@ function clientStub({ recovery }) {
   window.supabase = {
     createClient: (_url, _key, options) => {
       window.__clientOptions = options;
+      window.__addressRead = location.href;
       return {
         from: query,
         rpc: (name, args) => send({ kind: 'rpc', name, args }),
@@ -423,7 +426,7 @@ let browser;
 const open = [];
 
 /// Opens the editor in a browser of its own, signed in as `user`.
-async function visit(server, { user = DIRECTOR, search = '', width = 1280, height = 800, recovery = null, answer = () => true, storage = {} } = {}) {
+async function visit(server, { user = DIRECTOR, search = '', offline = false, width = 1280, height = 800, recovery = null, answer = () => true, storage = {} } = {}) {
   const context = await browser.newContext({ viewport: { width, height }, hasTouch: width < 768 });
   await context.addInitScript(items => {
     for (const [key, value] of Object.entries(items)) localStorage.setItem(key, value);
@@ -455,7 +458,7 @@ async function visit(server, { user = DIRECTOR, search = '', width = 1280, heigh
         body: fs.readFileSync(PAGE, 'utf8').replace(/integrity="[^"]*"/, `integrity="${sha384(library)}"`),
       });
     }
-    if (url.includes('supabase-js')) {
+    if (url.includes('supabase-js') && !offline) {
       return route.fulfill({ contentType: 'text/javascript', headers: { 'access-control-allow-origin': '*' }, body: library });
     }
     return route.abort();
@@ -2077,6 +2080,16 @@ test('a request without an answer ends after a minute', async () => {
   assert.equal(await page.evaluate(() => window.__ended), undefined);
   await page.clock.runFor(20000);
   assert.equal(await page.evaluate(() => window.__ended), "Couldn't save. Check your internet connection.");
+
+  // 3,000 lines on a slow connection get longer, but not forever.
+  await page.evaluate(() => {
+    window.__ended = undefined;
+    window.__clientOptions.global.fetch('https://x.example', { body: 'x'.repeat(1200000) }).catch(e => { window.__ended = explain(e, "Couldn't save."); });
+  });
+  await page.clock.runFor(150000);
+  assert.equal(await page.evaluate(() => window.__ended), undefined);
+  await page.clock.runFor(40000);
+  assert.equal(await page.evaluate(() => window.__ended), "Couldn't save. Check your internet connection.");
 });
 
 test('the keyboard cannot open a second production behind the first', async () => {
@@ -2245,15 +2258,307 @@ testBoth('a save that stored a different number of lines is not called saved', a
   assert.equal(await page.locator('#save-indicator.saved').count(), 0);
 });
 
+// ── Round 4: found by the second review ────────────────
+
+test('sign-in data in the query is never used', async () => {
+  // Every name that supabase-js 2.121.0 reads (parseParametersFromURL).
+  const names = ['access_token', 'refresh_token', 'expires_in', 'expires_at', 'token_type', 'type',
+    'provider_token', 'provider_refresh_token', 'code', 'sb_flow_id', 'error', 'error_code', 'error_description'];
+  const page = await visit(new Server(), {
+    search: `?production=${PLAY}&${names.map(n => `${n}=${n === 'access_token' ? token(ACTOR) : 'x'}`).join('&')}`, storage: SESSION,
+  });
+  await page.waitForSelector('#editor-screen', { state: 'visible' });
+  assert.equal(await page.evaluate(() => window.__addressRead), `${SITE}?production=${PLAY}`);
+
+  // A real link in the fragment still works next to it.
+  const reset = await visit(new Server(), {
+    user: null, recovery: DIRECTOR, storage: SESSION,
+    search: `${RESET}&access_token=${token(ACTOR)}#access_token=${token(DIRECTOR)}&type=recovery`,
+  });
+  await reset.waitForSelector('#reset-form', { state: 'visible' });
+  assert.equal(await reset.evaluate(() => window.__addressRead), `${SITE}${RESET}#access_token=${token(DIRECTOR)}&type=recovery`);
+
+  // Of two in the fragment, supabase-js takes the last one.
+  const twice = await visit(new Server(), {
+    search: `#access_token=${token(DIRECTOR)}&access_token=${token(ACTOR)}&type=magiclink`, storage: SESSION,
+  });
+  await twice.waitForSelector('text=This link signs in someone else');
+});
+
+test('spaces and the cursor survive saving and redrawing while typing', async () => {
+  const server = new Server();
+  const page = await visit(server);
+  await openPlay(page);
+  await typeInto(page, 1, 'To be ');
+  await save(page);
+  assert.equal(server.line(PLAY, 1).line_text, 'To be');
+  await page.keyboard.type('or not ');
+  await page.evaluate(() => render()); // such as when a recording ends
+  await page.keyboard.type('to be ');
+  await page.keyboard.press('Enter');
+  assert.equal(await lineText(page, 1), 'To be or not to be');
+  await save(page);
+  assert.equal(server.line(PLAY, 1).line_text, 'To be or not to be');
+
+  for (const interrupt of [() => save(page), () => page.evaluate(() => render())]) {
+    await typeInto(page, 2, '  Alas poor');
+    for (let i = 0; i < 4; i++) await page.keyboard.press('ArrowLeft');
+    await interrupt();
+    await page.keyboard.type('X');
+    await page.keyboard.press('Enter');
+    assert.equal(await lineText(page, 2), 'Alas Xpoor');
+  }
+
+  // Escape goes back to what was saved, not to before.
+  await typeInto(page, 3, 'Saved');
+  await save(page);
+  await page.keyboard.type(' and more');
+  await page.keyboard.press('Escape');
+  assert.equal(await lineText(page, 3), 'Saved');
+  assert.equal(await page.evaluate(() => scriptLines[3].text), 'Saved');
+});
+
+test('undoing a merge gives back the part of someone who played both', async () => {
+  for (const lost of [false, true]) {
+    const server = new Server();
+    server.addMember(ACTOR, 'HAMLET', 'Ann Actor');
+    Object.assign(server.addMember(ACTOR, 'OPHELIA', 'Ann Actor'), { contact_info: 'ann@example.com' });
+    server.addMember({ id: randomUUID() }, 'OPHELIA', 'Olga');
+    const cast = () => server.cast_members.map(m => `${m.character_name} ${m.display_name}${m.user_id ? '' : ' (invited)'}`).sort();
+    const page = await visit(server, { answer: m => m.startsWith('Character to merge') ? 'HAMLET' : m.startsWith('Merge "') ? 'OPHELIA' : true });
+    await openPlay(page);
+    await page.click('#btn-merge-chars');
+    await save(page);
+    assert.deepEqual(cast(), ['OPHELIA Ann Actor', 'OPHELIA Olga']);
+    await page.click('#btn-undo');
+    if (lost) loseCastReply(server, 'create_cast_invitation');
+    await page.keyboard.press('Control+s');
+    if (lost) {
+      await waitForToast(page, 'cast still has the old name');
+      await page.keyboard.press('Control+s');
+    }
+    await waitForToast(page, 'Ann Actor has lost the part OPHELIA');
+    assert.deepEqual(cast(), ['HAMLET Ann Actor', 'OPHELIA Ann Actor (invited)', 'OPHELIA Olga']);
+    assert.equal(server.cast_members.find(m => !m.user_id).contact_info, 'ann@example.com');
+  }
+});
+
+/// The next call of a function, or change of the cast, arrives without an answer.
+function loseCastReply(server, name) {
+  const handle = server[name];
+  server[name] = function (...args) {
+    const result = handle.apply(this, args);
+    if (name === 'query' && args[0].op !== 'update') return result;
+    server[name] = handle;
+    fail('TypeError: Failed to fetch', '');
+  };
+}
+
+testBoth('a cast rename whose answer was lost can still be undone', async server => {
+  const parts = () => server.cast_members.map(m => m.character_name);
+  server.addMember(ACTOR, 'HAMLET', 'Ann Actor');
+  const page = await visit(server, { answer: renaming('HAMLET', 'Prince') });
+  await openPlay(page);
+  for (const retry of [true, false]) {
+    await page.click('#btn-rename-char');
+    loseCastReply(server, 'query');
+    await page.keyboard.press('Control+s');
+    await waitForToast(page, 'cast still has the old name');
+    assert.deepEqual(parts(), ['PRINCE']);
+    if (retry) {
+      await page.keyboard.press('Control+s');
+      await waitForToast(page, 'The cast is up to date');
+    }
+    await page.click('#btn-undo');
+    await save(page);
+    assert.deepEqual(parts(), ['HAMLET']);
+  }
+});
+
+testBoth('importing the file from before a rename or a merge takes the cast back too', async server => {
+  const parts = () => server.cast_members.map(m => m.character_name);
+  server.addMember(ACTOR, 'HAMLET', 'Ann Actor');
+  const original = asText(server.lines(PLAY));
+  let into = 'Ham';
+  const page = await visit(server, { answer: m => m.startsWith('Rename "') ? into : m.startsWith('Character to') ? from() : true });
+  const from = () => into === 'Prince' ? 'HAM' : 'HAMLET';
+  await openPlay(page);
+  const rename = async name => { into = name; await page.click('#btn-rename-char'); };
+
+  await rename('Ham');
+  await save(page);
+  await rename('Prince');
+  await save(page);
+  assert.deepEqual(parts(), ['PRINCE']);
+  await importText(page, asText(server.lines(PLAY))); // the renamed script changes nothing
+  await save(page);
+  assert.deepEqual(parts(), ['PRINCE']);
+  await importText(page, original);
+  await save(page);
+  assert.equal(server.line(PLAY, 0).character, 'HAMLET');
+  assert.deepEqual(parts(), ['HAMLET']);
+
+  await rename('Ophelia'); // there already, so this merges the two
+  await save(page);
+  assert.deepEqual(parts(), ['OPHELIA']);
+  await importText(page, original);
+  await save(page);
+  assert.deepEqual(parts(), ['HAMLET']);
+});
+
+testBoth('a new act in a file without scene marks gets a scene of its own', async server => {
+  const before = sceneNotes(server);
+  const page = await visit(server);
+  await openPlay(page);
+  const added = Array.from({ length: 60 }, (_, i) => `OPHELIA. Words of the third act, number ${i}`).join('\n\n');
+  await importText(page, `${asText(server.lines(PLAY))}\n\nACT III\n\n${added}`);
+  await save(page);
+  assert.deepEqual(sceneNotes(server).slice(0, 3), before);
+  assert.deepEqual(server.scenes(PLAY).slice(3).map(s => s.act), ['ACT III']);
+  const lines = server.lines(PLAY);
+  assert.deepEqual([39, 40, 41, 100].map(i => lines[i].act), ['ACT II', 'ACT III', 'ACT III', 'ACT III']);
+
+  // Our own export has the headings of its acts, and nothing is new in it.
+  await importText(page, lines.map(l => l.character ? `${l.character}. ${l.line_text}` : l.line_text).join('\n\n'));
+  const scenes = sceneNotes(server);
+  await save(page);
+  assert.deepEqual(sceneNotes(server), scenes);
+
+  // A new act in front of known ones leaves those alone.
+  await importText(page, `ACT IV\n\nOPHELIA. A new beginning.\n\nACT III\n\n${added}`);
+  await save(page);
+  assert.deepEqual(sceneNotes(server).at(-1), scenes.at(-1));
+  assert.equal(server.lines(PLAY)[1].act, 'ACT IV');
+});
+
+test('replacing a long script by a different one is quick', async () => {
+  const page = await visit(new Server());
+  await openPlay(page);
+  const [ms, tries] = await page.evaluate(() => {
+    const words = n => Array.from({ length: 12 }, (_, i) => `w${(n * 7919 + i * 104729) % 15013}`).join(' ');
+    const script = start => Array.from({ length: 3000 }, (_, i) => ({
+      id: `${start}-${i}`, lineType: 'dialogue', character: `C${i % 4}`, text: words(start + i), multiCharacters: [],
+    }));
+    savedLines = script(0);
+    scriptLines = structuredClone(savedLines);
+    scriptLines[5].text = 'Changed since the last save, so it is tried on its own';
+    const imported = script(5000);
+    imported[7] = { ...imported[7], character: 'C1', text: 'Changed since the last save, so it is tried on its own' };
+    const match = matchLineIds;
+    const counts = [];
+    window.matchLineIds = (before, after) => { counts.push(before.length); return match(before, after); };
+    const start = performance.now();
+    const result = withKnownLineIds(imported);
+    return [performance.now() - start, [counts, result[7].id]];
+  });
+  assert.deepEqual(tries, [[3000, 1], '0-5']); // lines tried once are not tried again
+  assert.ok(ms < 2000, `${Math.round(ms)} ms`);
+});
+
+test('corrected lines are found the same way as by comparing all of them', async () => {
+  const page = await visit(new Server());
+  const differences = await page.evaluate(() => {
+    let seed = 1;
+    const random = n => { seed = (seed * 48271) % 2147483647; return seed % n; };
+    const isCorrection = (a, b) => {
+      if (a.lineType !== b.lineType || normalizeWords(a.character) !== normalizeWords(b.character)) return false;
+      const left = normalizeWords(a.text).split(' ');
+      const right = normalizeWords(b.text).split(' ');
+      if (left.length < 4 || right.length < 4) return false;
+      const rest = [...left];
+      const shared = right.filter(w => rest.includes(w) && rest.splice(rest.indexOf(w), 1)).length;
+      return 2 * shared / (left.length + right.length) >= 0.7;
+    };
+    const line = vocabulary => ({
+      lineType: random(9) ? 'dialogue' : 'song', character: `C${random(3)}`,
+      text: Array.from({ length: 1 + random(14) }, () => `w${random(vocabulary)}`).join(' '),
+    });
+    let [found, wrong] = [0, 0];
+    for (let round = 0; round < 400; round++) {
+      const vocabulary = 3 + random(40);
+      const previous = Array.from({ length: 1 + random(30) }, () => line(vocabulary));
+      const used = previous.map(() => random(4) === 0);
+      const correctedBy = findCorrections(previous);
+      for (let i = 0; i < 20; i++) {
+        const other = { ...previous[random(previous.length)] };
+        const words = other.text.split(' ');
+        for (let k = random(4); k > 0; k--) words[random(words.length)] = `w${random(vocabulary)}`;
+        other.text = words.join(' ');
+        const start = random(previous.length);
+        const end = start + random(previous.length - start + 1);
+        const expected = previous.findIndex((l, k) => k >= start && k < end && !used[k] && isCorrection(l, other));
+        if (expected >= 0) found++;
+        if (correctedBy(other, start, end, used) !== expected) wrong++;
+      }
+    }
+    return [found > 1000, wrong];
+  });
+  assert.deepEqual(differences, [true, 0]);
+});
+
+test('one cast change at a time, and leaving waits for it', async () => {
+  const server = new Server();
+  server.addMember(ACTOR, 'HAMLET', 'Ann Actor');
+  const page = await visit(server, { answer: renaming('HAMLET', 'Prince') });
+  await openPlay(page);
+  await page.click('#btn-rename-char');
+  const handle = server.handle;
+  let refusals = 1;
+  server.handle = function (request, state) {
+    if (request.op === 'update' && refusals-- > 0) return { data: null, error: { message: 'TypeError: Failed to fetch' } };
+    return handle.call(this, request, state);
+  };
+  await page.keyboard.press('Control+s');
+  await waitForToast(page, 'cast still has the old name');
+  let updates = 0;
+  const refused = server.handle;
+  server.handle = function (request, state) { if (request.op === 'update') updates++; return refused.call(this, request, state); };
+  const release = hold(server, r => r.op === 'update');
+  await page.keyboard.press('Control+s');
+  await page.keyboard.press('Control+s');
+  await page.click('#btn-switch-production-editor');
+  await page.waitForTimeout(400);
+  assert.equal(await page.isVisible('#editor-screen'), true);
+  release();
+  await page.waitForSelector('#production-screen', { state: 'visible' });
+  assert.equal(server.cast_members[0].character_name, 'PRINCE');
+  assert.equal(updates, 1);
+});
+
+test('signing in before the page is complete says what is wrong', async () => {
+  const page = await visit(new Server(), { user: null, offline: true });
+  await page.fill('#auth-email', DIRECTOR.email);
+  await page.fill('#auth-password', 'long enough password');
+  await page.click('#auth-submit');
+  assert.match(await page.textContent('#auth-error'), /hasn't loaded completely/);
+  await page.click('text=Forgot password');
+  assert.match(await page.textContent('#auth-error'), /hasn't loaded completely/);
+});
+
 // ── Run ────────────────────────────────────────────────
+
+// Most of the time goes into waiting, so the cases are spread over a few
+// processes. With part of a name as argument, only the cases with it run.
+const PARTS = 4;
 
 (async () => {
   const wanted = process.argv[2] || '';
+  const part = process.env.WEB_EDITOR_TEST_PART;
+  if (!wanted && !part) {
+    const { spawn } = require('node:child_process');
+    const codes = await Promise.all(Array.from({ length: PARTS }, (_, i) => new Promise(resolve =>
+      spawn(process.execPath, [__filename], { stdio: 'inherit', env: { ...process.env, WEB_EDITOR_TEST_PART: String(i) } })
+        .on('close', resolve))));
+    if (codes.some(code => code !== 0)) process.exit(1);
+    console.log(`✓ all ${tests.length} web editor tests passed`);
+    return;
+  }
+  const chosen = tests.filter(([name], i) => part ? i % PARTS === Number(part) : name.includes(wanted));
   // Whatever a page asks for beyond the routes above, sockets included, goes to
   // a proxy that is not there. Nothing can reach the real server.
   browser = await chromium.launch({ proxy: { server: 'http://127.0.0.1:9', bypass: '<-loopback>' } });
   let failed = 0;
-  for (const [name, run] of tests.filter(([n]) => n.includes(wanted))) {
+  for (const [name, run] of chosen) {
     try {
       await run();
       for (const context of open) for (const page of context.pages()) if (page.crash) throw page.crash;
@@ -2269,5 +2574,5 @@ testBoth('a save that stored a different number of lines is not called saved', a
     console.log(`✗ ${failed} web editor test(s) failed`);
     process.exit(1);
   }
-  console.log('✓ all web editor tests passed');
+  if (!part) console.log(`✓ ${chosen.length} web editor test(s) passed`);
 })();
