@@ -9,10 +9,12 @@ import 'package:supabase_flutter/supabase_flutter.dart'
 
 import '../../app.dart';
 import '../../data/services/debug_log_service.dart';
+import '../../data/services/deep_link_service.dart';
 import '../../data/services/supabase_service.dart';
 import '../../main.dart';
 import '../../providers/production_providers.dart';
 import '../../core/toast.dart';
+import '../cast_manager/invite_text.dart';
 
 /// Auth state provider — tracks whether user is signed in.
 final authStateProvider = StateProvider<bool>((ref) {
@@ -97,7 +99,8 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
                                 children: [
                                   Text(
                                     pendingJoin.characterName != null
-                                        ? 'You\'re invited to play '
+                                        ? 'You\'re invited to '
+                                              '${inviteVerb(pendingJoin.role)} '
                                               '${pendingJoin.characterName}'
                                         : 'You\'re joining a production',
                                     style: Theme.of(context)
@@ -126,6 +129,14 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
                                   ),
                                 ],
                               ),
+                            ),
+                            IconButton(
+                              icon: const Icon(Icons.close),
+                              tooltip: 'Remove invite',
+                              color: Theme.of(
+                                context,
+                              ).colorScheme.onPrimaryContainer,
+                              onPressed: _isLoading ? null : _dismissInvite,
                             ),
                           ],
                         ),
@@ -356,6 +367,13 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
         ),
       ),
     );
+  }
+
+  void _dismissInvite() {
+    // The invite decides which form is shown first; keep the one on screen.
+    _chosenSignUp = _isSignUp;
+    ref.read(pendingJoinProvider.notifier).state = null;
+    DeepLinkService.instance.clearPending();
   }
 
   Future<void> _submit() async {

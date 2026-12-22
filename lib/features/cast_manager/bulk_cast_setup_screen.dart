@@ -458,6 +458,7 @@ class _BulkCastSetupScreenState extends ConsumerState<BulkCastSetupScreen> {
                     joinCode: joinCode,
                     characterName: charName,
                     actorName: actorName,
+                    role: CastRole.primary,
                   );
 
                   return ListTile(

@@ -11,6 +11,7 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 import 'core/theme/app_theme.dart';
 import 'data/services/debug_log_service.dart';
 import 'data/services/deep_link_service.dart';
+import 'data/services/pending_join_store.dart';
 import 'data/services/supabase_service.dart';
 import 'features/auth/auth_screen.dart';
 import 'features/cast_manager/bulk_cast_setup_screen.dart';
@@ -229,6 +230,10 @@ class _CastCircleAppState extends ConsumerState<CastCircleApp> {
   @override
   void initState() {
     super.initState();
+    ref.listenManual(pendingJoinProvider, (_, next) {
+      final prefs = ref.read(sharedPreferencesProvider);
+      unawaited(PendingJoinStore(prefs).save(next));
+    });
     _setupDeepLinks();
     unawaited(_watchSupabaseAuth());
   }
