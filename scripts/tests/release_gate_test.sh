@@ -10,7 +10,7 @@ trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/bin" "$work/home/.appstoreconnect/private_keys" "$work/repo/scripts" "$work/repo/android/app"
 touch "$work/home/.appstoreconnect/private_keys/AuthKey_TEST.p8"
 printf '#!/bin/sh\necho "flutter $*" >> "%s/calls"\nexit 1\n' "$work" > "$work/bin/flutter"
-printf '#!/bin/sh\necho check >> "%s/calls"\n[ ! -f "%s/broken" ]\n' "$work" "$work" > "$work/repo/scripts/check.sh"
+printf '#!/bin/sh\necho check >> "%s/calls"\n[ ! -f "%s/during" ] || . "%s/during"\n[ ! -f "%s/broken" ]\n' "$work" "$work" "$work" "$work" > "$work/repo/scripts/check.sh"
 chmod +x "$work/bin/flutter" "$work/repo/scripts/check.sh"
 cp "$repo"/scripts/{ship-testflight,ship-play,release-gate}.sh "$work/repo/scripts/"
 notes=fastlane/metadata/android/en-US/changelogs
@@ -49,6 +49,39 @@ echo "extra: 1" >> pubspec.yaml; rm notes.txt
 ship "" 1.0.0+7 ship-testflight.sh
 ship "check,flutter" 1.0.0+8 ship-testflight.sh --allow-dirty
 reset
+
+# Personal git settings do not hide a change.
+export GIT_CONFIG_GLOBAL="$work/gitconfig"
+personal() { : > "$GIT_CONFIG_GLOBAL"; git config --global "$1" "$2"; }
+personal status.showUntrackedFiles no; touch notes.txt
+ship "" 1.0.0+7 ship-play.sh
+rm notes.txt; echo "extra: 1" >> pubspec.yaml
+personal color.ui always
+ship "" 1.0.0+7 ship-play.sh
+personal diff.external true
+ship "" 1.0.0+7 ship-play.sh
+reset
+echo private.dart > "$work/ignore"; personal core.excludesFile "$work/ignore"
+mkdir lib; touch lib/private.dart
+ship "" 1.0.0+7 ship-play.sh
+rm -r lib
+for flag in assume-unchanged skip-worktree; do
+  git update-index "--$flag" android/key.properties
+  ship "" 1.0.0+7 ship-play.sh
+  git update-index "--no-$flag" android/key.properties
+done
+unset GIT_CONFIG_GLOBAL
+
+# A change made while the checks run is noticed too.
+echo 'touch notes.txt' > "$work/during"
+ship "check" 1.0.0+7 ship-play.sh
+rm notes.txt
+ship "check" 1.0.0+7 ship-testflight.sh
+rm notes.txt
+echo 'git -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m other' > "$work/during"
+ship "check" 1.0.0+7 ship-play.sh
+ship "check" 1.0.0+7 ship-testflight.sh --allow-dirty
+rm "$work/during"
 
 touch "$work/broken"
 ship "check" 1.0.0+7 ship-testflight.sh

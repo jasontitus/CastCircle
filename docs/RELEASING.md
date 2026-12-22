@@ -12,7 +12,8 @@ Both ship scripts do this for you, before they change the build number:
 
 1. **Refuse uncommitted changes.** A build must match a commit. Only a bumped
    build number in `pubspec.yaml` and the Play release notes for that number may
-   still be uncommitted.
+   still be uncommitted. This is checked again after step 2, so leave the
+   project folder alone while the checks run.
 2. **Run `./scripts/check.sh`**: the Flutter version, whether each
    `Podfile.lock` belongs to its `Podfile`, locked dependencies, analyzer, and
    the Flutter, Python, release gate, database and web editor tests. CI runs the
@@ -32,6 +33,14 @@ Xcode has, and these once per machine. It never contacts Supabase.
 ```bash
 brew install postgresql@16        # only the binaries; no server needs to run
 npm install -g playwright@1.63.0 && playwright install chromium   # version as in CI
+```
+
+Android releases also need fastlane, which uploads, and Pillow, which checks the
+icons:
+
+```bash
+brew install fastlane
+python3 -m pip install pillow     # Homebrew's Python also wants --break-system-packages
 ```
 
 To change the Flutter version, change `.fvmrc`, the range in `pubspec.yaml` and
@@ -143,7 +152,12 @@ Prereqs (already on the build Mac):
 - ASC API key **7C7256MDM6**, issuer **69a6de81-894e-47e3-e053-5b8c7c11a4d1**, key at `~/.appstoreconnect/private_keys/AuthKey_7C7256MDM6.p8`.
 - Signing is provisioned on the fly via `-allowProvisioningUpdates` + the API key. The local keychain has **no** "iOS Distribution" cert and never needs one. `security find-identity` showing only "Apple Development" is normal.
 
-Expected (not an error): `flutter build ipa` always "fails" at its own export sub-step (`exportArchive Copy failed`) — the `.xcarchive` is still produced and the script exports the IPA manually. Success line: `✓ build NN shipped to TestFlight`. Then commit `pubspec.yaml`, or go on to Android and commit both together.
+Expected (not an error): `flutter build ipa` always "fails" at its own export sub-step (`exportArchive Copy failed`) — the `.xcarchive` is still produced and the script exports the IPA manually. Success line: `✓ build NN shipped to TestFlight`. Then go on to Android, or without an Android build:
+
+```bash
+git commit -m "Build NN" pubspec.yaml
+git push                                # else the next `git pull --ff-only` can fail
+```
 
 ---
 
@@ -179,7 +193,11 @@ After the TestFlight build, which has raised the build number:
 git add pubspec.yaml fastlane/metadata/android/en-US/changelogs
 git commit -m "Build NN"                     # 2. keep the number and the notes on record
 ./scripts/ship-play.sh                       # 3. checks, signed AAB, preflight, upload to internal
+git push                                     # 4. else the next `git pull --ff-only` can fail
 ```
+
+If the push is refused because `main` has moved on, run `git pull --no-rebase`
+and push again. Do not rebase: "Build NN" must stay the commit that was built.
 
 For an Android build without a TestFlight build, raise the number after the `+`
 in `pubspec.yaml` by hand first. Without text, `play-changelog.sh` takes the

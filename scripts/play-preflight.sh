@@ -85,7 +85,14 @@ fi
 
 # ── 5. Graphics ───────────────────────────────────────────
 IMG="$MD/images"
-if [[ -f "$IMG/icon.png" ]]; then
+HAVE_PILLOW=1
+if ! python3 -c 'import PIL' 2>/dev/null; then
+  HAVE_PILLOW=0
+  bad "Pillow is missing, so the icons cannot be checked. Run: python3 -m pip install pillow"
+fi
+if [[ -f "$IMG/icon.png" ]] && (( ! HAVE_PILLOW )); then
+  : # said above
+elif [[ -f "$IMG/icon.png" ]]; then
   ICON_INFO=""
   if ICON_INFO="$(python3 - "$IMG/icon.png" 2>&1 <<'PYEOF'
 import sys
@@ -123,7 +130,7 @@ fi
 # Flutter logo once, because nobody had replaced the placeholder icons.)
 # Compares pictures, not dates: git gives a file it moved a new date.
 ART=branding/castcircleicon.jpeg
-if [[ -f "$ART" && -f "$IMG/icon.png" ]] && ! python3 scripts/generate-icons.py --check; then
+if (( HAVE_PILLOW )) && [[ -f "$ART" && -f "$IMG/icon.png" ]] && ! python3 scripts/generate-icons.py --check; then
   bad "the icons do not match $ART — run: python3 scripts/generate-icons.py, then commit"
 fi
 if [[ -f "$IMG/featureGraphic.png" ]]; then
