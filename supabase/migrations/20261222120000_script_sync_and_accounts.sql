@@ -720,7 +720,7 @@ as $$
     'castcircle.member:' || p_production_id::text || p_user_id::text, 0));
 $$;
 
--- These two are unchanged apart from require_account.
+-- Unchanged apart from require_account and, in the first one, the lock.
 create or replace function public.check_join_rate_limit()
 returns void
 language plpgsql
@@ -734,6 +734,8 @@ begin
     raise exception 'Sign in to look up a join code';
   end if;
   perform public.require_account();
+  -- One at a time per person, so that every attempt is counted.
+  perform pg_advisory_xact_lock(hashtextextended('join:' || auth.uid(), 0));
   -- Opportunistic cleanup keeps the table tiny.
   delete from join_code_attempts
     where user_id = auth.uid() and attempted_at < now() - interval '1 hour';
@@ -1460,7 +1462,6 @@ begin
   delete from public.cast_members cm where cm.user_id = caller;
   delete from public.recordings r where r.user_id = caller;
   delete from public.debug_reports d where d.user_id = caller;
-  delete from public.join_code_attempts a where a.user_id = caller;
 
   -- Every remaining file this person uploaded, including takes whose row was
   -- never saved. Memberships are gone, so Storage accepts no new ones.

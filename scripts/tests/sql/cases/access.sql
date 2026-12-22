@@ -118,3 +118,6 @@ select t.sign_in(t.a());
 select t.eq('still not theirs to acknowledge', complete_recording_cleanup(:'job'), false);
 select t.sign_in(t.b());
 select t.eq('but Raj''s', complete_recording_cleanup(:'job'), true);
+-- Only deleting the account forgets the attempts.
+select prepare_account_deletion();
+select t.fails('still too many', $$select lookup_production_by_join_code('ABCDEF')$$, 'P0001', 'Too many join-code attempts%');
