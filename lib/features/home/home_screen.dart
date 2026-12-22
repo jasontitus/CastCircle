@@ -16,8 +16,11 @@ import '../../data/models/production_models.dart';
 import '../../data/models/script_models.dart';
 import '../../data/services/supabase_service.dart';
 import '../../data/services/demo_production_service.dart';
+import '../../features/cast_manager/share_production.dart';
 import '../../features/onboarding/model_setup_screen.dart';
 import '../../features/onboarding/welcome_screen.dart';
+import '../../features/production_hub/cloud_script.dart';
+import '../../features/settings/settings_screen.dart' show appVersionLabel;
 import '../../main.dart' show rootScaffoldMessengerKey;
 import '../../providers/production_providers.dart';
 import '../../core/toast.dart';
@@ -70,7 +73,9 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       // New-user flow, in order: the walkthrough (what this app is), THEN
       // the skippable "download all the AI models" step. Sequenced, not fired
       // together — side by side, the model sheet lands on top of page one.
-      if (mounted) {
+      // Home is also built underneath a page opened from an invite; an offer
+      // there would cover the page the person came for.
+      if (mounted && (ModalRoute.of(context)?.isCurrent ?? true)) {
         unawaited(() async {
           await WelcomeScreen.maybeOffer(context);
           if (mounted) await ModelSetupScreen.maybeOffer(context);
@@ -93,11 +98,13 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         actions: [
           IconButton(
             icon: const Icon(Icons.settings),
+            tooltip: 'Settings',
             onPressed: () => context.push('/settings'),
           ),
           IconButton(
             icon: const Icon(Icons.info_outline),
-            onPressed: () => _showAbout(context),
+            tooltip: 'About CastCircle',
+            onPressed: _showAbout,
           ),
         ],
       ),
@@ -133,10 +140,14 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     );
   }
 
+  /// Room below the content for the two stacked buttons, so the last item can
+  /// be scrolled clear of them.
+  static const _belowContent = 160.0;
+
   Widget _buildEmptyState(BuildContext context) {
     return Center(
-      child: Padding(
-        padding: const EdgeInsets.all(32),
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.fromLTRB(32, 32, 32, _belowContent),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
@@ -216,9 +227,9 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       );
       if (!mounted) return;
       ScaffoldMessenger.of(context).showAutoToast(
-        SnackBar(
-          content: Text("Couldn't open the demo: $e"),
-          duration: const Duration(seconds: 6),
+        const SnackBar(
+          content: Text("Couldn't open the demo. Please try again."),
+          duration: Duration(seconds: 6),
         ),
       );
     } finally {
@@ -235,7 +246,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     // On tablets, use a 2-column grid
     if (Responsive.isWide(context)) {
       return GridView.builder(
-        padding: const EdgeInsets.all(16),
+        padding: const EdgeInsets.fromLTRB(16, 16, 16, _belowContent),
         gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
           crossAxisCount: Responsive.isExpanded(context) ? 3 : 2,
           mainAxisSpacing: 12,
@@ -271,7 +282,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     }
 
     return ListView.builder(
-      padding: const EdgeInsets.all(16),
+      padding: const EdgeInsets.fromLTRB(16, 16, 16, _belowContent),
       itemCount: productions.length,
       itemBuilder: (context, index) {
         final production = productions[index];
@@ -306,32 +317,18 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     WidgetRef ref,
     Production production,
   ) async {
-    final previousProduction = ref.read(currentProductionProvider);
-    if (previousProduction?.id != production.id) {
-      ref.read(currentScriptProvider.notifier).state = null;
-      ref.read(understudyRecordingsProvider.notifier).clear();
-    }
-
-    ref.read(currentProductionProvider.notifier).state = production;
+    _makeCurrent(ref, production);
     ref.read(rehearsalCharacterProvider.notifier).state = null;
     ref.read(selectedSceneProvider.notifier).state = null;
-    ref.read(recordingsProvider.notifier).loadForProduction(production.id);
-    ref.read(castMembersProvider.notifier).loadForProduction(production.id);
 
     // Recording sync (upload local + download others' + realtime) is started by
     // the production hub's init, so it covers opening AND joining a production.
 
-    final savedScript = await loadPersistedScript(ref, production.id);
+    final script = await loadSavedScript(ref, production);
+    // Another production may have been opened during the load.
+    if (ref.read(currentProductionProvider)?.id != production.id) return;
 
-    if (savedScript != null) {
-      final script = ParsedScript(
-        title: production.title,
-        lines: savedScript.lines,
-        characters: savedScript.characters,
-        scenes: savedScript.scenes,
-        rawText: savedScript.rawText,
-      );
-
+    if (script != null) {
       ref.read(currentScriptProvider.notifier).state = script;
       if (!context.mounted) return;
       final messenger = ScaffoldMessenger.of(context);
@@ -344,56 +341,47 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       return;
     }
 
-    // No local script. Navigate to import immediately so the tap is instant,
-    // then check the cloud in the background — a slow Supabase round-trip must
-    // not block opening the production. If a cloud script exists (e.g. imported
-    // on another device), load it and let the user reopen to rehearse.
+    // No local script. Navigate immediately so the tap is instant, then check
+    // the cloud in the background — a slow Supabase round-trip must not block
+    // opening the production.
+    if (!context.mounted) return;
+    if (!isOwnProduction(production)) {
+      // Adding the script is the director's job. The hub says whether there is
+      // one, and shows it when it arrives.
+      context.push('/production');
+      unawaited(pullCloudScript(ref, production));
+      return;
+    }
     final messenger = ScaffoldMessenger.of(context);
-    if (context.mounted) context.push('/import');
-    unawaited(_reconcileCloudScript(ref, production, messenger));
-  }
-
-  /// Background: pull a script from the cloud (if any) and persist it locally.
-  /// Runs after navigation so it never blocks opening a production.
-  Future<void> _reconcileCloudScript(
-    WidgetRef ref,
-    Production production,
-    ScaffoldMessengerState messenger,
-  ) async {
-    try {
-      final cloudLines = await fetchCloudScriptLines(production.id);
-      if (cloudLines == null || cloudLines.isEmpty) return;
-      final script = await buildParsedScriptWithCloudScenes(
-        production.title,
-        cloudLines,
-        production.id,
-      );
-
-      // Persist under the production we FETCHED for, never "whatever is
-      // current now": the user can open another production while this is in
-      // flight, and saveScriptLines replaces that production's lines wholesale
-      // — this used to overwrite B's script with A's (and push it to B's cloud
-      // on the next save).
-      await persistScriptLocally(ref, production.id, script);
-
-      // Only swap the on-screen script if we're still on this production.
-      if (ref.read(currentProductionProvider)?.id != production.id) return;
-      ref.read(currentScriptProvider.notifier).state = script;
+    context.push('/import');
+    // If a cloud script exists (e.g. imported on another device), load it and
+    // let the user reopen to rehearse.
+    if (await pullCloudScript(ref, production) == CloudScriptState.loaded &&
+        ref.read(currentProductionProvider)?.id == production.id) {
       messenger.showAutoToast(
-        SnackBar(
+        const SnackBar(
           content: Text(
-            'Loaded ${cloudLines.length} lines from cloud — reopen to rehearse',
+            'Your script was found online. Go back and open the production '
+            'again to rehearse.',
           ),
-          duration: const Duration(seconds: 4),
+          duration: Duration(seconds: 4),
         ),
       );
-    } catch (e) {
-      DebugLogService.instance.logError(
-        LogCategory.network,
-        'Cloud script fetch failed',
-        e,
-      );
     }
+  }
+
+  /// Switch to [production] for every screen. Keeps the loaded script only
+  /// when that production is already the open one.
+  void _makeCurrent(WidgetRef ref, Production production) {
+    final isOpen = ref.read(currentProductionProvider)?.id == production.id;
+    if (!isOpen) ref.read(understudyRecordingsProvider.notifier).clear();
+    setCurrentProduction(
+      ref,
+      production,
+      script: isOpen ? ref.read(currentScriptProvider) : null,
+    );
+    ref.read(recordingsProvider.notifier).loadForProduction(production.id);
+    ref.read(castMembersProvider.notifier).loadForProduction(production.id);
   }
 
   /// Background: pull the latest shared script from the cloud and adopt it
@@ -486,17 +474,9 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     WidgetRef ref,
     Production production,
   ) async {
-    final previousProduction = ref.read(currentProductionProvider);
-    if (previousProduction?.id != production.id) {
-      ref.read(currentScriptProvider.notifier).state = null;
-      ref.read(understudyRecordingsProvider.notifier).clear();
-    }
-
-    ref.read(currentProductionProvider.notifier).state = production;
+    _makeCurrent(ref, production);
     ref.read(rehearsalCharacterProvider.notifier).state = null;
     ref.read(selectedSceneProvider.notifier).state = null;
-    ref.read(recordingsProvider.notifier).loadForProduction(production.id);
-    ref.read(castMembersProvider.notifier).loadForProduction(production.id);
 
     if (context.mounted) context.push('/import');
   }
@@ -518,16 +498,8 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       );
       return;
     }
-    final previousProduction = ref.read(currentProductionProvider);
-    if (previousProduction?.id != production.id) {
-      ref.read(currentScriptProvider.notifier).state = null;
-      ref.read(understudyRecordingsProvider.notifier).clear();
-    }
-
     // Set as current production first
-    ref.read(currentProductionProvider.notifier).state = production;
-    ref.read(recordingsProvider.notifier).loadForProduction(production.id);
-    ref.read(castMembersProvider.notifier).loadForProduction(production.id);
+    _makeCurrent(ref, production);
 
     // Load script in background for routes that need it
     _ensureScriptLoaded(ref, production);
@@ -591,15 +563,10 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       return;
     }
 
-    final saved = await loadPersistedScript(ref, production.id);
-    if (saved != null) {
-      ref.read(currentScriptProvider.notifier).state = ParsedScript(
-        title: production.title,
-        lines: saved.lines,
-        characters: saved.characters,
-        scenes: saved.scenes,
-        rawText: saved.rawText,
-      );
+    final saved = await loadSavedScript(ref, production);
+    if (saved != null &&
+        ref.read(currentProductionProvider)?.id == production.id) {
+      ref.read(currentScriptProvider.notifier).state = saved;
     }
   }
 
@@ -612,8 +579,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     // cloud restore (the membership/production still exists in Supabase).
     final supa = SupabaseService.instance;
     final mine = isOwnProduction(production);
-    final cloudBacked =
-        production.organizerId.isNotEmpty && production.organizerId != 'local';
+    final cloudBacked = !isOnThisDeviceOnly(production);
     if (cloudBacked && !(supa.isInitialized && supa.isSignedIn)) {
       // Deleting locally while the cloud row survives guarantees the
       // production reappears on the next restore — refuse instead of
@@ -639,7 +605,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       }
       return;
     }
-    if (supa.isInitialized && supa.isSignedIn) {
+    if (cloudBacked) {
       final productionsNotifier = ref.read(productionsProvider.notifier);
       await productionsNotifier.prepareForDeletion(production.id);
       try {
@@ -707,8 +673,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
 
     final currentProduction = ref.read(currentProductionProvider);
     if (currentProduction?.id == production.id) {
-      ref.read(currentProductionProvider.notifier).state = null;
-      ref.read(currentScriptProvider.notifier).state = null;
+      setCurrentProduction(ref, null);
       ref.read(recordingsProvider.notifier).clear();
       ref.read(understudyRecordingsProvider.notifier).clear();
       ref.read(castMembersProvider.notifier).clear();
@@ -716,11 +681,14 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       ref.read(selectedSceneProvider.notifier).state = null;
     }
 
-    if (context.mounted) {
-      ScaffoldMessenger.of(context).showAutoToast(
+    // [context] belongs to the list item, which has just gone.
+    if (mounted) {
+      ScaffoldMessenger.of(this.context).showAutoToast(
         SnackBar(
           content: Text(
-            mine
+            !cloudBacked
+                ? 'Deleted "${production.title}" from this device'
+                : mine
                 ? 'Deleted "${production.title}" for the whole cast'
                 : 'Left "${production.title}"',
           ),
@@ -819,7 +787,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
           await notifier.add(production);
         }
       }
-      ref.read(currentProductionProvider.notifier).state = production;
+      setCurrentProduction(ref, production);
       AnalyticsService.instance.logProductionCreated();
     } catch (error, stack) {
       dlog.logError(
@@ -854,12 +822,17 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     Production production,
   ) {
     final mine = isOwnProduction(production);
+    final deviceOnly = isOnThisDeviceOnly(production);
     return showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
         title: Text(mine ? 'Delete Production' : 'Leave Production'),
         content: Text(
-          mine
+          deviceOnly
+              ? 'Delete "${production.title}" from this device? Its script '
+                    'and recordings are not stored anywhere else. This '
+                    'cannot be undone.'
+              : mine
               ? 'Delete "${production.title}" for the ENTIRE cast? This '
                     'removes the cloud copy — the script, shared recordings, '
                     'and every member\'s access. This cannot be undone.'
@@ -878,18 +851,26 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
               foregroundColor: Theme.of(context).colorScheme.onError,
             ),
             onPressed: () => Navigator.pop(context, true),
-            child: Text(mine ? 'Delete everywhere' : 'Leave'),
+            child: Text(
+              deviceOnly
+                  ? 'Delete'
+                  : mine
+                  ? 'Delete everywhere'
+                  : 'Leave',
+            ),
           ),
         ],
       ),
     );
   }
 
-  void _showAbout(BuildContext context) {
+  Future<void> _showAbout() async {
+    final version = await appVersionLabel();
+    if (!mounted) return;
     showAboutDialog(
       context: context,
       applicationName: 'CastCircle',
-      applicationVersion: '0.1.0',
+      applicationVersion: version,
       children: [
         const Text(
           'Help actors learn their lines by rehearsing with '
@@ -1004,22 +985,22 @@ class _ProductionCard extends StatelessWidget {
                               : Icons.group,
                           size: 12,
                           color: mine
-                              ? theme.colorScheme.primary.withValues(alpha: 0.7)
+                              ? theme.colorScheme.primary
                               : theme.colorScheme.tertiary,
                         ),
                         const SizedBox(width: 4),
-                        Text(
-                          DemoProductionService.isDemo(production)
-                              ? 'Demo — sample script, stays on this device'
-                              : mine
-                              ? 'Created by you'
-                              : 'Joined — someone else\'s',
-                          style: theme.textTheme.labelSmall?.copyWith(
-                            color: mine
-                                ? theme.colorScheme.onSurface.withValues(
-                                    alpha: 0.5,
-                                  )
-                                : theme.colorScheme.tertiary,
+                        Expanded(
+                          child: Text(
+                            DemoProductionService.isDemo(production)
+                                ? 'Demo — sample script, stays on this device'
+                                : mine
+                                ? 'Created by you'
+                                : 'Joined — someone else\'s',
+                            style: theme.textTheme.labelSmall?.copyWith(
+                              color: mine
+                                  ? theme.colorScheme.onSurfaceVariant
+                                  : theme.colorScheme.tertiary,
+                            ),
                           ),
                         ),
                       ],
@@ -1067,8 +1048,9 @@ class _ProductionCard extends StatelessWidget {
               PopupMenuButton<String>(
                 icon: Icon(
                   Icons.more_vert,
-                  color: theme.colorScheme.onSurface.withValues(alpha: 0.5),
+                  color: theme.colorScheme.onSurfaceVariant,
                 ),
+                tooltip: 'More for ${production.title}',
                 onSelected: (action) {
                   if (action == 'delete') {
                     onDelete();

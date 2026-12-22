@@ -1,0 +1,144 @@
+import 'package:castcircle/app.dart';
+import 'package:castcircle/data/services/deep_link_service.dart';
+import 'package:castcircle/providers/production_providers.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+import 'support/shell_harness.dart';
+
+void main() {
+  final backend = FakeBackend.instance;
+  setUpAll(backend.start);
+  setUp(backend.reset);
+
+  Future<void> addProductions(ShellApp app, List<String> titles) async {
+    for (final title in titles) {
+      await app.container
+          .read(productionsProvider.notifier)
+          .add(testProduction(id: title, title: title));
+    }
+    await app.settle();
+  }
+
+  testWidgets('the last production scrolls clear of the buttons', (
+    tester,
+  ) async {
+    for (final size in [smallPhone, landscapePhone]) {
+      final app = await pumpShell(tester, size: size);
+      final titles = [for (var i = 1; i <= 8; i++) 'Show $i'];
+      await addProductions(app, titles);
+      await tester.drag(find.byType(Scrollable).first, const Offset(0, -5000));
+      await app.settle();
+      final buttons = find.byType(FloatingActionButton);
+      final top = [
+        for (final button in buttons.evaluate())
+          tester.getTopLeft(find.byWidget(button.widget)).dy,
+      ].reduce((a, b) => a < b ? a : b);
+      final cards = [
+        for (final card in find.byType(Card).evaluate())
+          tester.getBottomLeft(find.byWidget(card.widget)).dy,
+      ].reduce((a, b) => a > b ? a : b);
+      expect(cards, lessThanOrEqualTo(top), reason: '$size');
+      await app.close();
+    }
+  });
+
+  testWidgets('the empty screen can be scrolled clear in landscape', (
+    tester,
+  ) async {
+    final app = await pumpShell(tester, size: landscapePhone);
+    expect(app.errors, isEmpty);
+    expect(find.byType(Scrollable), findsWidgets);
+    await app.close();
+  });
+
+  testWidgets('the walkthrough does not cover a page opened from an invite', (
+    tester,
+  ) async {
+    final app = await pumpShell(
+      tester,
+      passedAuthGate: false,
+      prefs: {'screenshot_mode': false},
+    );
+    app.container.read(pendingJoinProvider.notifier).state = const PendingJoin(
+      code: 'ABC234',
+      characterName: 'OPHELIA',
+    );
+    app.container.read(authGatePassedProvider.notifier).state = true;
+    app.router.go('/');
+    app.router.push('/join');
+    await app.settle(20);
+    expect(app.stack, '/ > /join');
+    await app.close();
+  });
+
+  testWidgets('a joined production without a script opens the production', (
+    tester,
+  ) async {
+    await backend.signIn(tester);
+    final app = await pumpShell(tester);
+    await app.container
+        .read(productionsProvider.notifier)
+        .add(testProduction(id: 'p9', title: 'Joined', organizerId: 'other'));
+    await app.settle();
+    await app.tap(find.text('Joined'));
+    // Importing is the director's job.
+    expect(app.stack, '/ > /production');
+    expect(find.textContaining('hasn\'t added the script'), findsOneWidget);
+    await app.close();
+    await backend.signOut(tester);
+  });
+
+  testWidgets('deleting a local production does not mention the cast', (
+    tester,
+  ) async {
+    await backend.signIn(tester);
+    final app = await pumpShell(tester);
+    await addProductions(app, ['Solo']);
+    backend.calls.clear();
+    await app.tap(find.byTooltip('More for Solo'));
+    await app.tap(find.textContaining('Delete').last);
+    expect(find.textContaining('from this device?'), findsOneWidget);
+    expect(find.textContaining('ENTIRE cast'), findsNothing);
+    await app.tap(find.widgetWithText(FilledButton, 'Delete'));
+    expect(find.text('Deleted "Solo" from this device'), findsOneWidget);
+    expect(app.container.read(productionsProvider), isEmpty);
+    expect(backend.calls.where((c) => c.startsWith('DELETE')), isEmpty);
+    await app.close();
+    await backend.signOut(tester);
+  });
+
+  testWidgets('"Later" on the voice download is remembered', (tester) async {
+    final app = await pumpShell(
+      tester,
+      production: testProduction(),
+      script: demoScript(),
+      character: 'HAMLET',
+      prefs: {'screenshot_mode': false, 'welcome_seen': true},
+    );
+    app.router.push('/production');
+    await app.settle(12);
+    expect(find.text('Later'), findsOneWidget);
+    await app.tap(find.text('Later'));
+    app.router.pop();
+    await app.settle();
+    app.router.push('/production');
+    await app.settle(12);
+    expect(find.text('Later'), findsNothing);
+    // Still offered, without being in the way.
+    expect(find.textContaining('voices aren\'t downloaded'), findsOneWidget);
+    await app.close();
+  });
+
+  testWidgets('an error on the sign-in stream does not break the app', (
+    tester,
+  ) async {
+    final app = await pumpShell(tester);
+    backend.failAuthStream();
+    await app.settle();
+    expect(app.errors, isEmpty);
+    expect(tester.takeException(), isNull);
+    expect(app.stack, '/');
+    await app.close();
+  });
+}
