@@ -99,17 +99,24 @@ class FakeBackend {
     onAuth = null;
   }
 
+  /// For code that makes its own client: run it in [http.runWithClient].
+  http.Client client() => MockClient(_handle);
+
   /// Call once from `setUpAll`.
   Future<void> start() async {
     TestWidgetsFlutterBinding.ensureInitialized();
     // One database per pumped app, never two on the same file.
     driftRuntimeOptions.dontWarnAboutMultipleDatabases = true;
     SharedPreferences.setMockInitialValues({});
+    // The upload queue keeps its own database under the documents folder.
+    final documents = Directory.systemTemp.createTempSync('castcircle_shell_');
+    _documentsPath = documents.path;
+    addTearDown(() => documents.deleteSync(recursive: true));
     _mockPlugins();
     await Supabase.initialize(
       url: 'http://127.0.0.1:1',
       publishableKey: 'test-key',
-      httpClient: MockClient(_handle),
+      httpClient: client(),
       authOptions: const FlutterAuthClientOptions(
         autoRefreshToken: false,
         detectSessionInUri: false,
@@ -136,7 +143,8 @@ class FakeBackend {
   }
 
   /// What a stale email link or a failed token refresh does.
-  void failAuthStream() => Supabase.instance.client.auth
+  void failAuthStream() =>
+      Supabase.instance.client.auth
       // ignore: invalid_use_of_internal_member
       .notifyException(const AuthException('Email link is invalid'));
 
@@ -168,7 +176,19 @@ class FakeBackend {
       _record(path, body);
       answer = tables[segments.last]?.call(request) ?? const <Object?>[];
     }
-    final result = await answer;
+    var result = await answer;
+    if (result is List && request.method == 'GET') {
+      // Reads that ask for a count get it in this header.
+      final range = result.isEmpty ? '*' : '0-${result.length - 1}';
+      result = http.Response(
+        jsonEncode(result),
+        200,
+        headers: {
+          'content-type': 'application/json',
+          'content-range': '$range/${result.length}',
+        },
+      );
+    }
     final response = result is http.Response ? result : jsonResponse(result);
     return http.Response.bytes(
       response.bodyBytes,
@@ -264,6 +284,8 @@ final sharedTexts = <String>[];
 /// Set to make the contact picker fail the way a refused permission does.
 PlatformException? contactPickerError;
 
+late String _documentsPath;
+
 void _mockPlugins() {
   final messenger =
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
@@ -321,7 +343,7 @@ void _mockPlugins() {
   );
   messenger.setMockMethodCallHandler(
     const MethodChannel('plugins.flutter.io/path_provider'),
-    (call) async => Directory.systemTemp.path,
+    (call) async => _documentsPath,
   );
   messenger.setMockMessageHandler(
     'dev.flutter.pigeon.wakelock_plus_platform_interface'

@@ -23,6 +23,12 @@ void main() {
   setUpAll(backend.start);
   setUp(backend.reset);
 
+  /// Reset links may be asked for through a client of their own.
+  void testReset(String name, WidgetTesterCallback body) => testWidgets(
+    name,
+    (tester) => http.runWithClient(() => body(tester), backend.client),
+  );
+
   Future<ShellApp> openWithEmail(WidgetTester tester) async {
     final app = await pumpShell(tester, passedAuthGate: false);
     expect(app.stack, '/auth');
@@ -33,7 +39,7 @@ void main() {
     return app;
   }
 
-  testWidgets('asking for a reset link sends one', (tester) async {
+  testReset('asking for a reset link sends one', (tester) async {
     backend.onAuth = (path, _) => const <String, Object?>{};
     final app = await openWithEmail(tester);
     await app.tap(find.text('Forgot password?'));
@@ -42,7 +48,7 @@ void main() {
     await app.close();
   });
 
-  testWidgets('the reply does not reveal who has an account', (tester) async {
+  testReset('the reply does not reveal who has an account', (tester) async {
     for (final answer in [
       _authError(429, 'over_email_send_rate_limit', 'only after 40 seconds'),
       _authError(400, 'user_not_found', 'User not found'),
@@ -55,7 +61,7 @@ void main() {
     }
   });
 
-  testWidgets('a reset link needs an email address and a connection', (
+  testReset('a reset link needs an email address and a connection', (
     tester,
   ) async {
     backend.onAuth = (path, _) => throw http.ClientException('no route');

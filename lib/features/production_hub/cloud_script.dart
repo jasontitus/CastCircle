@@ -40,6 +40,20 @@ Future<ParsedScript?> loadSavedScript(
   );
 }
 
+/// The shared script's lines, empty when nobody has added a script. Throws when
+/// that could not be found out.
+Future<List<ScriptLine>> readSharedScript(String productionId) async {
+  final lines = await fetchCloudScriptLines(productionId);
+  if (lines != null) return lines;
+  // Null covers both "none" and "the request failed". Only a direct read,
+  // which throws on failure, tells them apart.
+  final supa = SupabaseService.instance;
+  if (!supa.isSignedIn) throw StateError('Not signed in');
+  return (await supa.fetchScriptLines(productionId)).isEmpty
+      ? const []
+      : throw StateError('The shared script could not be read');
+}
+
 /// Download [production]'s shared script, save it on this device and show it
 /// if that production is still open. Never throws.
 Future<CloudScriptState> pullCloudScript(
@@ -49,18 +63,8 @@ Future<CloudScriptState> pullCloudScript(
   final status = ref.read(cloudScriptStateProvider(production.id).notifier);
   status.state = CloudScriptState.checking;
   try {
-    final lines = await fetchCloudScriptLines(production.id);
-    if (lines == null || lines.isEmpty) {
-      // An empty answer covers both "none" and "the request failed". Only a
-      // direct read, which throws on failure, tells them apart.
-      final supa = SupabaseService.instance;
-      final confirmedEmpty =
-          supa.isSignedIn &&
-          (await supa.fetchScriptLines(production.id)).isEmpty;
-      return status.state = confirmedEmpty
-          ? CloudScriptState.none
-          : CloudScriptState.failed;
-    }
+    final lines = await readSharedScript(production.id);
+    if (lines.isEmpty) return status.state = CloudScriptState.none;
     final script = await buildParsedScriptWithCloudScenes(
       production.title,
       lines,

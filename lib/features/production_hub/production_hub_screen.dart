@@ -1160,16 +1160,12 @@ class _ProductionHubScreenState extends ConsumerState<ProductionHubScreen> {
     if (production == null) return;
 
     try {
-      final cloudLines = await fetchCloudScriptLines(production.id);
-      if (cloudLines == null) {
-        // Null is "none" or "failed"; a direct read throws if it failed.
-        await SupabaseService.instance.fetchScriptLines(production.id);
-      }
-      if (cloudLines == null || cloudLines.isEmpty) {
+      final cloudLines = await readSharedScript(production.id);
+      if (cloudLines.isEmpty) {
         if (context.mounted) {
-          ScaffoldMessenger.of(
-            context,
-          ).showAutoToast(const SnackBar(content: Text('No script in cloud')));
+          ScaffoldMessenger.of(context).showAutoToast(
+            const SnackBar(content: Text('No script has been shared yet')),
+          );
         }
         return;
       }
@@ -1188,7 +1184,7 @@ class _ProductionHubScreenState extends ConsumerState<ProductionHubScreen> {
           ).every((diff) => diff.type == DiffType.unchanged)) {
         if (context.mounted) {
           ScaffoldMessenger.of(context).showAutoToast(
-            const SnackBar(content: Text('Local script is already up to date')),
+            const SnackBar(content: Text('You already have the latest script')),
           );
         }
         return;
@@ -1206,9 +1202,9 @@ class _ProductionHubScreenState extends ConsumerState<ProductionHubScreen> {
 
       if (!shouldReplaceLocal) {
         if (context.mounted) {
-          ScaffoldMessenger.of(
-            context,
-          ).showAutoToast(const SnackBar(content: Text('Kept local script')));
+          ScaffoldMessenger.of(context).showAutoToast(
+            const SnackBar(content: Text('Kept the script on this device')),
+          );
         }
         return;
       }
@@ -1222,9 +1218,7 @@ class _ProductionHubScreenState extends ConsumerState<ProductionHubScreen> {
 
       if (context.mounted) {
         ScaffoldMessenger.of(context).showAutoToast(
-          SnackBar(
-            content: Text('Loaded ${cloudLines.length} lines from cloud'),
-          ),
+          SnackBar(content: Text('Loaded ${cloudLines.length} shared lines')),
         );
       }
     } catch (e, stack) {
