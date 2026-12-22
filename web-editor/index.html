@@ -2477,7 +2477,9 @@ async function leaveProduction() {
       setBusy(null);
     }
   }
-  if (isDirty && !confirm("Your last changes aren't saved. Leave without them?")) return false;
+  if (isDirty ? !confirm("Your last changes aren't saved. Leave without them?")
+    : castIsBehind() && !confirm('The script is saved, but the cast still has the old name of a character. ' +
+      'If you stay, press Save to try again. Leave anyway?')) return false;
   closeProduction();
   return true;
 }
@@ -3300,8 +3302,33 @@ function moveInCast(from, into, isMerge) {
 /// part in the cast then goes back as well.
 function forgetUndoneMoves() {
   const names = new Set(getCharacters().map(c => c.name));
-  castMoves = castMoves.filter(({ from, into, isMerge }) =>
-    !names.has(from) || (names.has(into) && !isMerge));
+  const groups = []; // moves that have names in common are judged by what they come to together
+  for (const move of castMoves) {
+    const related = groups.filter(g => g.names.has(move.from) || g.names.has(move.into));
+    const group = { moves: [], names: new Set([move.from, move.into]) };
+    for (const g of related) {
+      group.moves.push(...g.moves);
+      g.names.forEach(name => group.names.add(name));
+      groups.splice(groups.indexOf(g), 1);
+    }
+    group.moves.push(move);
+    groups.push(group);
+  }
+  const undone = new Set(groups.filter(({ moves }) => {
+    const now = new Map(); // name before the first move → name after the last
+    for (const { from, into, isMerge } of castMoves.filter(m => moves.includes(m))) {
+      const has = name => [...now.values()].includes(name);
+      if (!has(from)) now.set(from, from);
+      if (isMerge && !has(into)) now.set(into, into);
+      for (const [name, current] of now) if (current === from) now.set(name, into);
+    }
+    const before = [...now.keys()];
+    const after = [...now.values()];
+    const isNewThere = after.filter(name => !before.includes(name));
+    return before.some(name => !after.includes(name) && names.has(name)) &&
+      !(isNewThere.length && isNewThere.every(name => names.has(name)));
+  }).flatMap(g => g.moves));
+  castMoves = castMoves.filter(m => !undone.has(m));
 }
 
 /// The cast rows a move changes. The server allows a person one row per part,
@@ -3642,7 +3669,9 @@ function withKnownLineIds(imported) {
   const names = new Set([...imported, ...scriptLines].flatMap(l => l.lineType === 'dialogue' ? [l.character] : []));
   return imported.map(line => {
     const old = known.get(idFor.get(line.id));
-    const shared = old?.multiCharacters?.length ? old.multiCharacters : namesIn(line.character, names);
+    const same = [old, saved.get(old?.id)].find(l => l?.multiCharacters?.length &&
+      normalizeWords(l.character) === normalizeWords(line.character));
+    const shared = same?.multiCharacters ?? namesIn(line.character, names);
     return { ...line, id: old?.id ?? line.id, multiCharacters: shared };
   });
 }
@@ -3659,32 +3688,12 @@ function scenesAfterImport(lines, previous) {
   const oldScenes = new Map(previous.scenes.map(s => [s.id, s]));
   const isKnown = l => oldScenes.has(oldLines.get(l.id)?.sceneId);
 
-  // A file that marks no scenes, like our own export, says nothing about them.
-  // If it is mostly this script, its scenes stay as they are. An act that the
-  // script did not have is new.
-  let derived = lines;
-  if (!lines.some(l => l.scene)) {
-    const oldActs = new Set(previous.lines.map(l => normalizeWords(l.act)));
-    let isNewAct = false;
-    const inNewAct = new Set(lines.filter(line => {
-      if (line.lineType === 'header') isNewAct = !oldLines.has(line.id) && !oldActs.has(normalizeWords(line.act));
-      return isNewAct;
-    }));
-    const others = lines.filter(l => !inNewAct.has(l));
-    if (others.filter(isKnown).length * 2 > others.length) {
-      let place = oldLines.get(others.find(isKnown).id);
-      for (const line of others) {
-        place = oldLines.get(line.id) ?? place;
-        Object.assign(line, { act: place.act, scene: place.scene, sceneId: place.sceneId });
-      }
-      derived = [...inNewAct];
-    }
-  }
+  const kept = lines.some(l => l.scene) ? null : scenesOfKnownLines(lines, previous);
+  if (kept) return kept;
 
-  const kept = derived === lines ? [] : previous.scenes;
-  const scenes = deriveScenes(derived, kept.length);
-  const taken = new Set(kept.map(s => s.id));
-  return [...kept, ...scenes.map(scene => {
+  const scenes = deriveScenes(lines);
+  const taken = new Set();
+  return scenes.map(scene => {
     const own = lines.filter(l => l.sceneId === scene.id);
     const counts = new Map();
     for (const line of own.filter(isKnown)) {
@@ -3701,7 +3710,121 @@ function scenesAfterImport(lines, previous) {
     const sameMarks = first.act === own[0].act && first.scene === own[0].scene;
     return sameMarks ? old : { ...scene, id: oldId, description: old.description,
       location: old.location === first.scene ? scene.location : old.location };
-  })];
+  });
+}
+
+/// A file that marks no scenes, like our own export, says nothing about them.
+/// If it is mostly this script, known lines keep their scenes, and new lines
+/// join the scene they are in. Only act headings count: one that changed gives
+/// the scenes below it another act, and an act of new lines gets a scene of its
+/// own. Returns null if the file is a different script.
+function scenesOfKnownLines(lines, previous) {
+  const isHeading = l => l.lineType === 'header' && /^ACT\s/i.test(l.text);
+  const oldScenes = new Map(previous.scenes.map(s => [s.id, s]));
+  const old = new Map(); // id → the line as it was, and what was around it
+  let heading = null;
+  previous.lines.forEach((line, i) => {
+    if (isHeading(line)) heading = normalizeWords(line.text);
+    old.set(line.id, { line, heading, before: previous.lines[i - 1]?.id });
+  });
+  const oldNames = new Set(previous.lines.flatMap(l => isHeading(l) ? [normalizeWords(l.text), normalizeWords(l.act)] : [normalizeWords(l.act)]));
+  const sceneOf = l => oldScenes.has(old.get(l.id)?.line.sceneId) ? old.get(l.id).line.sceneId : null;
+
+  const acts = [];
+  for (const line of lines) {
+    if (isHeading(line) || !acts.length) {
+      const name = isHeading(line) ? normalizeWords(line.text) : null;
+      acts.push({ act: line.act, name, isNew: !!name && !oldNames.has(name), lines: [] });
+    }
+    acts.at(-1).lines.push(line);
+  }
+
+  // A scene is at home in the act that has most of its lines.
+  const linesIn = new Map();
+  for (const act of acts) {
+    for (const line of act.lines) {
+      const id = sceneOf(line);
+      if (!id) continue;
+      if (!linesIn.has(id)) linesIn.set(id, new Map());
+      linesIn.get(id).set(act, (linesIn.get(id).get(act) || 0) + 1);
+    }
+  }
+  const home = new Map([...linesIn].map(([id, counts]) => [id, [...counts].sort((a, b) => b[1] - a[1])[0][0]]));
+
+  // Whether two lines followed each other before too, among those still there.
+  const spoken = lines.filter(l => !isHeading(l));
+  const knownLines = spoken.filter(l => old.has(l.id));
+  const left = new Set(knownLines.map(l => l.id));
+  const following = new Map();
+  previous.lines.filter(l => left.has(l.id)).forEach((l, i, all) => following.set(l.id, all[i + 1]?.id));
+  const follows = (a, b) => !!a && !!b && following.get(a.id) === b.id;
+
+  // Which lines stay in their scene. The others are new, or moved to another act.
+  const stays = new Set();
+  for (const act of acts) {
+    // Among mostly new lines, a known one has to be right next to its neighbour.
+    const isKnown = act.lines.filter(sceneOf).length * 2 > act.lines.length;
+    const around = isKnown ? knownLines : spoken;
+    const place = new Map(around.map((l, i) => [l, i]));
+    for (let i = 0, end; i < act.lines.length; i = end) {
+      const id = sceneOf(act.lines[i]);
+      for (end = i + 1; end < act.lines.length && sceneOf(act.lines[end]) === id;) end++;
+      if (!id) continue;
+      const run = act.lines.slice(i, end);
+      const words = run.filter(l => !isHeading(l));
+      const before = words.length ? around[place.get(words[0]) - 1] : lines[lines.indexOf(run[0]) - 1];
+      const after = around[place.get(words.at(-1)) + 1];
+      const isInPlace = words.length
+        ? follows(words.at(-1), after) || ((isKnown || act.lines.includes(before)) && follows(before, words[0]))
+        : !!before && old.get(run[0].id).before === before.id;
+      if (home.get(id) === act || isInPlace) run.forEach(l => stays.add(l));
+    }
+  }
+
+  const added = new Set(acts.filter(a => a.isNew).flatMap(a => a.lines.filter(l => !stays.has(l))));
+  if (stays.size * 2 <= lines.length - added.size) return null;
+
+  const scenes = [];
+  const used = new Map(); // a scene that is in two acts now becomes two
+  for (const act of acts) {
+    const first = act.lines.find(l => stays.has(l) && !isHeading(l)) ?? act.lines.find(l => stays.has(l));
+    const isChanged = !!act.name && !!first && old.get(first.id).heading !== act.name &&
+      normalizeWords(old.get(first.id).line.act) !== act.name;
+    const oldAct = first && old.get(first.id).line.act;
+    const actOf = line => isChanged && line.act === oldAct ? act.act : line.act;
+
+    for (const line of act.lines.filter(l => stays.has(l))) {
+      const was = old.get(line.id).line;
+      const scene = oldScenes.get(was.sceneId);
+      const key = JSON.stringify([was.sceneId, actOf(was) !== was.act ? act.act : null]);
+      if (!used.has(key)) {
+        const isTaken = scenes.some(s => s.id === scene.id);
+        const renamed = actOf(was) === was.act ? scene : { ...scene, act: act.act,
+          sceneName: scene.sceneName.startsWith(`${scene.act}, `) ? `${act.act}, ${shortSceneName(scene)}` : scene.sceneName };
+        used.set(key, isTaken ? { ...renamed, id: crypto.randomUUID() } : renamed);
+        scenes.push(used.get(key));
+      }
+      Object.assign(line, { act: actOf(was), scene: was.scene, sceneId: used.get(key).id });
+    }
+
+    const isNewAct = act.isNew && act.lines.filter(l => stays.has(l)).length * 2 < act.lines.length;
+    for (let i = 0, end; i < act.lines.length; i = end) {
+      end = i + 1;
+      if (stays.has(act.lines[i])) continue;
+      while (end < act.lines.length && !stays.has(act.lines[end])) end++;
+      const run = act.lines.slice(i, end);
+      const [above, below] = [act.lines[i - 1], act.lines[end]];
+      const isInside = above && above.sceneId === below?.sceneId;
+      const near = isNewAct && !isInside && !run.every(isHeading) ? null : above ?? below;
+      if (near) run.forEach(l => Object.assign(l, { act: near.act, scene: near.scene, sceneId: near.sceneId }));
+      else scenes.push(...deriveScenes(run, new Set(lines.slice(0, lines.indexOf(run[0])).map(l => l.sceneId).filter(Boolean)).size));
+    }
+    // A heading that was outside the scenes stays there.
+    for (const line of act.lines) {
+      if (isHeading(line) && old.has(line.id) && !old.get(line.id).line.sceneId) line.sceneId = null;
+    }
+  }
+  return scenes;
 }
 
 const normalizeWords = text => (text || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
@@ -4136,7 +4259,19 @@ function retagLines(indices, act, scene) {
 // RENDERING
 // ══════════════════════════════════════════════════════════
 
+let isComposing = false; // an accent, or a word in an input method, is half typed
+let renderWaits = false;
+document.addEventListener('compositionstart', () => { isComposing = true; });
+document.addEventListener('compositionend', () => {
+  isComposing = false;
+  setTimeout(() => { if (renderWaits) render(); }, 0);
+});
+
 function render() {
+  // Drawing the row again would put the half-typed character in twice.
+  renderWaits = isComposing && isTyping();
+  if (renderWaits) return;
+
   // Something other than the person typing asked for this, such as a
   // recording that ended. Keep the text, and let them go on.
   const typing = isTyping()
@@ -5758,7 +5893,7 @@ document.addEventListener('click', (e) => {
 
 // Warn on unsaved changes
 window.addEventListener('beforeunload', (e) => {
-  if (isDirty || inlineEdit) { e.preventDefault(); e.returnValue = ''; }
+  if (isDirty || inlineEdit || castIsBehind()) { e.preventDefault(); e.returnValue = ''; }
 });
 
 // ══════════════════════════════════════════════════════════

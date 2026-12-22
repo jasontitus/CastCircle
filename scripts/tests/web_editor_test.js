@@ -2535,6 +2535,174 @@ test('signing in before the page is complete says what is wrong', async () => {
   assert.match(await page.textContent('#auth-error'), /hasn't loaded completely/);
 });
 
+// ── Round 5: acts, names and composing ─────────────────
+
+/// The play with a heading line for each act, as an import makes them.
+function addHeadings(server) {
+  const heading = (n, act, scene) => ({ ...server.line(PLAY, 0), id: `10000000-2222-4000-8000-00000000000${n}`,
+    character: '', line_text: act, line_type: 'header', act, scene });
+  const lines = server.lines(PLAY);
+  const all = [heading(1, 'ACT I', 'SCENE 1'), ...lines.slice(0, 25), heading(2, 'ACT II', 'SCENE 3'), ...lines.slice(25)]
+    .map((line, order_index) => ({ ...line, order_index }));
+  server.script_lines = server.script_lines.filter(l => l.production_id !== PLAY).concat(all);
+  server.production(PLAY).script_line_count = all.length;
+  [[0, 12], [13, 25], [26, 41]].forEach(([start_line_index, end_line_index], i) =>
+    Object.assign(server.scenes(PLAY)[i], { start_line_index, end_line_index }));
+}
+const exported = server => server.lines(PLAY).map(l => l.character ? `${l.character}. ${l.line_text}` : l.line_text).join('\n\n');
+const words = (act, n = 30) => Array.from({ length: n }, (_, i) => `OPHELIA. New words for ${act}, number ${i}`).join('\n\n');
+{
+  const RAMPARTS = ['ACT I', 'ACT I, The ramparts', 'Elsinore', 'Cold night'];
+  const SECOND = ['ACT I', 'ACT I, SCENE 2', 'SCENE 2', ''];
+  const CHAIRS = ['ACT II', 'ACT II, SCENE 3', 'SCENE 3', 'Two chairs'];
+  const inAct = (act, [old, name, ...rest]) => [act, name.replace(old, act), ...rest];
+  const newScene = (act, number) => [act, `${act}, Scene ${number}`, '', ''];
+  const cutLines = (text, ...numbers) => numbers.reduce((t, n) => t.replace(new RegExp(`\\w+\\. Line ${n} [^\\n]*(\\n\\n|$)`), ''), text);
+
+  for (const [name, edit, expected] of [
+    ['our own export', t => t, [[0, 12, RAMPARTS], [13, 25, SECOND], [26, 41, CHAIRS]]],
+    ['one heading corrected', t => t.replace('ACT I\n', 'ACT I - THE RAMPARTS\n'),
+      [[0, 12, inAct('ACT I - THE RAMPARTS', RAMPARTS)], [13, 25, inAct('ACT I - THE RAMPARTS', SECOND)], [26, 41, CHAIRS]]],
+    ['all headings changed', t => t.replace('ACT II\n', 'ACT 2\n').replace('ACT I\n', 'ACT 1\n'),
+      [[0, 12, inAct('ACT 1', RAMPARTS)], [13, 25, inAct('ACT 1', SECOND)], [26, 41, inAct('ACT 2', CHAIRS)]]],
+    ['a heading corrected and many lines added', t => t.replace('ACT II\n', 'ACT 2\n').replace(/$/, `\n\n${words('ACT 2')}`),
+      [[0, 12, RAMPARTS], [13, 25, SECOND], [26, 41, inAct('ACT 2', CHAIRS)], [42, 71, newScene('ACT 2', 4)]]],
+    ['a heading added between two scenes', t => t.replace('HAMLET. Line 12 ', 'ACT IB\n\nHAMLET. Line 12 '),
+      [[0, 12, RAMPARTS], [13, 26, inAct('ACT IB', SECOND)], [27, 42, CHAIRS]]],
+    ['a heading added inside a scene', t => t.replace('HAMLET. Line 6 ', 'ACT IB\n\nHAMLET. Line 6 '),
+      [[0, 6, RAMPARTS], [7, 13, inAct('ACT IB', RAMPARTS)], [14, 26, inAct('ACT IB', SECOND)], [27, 42, CHAIRS]]],
+    ['a missing heading added and the next one renumbered',
+      t => t.replace('ACT II\n', 'ACT III\n').replace('HAMLET. Line 6 ', 'ACT II\n\nHAMLET. Line 6 '),
+      [[0, 6, RAMPARTS], [7, 13, inAct('ACT II', RAMPARTS)], [14, 26, inAct('ACT II', SECOND)], [27, 42, inAct('ACT III', CHAIRS)]]],
+    ['a new act at the start', t => `ACT V\n\n${words('ACT V')}\n\n${t}`,
+      [[0, 30, newScene('ACT V', 1)], [31, 43, RAMPARTS], [44, 56, SECOND], [57, 72, CHAIRS]]],
+    ['a new act in the middle', t => t.replace('ACT II\n', `ACT V\n\n${words('ACT V')}\n\nACT II\n`),
+      [[0, 12, RAMPARTS], [13, 25, SECOND], [26, 56, newScene('ACT V', 3)], [57, 72, CHAIRS]]],
+    ['a new act at the end', t => `${t}\n\nACT V\n\n${words('ACT V')}`,
+      [[0, 12, RAMPARTS], [13, 25, SECOND], [26, 41, CHAIRS], [42, 72, newScene('ACT V', 4)]]],
+    ['a short new act', t => `${t}\n\nACT V\n\n${words('ACT V', 2)}`,
+      [[0, 12, RAMPARTS], [13, 25, SECOND], [26, 41, CHAIRS], [42, 44, newScene('ACT V', 4)]]],
+    ['a new act with a few lines from others',
+      t => `${cutLines(t, 3, 4, 39)}\n\nACT V\n\nHAMLET. Line 39 spoken in full\n\n${words('ACT V', 10)}\n\nHAMLET. Line 3 spoken in full\n\nOPHELIA. Line 4 spoken in full\n\n${words('the end', 10)}`,
+      [[0, 10, RAMPARTS], [11, 23, SECOND], [24, 38, CHAIRS], [39, 62, newScene('ACT V', 4)]]],
+    ['a new act with a whole scene from another', t => {
+      const scene = t.slice(t.indexOf('HAMLET. Line 12 '), t.indexOf('ACT II\n'));
+      return `${t.replace(scene, '')}\n\nACT V\n\n${words('ACT V')}\n\n${scene}`;
+    }, [[0, 12, RAMPARTS], [13, 28, CHAIRS], [29, 59, newScene('ACT V', 3)], [60, 72, inAct('ACT V', SECOND)]]],
+    ['two acts swapped', t => {
+      const second = t.indexOf('ACT II\n');
+      return `${t.slice(second)}\n\n${t.slice(0, second)}`;
+    }, [[0, 15, CHAIRS], [16, 28, RAMPARTS], [29, 41, SECOND]]],
+  ]) {
+    test(`scenes after importing: ${name}`, async () => {
+      const server = new Server();
+      addHeadings(server);
+      const page = await visit(server);
+      await openPlay(page);
+      await importText(page, edit(exported(server)));
+      await save(page);
+      assert.deepEqual(server.scenes(PLAY).map(s =>
+        [s.start_line_index, s.end_line_index, [s.act, s.scene_name, s.location, s.description]]), expected);
+      // The act on each line is that of its scene.
+      for (const s of server.scenes(PLAY)) {
+        for (const line of server.lines(PLAY).slice(s.start_line_index, s.end_line_index + 1)) assert.equal(line.act, s.act);
+      }
+    });
+  }
+}
+
+/// Saves, and waits for the cast, which follows the script.
+async function saveWithCast(page) {
+  await save(page);
+  await page.waitForFunction(() => !saveInFlight && !castIsBehind());
+}
+
+testBoth('after swapping two names, importing the same script leaves the cast alone', async server => {
+  server.addMember(ACTOR, 'HAMLET', 'Ann Actor');
+  server.addMember({ id: randomUUID() }, 'OPHELIA', 'Olga');
+  const parts = () => server.cast_members.map(m => m.character_name);
+  const original = asText(server.lines(PLAY));
+  const page = await visit(server);
+  await openPlay(page);
+  const rename = steps => page.evaluate(steps => steps.forEach(([from, into]) => giveAllLines(from, into)), steps);
+  await rename([['HAMLET', 'X'], ['OPHELIA', 'HAMLET'], ['X', 'OPHELIA']]);
+  await saveWithCast(page);
+  assert.deepEqual(parts(), ['OPHELIA', 'HAMLET']);
+  await importText(page, asText(server.lines(PLAY)));
+  await saveWithCast(page);
+  assert.deepEqual(parts(), ['OPHELIA', 'HAMLET']);
+
+  // A name that went on to somebody else: the file from before takes both back.
+  await rename([['HAMLET', 'X'], ['OPHELIA', 'HAMLET'], ['X', 'OPHELIA']]);
+  await rename([['HAMLET', 'YORICK'], ['OPHELIA', 'HAMLET']]);
+  await saveWithCast(page);
+  assert.deepEqual(parts(), ['YORICK', 'HAMLET']);
+  await importText(page, asText(server.lines(PLAY)));
+  await saveWithCast(page);
+  assert.deepEqual(parts(), ['YORICK', 'HAMLET']);
+  await importText(page, original);
+  await saveWithCast(page);
+  assert.deepEqual(parts(), ['HAMLET', 'OPHELIA']);
+});
+
+testBoth('importing the original after an unsaved rename keeps who shares a line', async server => {
+  const original = asText(server.lines(PLAY));
+  const page = await visit(server);
+  await openPlay(page);
+  await page.evaluate(() => giveAllLines('HAMLET', 'PRINCE'));
+  await importText(page, original);
+  await save(page);
+  assert.equal(server.line(PLAY, 5).character, 'HAMLET, OPHELIA');
+  assert.deepEqual(server.line(PLAY, 5).multi_characters, ['HAMLET', 'OPHELIA']);
+});
+
+test('leaving warns while the cast has not been renamed', async () => {
+  const server = new Server();
+  server.addMember(ACTOR, 'HAMLET', 'Ann Actor');
+  let leave = false;
+  const page = await visit(server, { answer: m => m.includes('Leave anyway') ? leave : true });
+  await openPlay(page);
+  const unloadAsks = () => page.evaluate(() => {
+    const event = new Event('beforeunload', { cancelable: true });
+    window.dispatchEvent(event);
+    return event.defaultPrevented;
+  });
+  const query = server.query;
+  server.query = function (request, user) {
+    if (request.op === 'update') fail('TypeError: Failed to fetch', '');
+    return query.call(this, request, user);
+  };
+  await page.evaluate(() => giveAllLines('HAMLET', 'PRINCE'));
+  await page.keyboard.press('Control+s');
+  await waitForToast(page, 'cast still has the old name');
+  assert.equal(await unloadAsks(), true);
+  await page.click('#btn-switch-production-editor');
+  await page.waitForTimeout(300);
+  assert.equal(await page.isVisible('#editor-screen'), true);
+  assert.equal(page.dialogs.filter(m => m.includes('Leave anyway')).length, 1);
+  server.query = query;
+  await page.keyboard.press('Control+s');
+  await waitForToast(page, 'The cast is up to date');
+  assert.equal(await unloadAsks(), false);
+  await page.click('#btn-switch-production-editor');
+  await page.waitForSelector('#production-screen', { state: 'visible' });
+  assert.equal(page.dialogs.filter(m => m.includes('Leave anyway')).length, 1);
+});
+
+test('a redraw waits until an accent has been typed', async () => {
+  const page = await visit(new Server());
+  await openPlay(page);
+  await typeInto(page, 1, 'Caf');
+  const input = await page.context().newCDPSession(page);
+  await input.send('Input.imeSetComposition', { text: '´', selectionStart: 1, selectionEnd: 1 });
+  await page.evaluate(() => { scriptTitle = 'Drawn again'; render(); }); // such as when a recording ends
+  await input.send('Input.insertText', { text: 'é' });
+  await page.waitForFunction(() => document.getElementById('script-title').textContent === 'Drawn again');
+  await page.keyboard.type(' noir');
+  await page.keyboard.press('Enter');
+  assert.equal(await lineText(page, 1), 'Café noir');
+});
+
 // ── Run ────────────────────────────────────────────────
 
 // Most of the time goes into waiting, so the cases are spread over a few
