@@ -5,6 +5,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+echo "▶ versions";      bash scripts/check-versions.sh
 echo "▶ dependencies";  flutter pub get --enforce-lockfile
 echo "▶ analyzer";      flutter analyze --no-pub --no-fatal-infos
 echo "▶ tests";         flutter test --no-pub

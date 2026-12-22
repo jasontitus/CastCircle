@@ -1,3 +1,5 @@
+require "digest"
+
 default_platform(:ios)
 
 # ─── Android ────────────────────────────────────────────────
@@ -11,18 +13,33 @@ platform :android do
     sh("cd .. && flutter build appbundle --release")
   end
 
-  desc "Build and upload to Play Store internal test track"
+  desc "Check, build and upload to the Play internal test track"
   lane :beta do
-    # fastlane sh runs from the fastlane/ dir; the repo root is one level up
-    # (the `cd ../..` this was copied with came from a repo where fastlane
-    # lived two levels deep — it overshot and found no pubspec.yaml).
-    sh("cd .. && flutter build appbundle --release")
+    sh("cd .. && ./scripts/ship-play.sh")
+  end
 
+  desc "Check, build and upload to Play CLOSED testing (alpha track)"
+  # Closed beta = Play's "closed testing", which the API calls the `alpha`
+  # track. Options:
+  #   status:   draft (default) | completed  — draft stages the release and
+  #             leaves the roll-out button in Play Console, which is what you
+  #             want until the App content declarations are signed off.
+  #   validate: true — runs the whole upload through Google's validation and
+  #             then throws the edit away. Nothing reaches testers.
+  lane :closed_beta do |options|
+    status = (options[:status] || "draft").to_s
+    UI.user_error!("status must be draft or completed") unless ["draft", "completed"].include?(status)
+    command = "cd .. && ./scripts/ship-play.sh --closed"
+    command += " --live" if status == "completed"
+    command += " --validate" if options[:validate] == true
+    sh(command)
+  end
+
+  desc "Used by scripts/ship-play.sh: upload the bundle it verified (internal)"
+  lane :upload_internal do
     upload_to_play_store(
       track: "internal",
-      # Unlike sh() (which runs in fastlane/), actions resolve paths from the
-      # repo root.
-      aab: "build/app/outputs/bundle/release/app-release.aab",
+      aab: verified_aab,
       json_key: play_store_key_path,
       skip_upload_metadata: true,
       # Release notes DO travel with the build: scripts/play-changelog.sh
@@ -35,23 +52,14 @@ platform :android do
     )
   end
 
-  desc "Build and upload to Play CLOSED testing (alpha track)"
-  # Closed beta = Play's "closed testing", which the API calls the `alpha`
-  # track. Options:
-  #   status:   draft (default) | completed  — draft stages the release and
-  #             leaves the roll-out button in Play Console, which is what you
-  #             want until the App content declarations are signed off.
-  #   validate: true — runs the whole upload through Google's validation and
-  #             then throws the edit away. Nothing reaches testers.
+  desc "Used by scripts/ship-play.sh: upload the bundle it verified (closed)"
   # Unlike the internal lane this DOES push the store listing and graphics:
   # a closed test still shows testers the listing page.
-  lane :closed_beta do |options|
-    sh("cd .. && flutter build appbundle --release")
-
+  lane :upload_closed do |options|
     upload_to_play_store(
       track: "alpha",
       release_status: options[:status] || "draft",
-      aab: "build/app/outputs/bundle/release/app-release.aab",
+      aab: verified_aab,
       json_key: play_store_key_path,
       metadata_path: "fastlane/metadata/android",
       skip_upload_metadata: false,
@@ -60,6 +68,15 @@ platform :android do
       skip_upload_screenshots: false,
       validate_only: options[:validate] == true
     )
+  end
+
+  # The bundle ship-play.sh checked, built and verified, and no other.
+  private_lane :verified_aab do
+    path = ENV["CASTCIRCLE_VERIFIED_AAB"].to_s
+    unless File.file?(path) && Digest::SHA256.file(path).hexdigest == ENV["CASTCIRCLE_VERIFIED_SHA256"]
+      UI.user_error!("This is not a bundle that ship-play.sh verified. Run ./scripts/ship-play.sh")
+    end
+    path
   end
 
   desc "Promote internal to production"
@@ -107,29 +124,10 @@ end
 # ─── iOS ────────────────────────────────────────────────────
 
 platform :ios do
-  desc "Build and upload to TestFlight"
+  desc "Not available: use scripts/ship-testflight.sh"
+  # fastlane's own Ruby breaks `pod install`; the script explains why.
   lane :beta do
-    # Increment build number to avoid collisions
-    increment_build_number(
-      xcodeproj: "ios/Runner.xcodeproj"
-    )
-
-    # Flutter build
-    sh("cd .. && flutter build ios --release")
-
-    # Archive and upload
-    build_app(
-      workspace: "ios/Runner.xcworkspace",
-      scheme: "Runner",
-      export_method: "app-store-connect",
-      output_directory: "build/ios/export",
-      output_name: "CastCircle.ipa"
-    )
-
-    upload_to_testflight(
-      api_key: asc_api_key,
-      skip_waiting_for_build_processing: true
-    )
+    UI.user_error!("Run ./scripts/ship-testflight.sh from a normal shell instead")
   end
 
   desc "Upload metadata, screenshots, and URLs to App Store Connect"

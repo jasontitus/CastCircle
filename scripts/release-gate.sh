@@ -17,10 +17,19 @@ for arg in "$@"; do
   esac
 done
 
-# A build number that was bumped but not committed yet is fine: that is what
-# ship-testflight.sh leaves behind, also when a later step fails.
+# Set by scripts/ci/prepare-ort-pods.sh for CI. A release uses the locked pods.
+if [[ -n "${CASTCIRCLE_ORT_PODS:-}" ]]; then
+  echo "✗ CASTCIRCLE_ORT_PODS is set, which is for CI only. Run: unset CASTCIRCLE_ORT_PODS" >&2
+  exit 1
+fi
+
+# Two things may be uncommitted: a bumped build number, which is what
+# ship-testflight.sh leaves behind, also when a later step fails, and the Play
+# release notes for that number, which are not part of the build.
+NOTES="fastlane/metadata/android/en-US/changelogs/$(sed -n 's/^version: .*+//p' pubspec.yaml).txt"
 dirty_files() {
   git status --porcelain | while IFS= read -r line; do
+    [[ "${line:3}" != "$NOTES" ]] || continue
     if [[ "$line" == " M pubspec.yaml" ]] &&
        ! git diff -U0 -- pubspec.yaml | grep -E '^[-+]' | grep -vE '^(---|\+\+\+) |^[-+]version: ' >/dev/null; then
       continue
