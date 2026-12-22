@@ -177,6 +177,16 @@ void main() {
       );
     });
 
+    test('refuses a line that arrives twice in place of another', () async {
+      script(1400);
+      // The lines moved by one between the two pages.
+      rest.tables['script_lines']![1000] = _line(999);
+      await expectLater(
+        rest.service.fetchScript(_production),
+        throwsA(isA<IncompleteReadException>()),
+      );
+    });
+
     test('does not trust the count of a script without a revision', () async {
       script(3, revision: null, count: 0);
       final result = await rest.service.fetchScript(_production);

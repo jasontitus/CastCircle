@@ -652,7 +652,10 @@ void main() {
       open(mine, p, edited('theirs'));
       await settle();
       expect(server.texts('p'), contains('or not to be'));
-      expect((asked.single as ScriptConflictIssue).localLines[1].text, 'theirs');
+      expect(
+        (asked.single as ScriptConflictIssue).localLines[1].text,
+        'theirs',
+      );
 
       // Not decided, and the organizer goes on working after a restart.
       final later = launch();
@@ -911,18 +914,28 @@ void main() {
         final app = await cutAnAct();
         expect(asked, hasLength(2));
 
-        // Back in the script, then removed once more.
-        await save(app, p, testScript([a, ...many]));
-        await save(app, p, testScript([a, ...many.skip(60)]));
+        // Back in the script, now at the end, then removed once more.
+        final moved = [...many.skip(50), ...many.take(50)];
+        await save(app, p, testScript([a, ...moved]));
+        await save(app, p, testScript([a]));
         asked.clear();
         answer = (_) => asked.length == 1
             ? ScriptSyncDecision.removeLinesAndRecordings
             : ScriptSyncDecision.later;
         open(app, _production('q'), null);
-        open(app, p, testScript([a, ...many.skip(60)]));
+        open(app, p, testScript([a]));
         await settle();
 
-        expect(asked, hasLength(2), reason: '10 lines were not named yet');
+        Set<String> named(ScriptSyncIssue issue) => {
+          for (final line in (issue as RecordedLinesIssue).lines) line.lineId,
+        };
+        expect(asked, hasLength(2));
+        expect(named(asked.first), isNot(contains('l0')));
+        expect(
+          named(asked.last),
+          contains('l0'),
+          reason: 'the first answer was about the earlier removal',
+        );
         expect(server.recorded['p'], hasLength(120));
       });
     });

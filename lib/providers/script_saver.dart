@@ -601,8 +601,10 @@ class ScriptSaver with WidgetsBindingObserver {
   Future<ScriptPersistResult> replace(
     Production production,
     ParsedScript script,
-  ) async =>
-      _sendNow(await _saveOrUndo(production, script, show: true), askAgain: true);
+  ) async => _sendNow(
+    await _saveOrUndo(production, script, show: true),
+    askAgain: true,
+  );
 
   Future<ScriptPersistResult> _sendNow(
     _Edit edit, {
