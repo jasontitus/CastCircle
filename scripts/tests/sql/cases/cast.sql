@@ -23,6 +23,12 @@ select t.eq('retrying creation adds no row', t.parts(t.d(), t.p1()), '-/organize
 select join_production(t.p1()::text, 'ABCDEF', 'YORICK', 'Dee');
 select t.eq('director joins as well', t.parts(t.d(), t.p1()), '-/organizer OSRIC/actor YORICK/actor');
 
+-- "I'm playing this" for an understudy part: invite, then claim the invitation.
+select create_cast_invitation('cccccccc-0000-4000-8000-000000000013', t.p1(), 'YORICK', 'Dee', null, 'understudy');
+select t.eq('director claims an understudy part', claim_cast_invitation('cccccccc-0000-4000-8000-000000000013', 'ABCDEF'), 'claimed');
+select t.eq('with that role', (select role from cast_members where id = 'cccccccc-0000-4000-8000-000000000013'), 'understudy');
+delete from cast_members where id = 'cccccccc-0000-4000-8000-000000000013';
+
 -- Joining by code: a row per part, idempotent.
 select t.sign_in(t.b());
 select join_production(t.p1()::text, 'ABCDEF', 'CLAUDIUS', 'Raj')->>'id' as first \gset
