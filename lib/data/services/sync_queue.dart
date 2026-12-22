@@ -887,9 +887,9 @@ class SyncQueue {
 
   Future<String> _uploadInTime(SyncJob job) {
     if (_timeLimit == null) return _uploader.upload(job);
-    // Enough for 2 KB a second, or a long take would never arrive.
+    // Enough for 8 KB a second, or a long take would never arrive.
     final bytes = File(job.localPath).lengthSync();
-    final limit = _timeLimit + Duration(milliseconds: bytes ~/ 2);
+    final limit = _timeLimit + Duration(milliseconds: bytes ~/ 8);
     final upload = _uploader.upload(job);
     return upload.timeout(
       limit,
