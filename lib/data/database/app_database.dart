@@ -577,10 +577,13 @@ class AppDatabase extends _$AppDatabase {
 
   @override
   MigrationStrategy get migration => MigrationStrategy(
-    onCreate: (migrator) async {
+    // All or nothing, with the version: closing the app during the first start
+    // would otherwise leave half a schema that can never be created again.
+    onCreate: (migrator) => transaction(() async {
       await migrator.createAll();
       await _ensureAuxiliarySchema();
-    },
+      await customStatement('PRAGMA user_version = $schemaVersion');
+    }),
     onUpgrade: (migrator, from, to) async {
       if (from < 2) {
         await _ensureColumn(

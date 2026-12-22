@@ -411,6 +411,7 @@ class SyncQueue {
       _persistenceRetryDelay = const Duration(seconds: 2),
       _database = AppDatabase(),
       _currentUserId = _supabaseUserId,
+      _connectivityChanges = Connectivity().onConnectivityChanged,
       _deleteFromCloud = _deleteSupabaseRecording,
       _flushCleanup = SupabaseService.instance.flushRecordingCleanupDeferred;
 
@@ -437,7 +438,9 @@ class SyncQueue {
     String? Function()? currentUserId,
     Future<void> Function(RecordingDeleteRow row)? deleteFromCloud,
     Future<void> Function(String productionId)? flushCleanup,
+    Stream<List<ConnectivityResult>> connectivityChanges = const Stream.empty(),
   }) : _database = database,
+       _connectivityChanges = connectivityChanges,
        _currentUserId = currentUserId ?? (() => null),
        _deleteFromCloud = deleteFromCloud ?? ((_) async {}),
        _flushCleanup = flushCleanup ?? ((_) async {}),
@@ -460,6 +463,7 @@ class SyncQueue {
   final String? Function() _currentUserId;
   final Future<void> Function(RecordingDeleteRow row) _deleteFromCloud;
   final Future<void> Function(String productionId) _flushCleanup;
+  final Stream<List<ConnectivityResult>> _connectivityChanges;
   final _dlog = DebugLogService.instance;
 
   final List<SyncJob> _pending = [];
@@ -468,7 +472,7 @@ class SyncQueue {
       LinkedHashMap();
   Timer? _retryTimer;
   Timer? _persistenceRetryTimer;
-  StreamSubscription? _connectivitySub;
+  StreamSubscription<List<ConnectivityResult>>? _connectivitySub;
   bool _processing = false;
   Future<void>? _processingFuture;
   bool _loaded = false;
@@ -508,7 +512,7 @@ class SyncQueue {
   void start() {
     final previous = _connectivitySub;
     if (previous != null) unawaited(previous.cancel());
-    _connectivitySub = Connectivity().onConnectivityChanged.listen((results) {
+    _connectivitySub = _connectivityChanges.listen((results) {
       if (results.any((result) => result != ConnectivityResult.none)) {
         unawaited(_resumeAfterPersistence());
       }

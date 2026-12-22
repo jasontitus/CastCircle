@@ -14,7 +14,6 @@ import 'package:castcircle/providers/script_saver.dart';
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:drift/native.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart' show EventChannel;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -64,11 +63,6 @@ void main() {
     listeners = 0;
     documents = Directory.systemTemp.createTempSync('account_switch_test');
     useDocumentsDirectory(documents);
-    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-        .setMockStreamHandler(
-          const EventChannel('dev.fluttercommunity.plus/connectivity_status'),
-          MockStreamHandler.inline(onListen: (_, _) {}),
-        );
     connectivity = StreamController.broadcast();
   });
   tearDown(() async {

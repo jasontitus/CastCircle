@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:castcircle/data/database/app_database.dart'
     show AppDatabase, RecordingDeleteRow;
+import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:castcircle/data/services/sync_queue.dart';
@@ -860,6 +861,35 @@ void main() {
     queue.onFileMissing = (job) => missing.add(job.lineId);
     await queue.processQueue();
     expect(missing, ['line-1']);
+  });
+
+  test('starting again after a sign-out resumes failed takes', () async {
+    final connectivity = StreamController<List<ConnectivityResult>>.broadcast();
+    addTearDown(connectivity.close);
+    queue = SyncQueue.forTesting(
+      uploader,
+      connectivityChanges: connectivity.stream,
+    )..start();
+    uploader.failUpload = true;
+    queue.enqueue(
+      productionId: 'prod-1',
+      characterName: 'HAMLET',
+      lineId: 'line-1',
+      localPath: await makeAudioFile('line-1'),
+      durationMs: 1,
+    );
+    await queue.processQueue();
+    expect(queue.failed, hasLength(1));
+
+    await queue.teardownAccount();
+    uploader.failUpload = false;
+    connectivity.add([ConnectivityResult.wifi]);
+    await pumpEventQueue();
+    expect(uploader.uploads, isEmpty, reason: 'signed out');
+
+    queue.start();
+    await pumpEventQueue();
+    expect(uploader.uploads, hasLength(1));
   });
 
   test('giving up is not final: retryNow starts over', () async {

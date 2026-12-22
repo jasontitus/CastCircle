@@ -67,6 +67,31 @@ void main() {
     );
   }
 
+  test('an interrupted first start can be repeated', () async {
+    final file = File('${tempDir.path}/interrupted.sqlite');
+    // A table name that is taken makes the end of the creation fail.
+    var db = AppDatabase.forTesting(
+      NativeDatabase(
+        file,
+        setup: (raw) => raw.execute(
+          'CREATE VIEW IF NOT EXISTS recording_delete_outbox AS SELECT 1',
+        ),
+      ),
+    );
+    await expectLater(db.getAllProductions('__guest__'), throwsA(anything));
+    await db.close();
+
+    db = AppDatabase.forTesting(
+      NativeDatabase(
+        file,
+        setup: (raw) =>
+            raw.execute('DROP VIEW IF EXISTS recording_delete_outbox'),
+      ),
+    );
+    expect(await db.getAllProductions('__guest__'), isEmpty);
+    await db.close();
+  });
+
   test('v12 keeps every row and gains the sync tables', () async {
     const added = [
       'script_push_outbox',
