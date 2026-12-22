@@ -42,7 +42,18 @@ rehearsal, the screens, the web editor, and the tests and release steps. It foun
 69 problems, some of them older than this work. It also broke the code on purpose
 in 87 places to see whether a test would notice; 31 of those went unnoticed.
 
-The fixes are listed in the [changelog](../../../CHANGELOG.md).
+Everything found was fixed, and people who had not written the fixes then
+reviewed them, area by area, until no serious defect was left. Several first
+fixes only worked in the case that had been tested, and were corrected.
+
+The fixes are listed in the [changelog](../../../CHANGELOG.md). Known and left:
+
+- iPhone: if iOS closes the app's window in the background and builds it again,
+  an old invite may be shown once more.
+- A phone whose clock is wrong: a re-recorded take can be refused, with a message,
+  when you think for over two minutes about which take to keep.
+- Android phones with only network voices for a language: the phone's speech
+  service reads the lines when the app's own voices are not loaded.
 
 ## Reliability
 
@@ -164,3 +175,26 @@ The fixes are listed in the [changelog](../../../CHANGELOG.md).
     is still there.
 15. Largest text size, landscape, VoiceOver and TalkBack on rehearsal, studio,
     hub and cast.
+16. Studio, iPhone: take a phone call while recording. The recording ends, what
+    was said is saved, and you are told.
+17. Studio, Android: listen to a take to its end, then record again, also with a
+    quick Play in between. The old take is not in the new one, and Stop is there.
+18. Studio, Android: record while another app holds the microphone.
+19. iPhone: refuse the microphone but allow speech recognition, and start a
+    rehearsal. The app says that it cannot hear you.
+20. Android, voices not downloaded: airplane mode, and start a rehearsal.
+21. Open an invite link with the app closed, with the app open, and during a
+    rehearsal, on iPhone, Android and Mac. It opens once and closes nothing.
+22. iPhone: leave the app in the background for a long time after an invite, then
+    open it with and without a new invite.
+23. Change the password on another device while a rehearsal is open. It goes on;
+    afterwards the app asks you to sign in, and the takes are still there.
+24. Sign in on a phone with many takes and a slow connection. Record a line and
+    delete another meanwhile; a castmate notices both soon. Send the app to the
+    background and back, and cut the connection halfway.
+25. Android: leave AI Models during the voice download and come back.
+26. Mac: unplug the only microphone while the app is listening.
+27. After the migration, with a test account: create a production, change its
+    dialect, record a take, delete the account.
+28. After deploying the web page: open it, sign in, type and save, in Safari on
+    Mac and iPhone too.
