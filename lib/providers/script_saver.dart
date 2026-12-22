@@ -165,6 +165,9 @@ class _Edit {
   /// Who has to push this edit; null when it stays on this device.
   final String? account;
   final ProductionRepository repository;
+
+  /// [script] with the line ids it had before, once they are known.
+  ParsedScript? withKnownIds;
 }
 
 /// Saves script edits on this device and sends them to the cast.
@@ -264,7 +267,7 @@ class ScriptSaver with WidgetsBindingObserver {
     return _lastAccount[productionId] = signedIn;
   }
 
-  void _capture(Production production, ParsedScript script) {
+  _Edit _capture(Production production, ParsedScript script) {
     final repository = _ref.read(productionRepositoryProvider);
     final organizer = production.organizerId;
     final me = _accountFor(production.id);
@@ -272,7 +275,7 @@ class ScriptSaver with WidgetsBindingObserver {
         organizer == me &&
         organizer != guestAccountNamespace &&
         production.id != DemoProductionService.productionId;
-    _pending[production.id] = _Edit(
+    return _pending[production.id] = _Edit(
       production: production,
       script: script,
       account: isMine ? organizer : null,
@@ -373,18 +376,35 @@ class ScriptSaver with WidgetsBindingObserver {
         ? _ref.read(currentScriptProvider)!
         : _pending[id]?.script ??
               await _currentOrStored(repository, production);
-    final after = change(before);
+    await _saveOrUndo(production, change(before), show: onScreen);
+    if (_disposed) return;
+    _pushTimer?.cancel();
+    _pushTimer = Timer(_pushDelay, () => unawaited(drain()));
+  }
+
+  /// Store [script] now. Throws when that is not possible; the edit is then
+  /// dropped and the screen shows what it did before. [show] puts the script on
+  /// screen first, so an edit made meanwhile builds on it.
+  Future<_Edit> _saveOrUndo(
+    Production production,
+    ParsedScript script, {
+    required bool show,
+  }) async {
+    final id = production.id;
     final shown = _ref.read(currentScriptProvider.notifier);
-    // On screen first, so an edit made meanwhile builds on it.
-    if (onScreen) shown.state = after;
+    final before = shown.state;
     final earlier = _pending[id];
-    _capture(production, after);
-    final edit = _pending[id];
+    if (show) shown.state = script;
+    final edit = _capture(production, script);
     void undo() {
       if (identical(_pending[id], edit)) {
         earlier == null ? _pending.remove(id) : _pending[id] = earlier;
       }
-      if (onScreen && identical(shown.state, after)) shown.state = before;
+      if (show &&
+          (identical(shown.state, script) ||
+              identical(shown.state, edit.withKnownIds))) {
+        shown.state = before;
+      }
     }
 
     try {
@@ -397,9 +417,18 @@ class ScriptSaver with WidgetsBindingObserver {
       undo();
       throw StateError('Another account has unsent script edits');
     }
-    if (_disposed) return;
-    _pushTimer?.cancel();
-    _pushTimer = Timer(_pushDelay, () => unawaited(drain()));
+    return edit;
+  }
+
+  /// The edit of [productionId] that could not be stored yet, for the account
+  /// that made it.
+  ParsedScript? unsavedScript(String productionId) {
+    final edit = _pending[productionId];
+    final account = _ref.read(productionRepositoryProvider).accountNamespace;
+    return edit != null &&
+            (edit.account ?? edit.repository.accountNamespace) == account
+        ? edit.script
+        : null;
   }
 
   /// Importing a script again gives every line a new id, which would detach
@@ -418,7 +447,7 @@ class ScriptSaver with WidgetsBindingObserver {
     if (stored.isEmpty) return script;
     final lines = preserveLineIds(stored, script.lines);
     if (identical(lines, script.lines)) return script;
-    final updated = _copyScript(script, lines: lines);
+    final updated = edit.withKnownIds = _copyScript(script, lines: lines);
     if (identical(_pending[id], edit) &&
         _ref.read(currentProductionProvider)?.id == id &&
         identical(_ref.read(currentScriptProvider), script)) {
@@ -489,16 +518,32 @@ class ScriptSaver with WidgetsBindingObserver {
       _pending.remove(productionId);
       _refused.remove(productionId);
     }
-    return _serial(
-      () => _storeCloudVersion(
+    return _serial(() async {
+      final complete = await _withScanDetails(repository, productionId, script);
+      if (chosen && identical(_ref.read(currentScriptProvider), script)) {
+        _ref.read(currentScriptProvider.notifier).state = complete;
+      }
+      return _storeCloudVersion(
         repository,
         productionId,
-        script,
+        complete,
         cloud,
         overwriteEdits: chosen,
-      ),
-    );
+      );
+    });
   }
+
+  Future<ParsedScript> _withScanDetails(
+    ProductionRepository repository,
+    String productionId,
+    ParsedScript script,
+  ) async => _copyScript(
+    script,
+    lines: withScanDetails(
+      script.lines,
+      await repository.getScriptLines(productionId),
+    ),
+  );
 
   Future<bool> _storeCloudVersion(
     ProductionRepository repository,
@@ -546,9 +591,27 @@ class ScriptSaver with WidgetsBindingObserver {
     ParsedScript script, {
     bool askAgain = false,
   }) async {
-    _capture(production, script);
-    final account = _pending[production.id]!.account;
+    final edit = _capture(production, script);
     await _saveLocally(production.id);
+    return _sendNow(edit, askAgain: askAgain);
+  }
+
+  /// [save] for an import into the open production. When it cannot be stored,
+  /// this throws and the script from before stays.
+  Future<ScriptPersistResult> replace(
+    Production production,
+    ParsedScript script,
+  ) async => _sendNow(
+    await _saveOrUndo(production, script, show: true),
+    askAgain: true,
+  );
+
+  Future<ScriptPersistResult> _sendNow(
+    _Edit edit, {
+    required bool askAgain,
+  }) async {
+    final production = edit.production;
+    final account = edit.account;
     if (account == null || _cloud.userId != account) {
       return const ScriptPersistResult(ScriptPersistStatus.cloudSkipped);
     }
@@ -975,13 +1038,14 @@ class ScriptSaver with WidgetsBindingObserver {
     final id = production.id;
     final cloud = await _cloud.fetchScript(id);
     if (cloud.lines.isEmpty) return false;
-    final script = scriptFromCloud(
+    final received = scriptFromCloud(
       production.title,
       cloud,
       savedGenders: await VoiceConfigService.instance.getGenders(id),
     );
     final repository = _ref.read(productionRepositoryProvider);
     return _serial(() async {
+      final script = await _withScanDetails(repository, id, received);
       if (onlyIfUnedited &&
           (_pending.containsKey(id) ||
               await repository.getScriptPush(id) != null)) {

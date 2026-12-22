@@ -724,6 +724,13 @@ class AppDatabase extends _$AppDatabase {
           ))
           .getSingleOrNull();
 
+  /// Whether any account on this device has the production.
+  Future<bool> hasProduction(String id) async =>
+      await (select(
+        productions,
+      )..where((p) => p.id.equals(id))).getSingleOrNull() !=
+      null;
+
   /// Takes in it that are nobody's yet become the production's account's, as
   /// when that account signs in; otherwise the next account here gets them.
   Future<int> insertProduction(ProductionsCompanion entry) =>
@@ -735,8 +742,7 @@ class AppDatabase extends _$AppDatabase {
         if (account.present &&
             !const {'__guest__', '__legacy__'}.contains(account.value)) {
           await (update(recordings)..where(
-                (r) =>
-                    r.productionId.equals(entry.id.value) & r.owner.isNull(),
+                (r) => r.productionId.equals(entry.id.value) & r.owner.isNull(),
               ))
               .write(RecordingsCompanion(owner: Value(account.value)));
         }
@@ -1059,14 +1065,9 @@ class AppDatabase extends _$AppDatabase {
           ))
           .write(RecordingsCompanion(remoteUrl: Value(remoteUrl)));
 
-  /// Make a take the latest of its line again, to be uploaded once more.
-  /// Returns 0 when it has been deleted or replaced.
-  Future<int> resendRecording(String id, DateTime recordedAt) =>
+  Future<int> setRecordedAt(String id, DateTime recordedAt) =>
       (update(recordings)..where((r) => r.id.equals(id))).write(
-        RecordingsCompanion(
-          recordedAt: Value(recordedAt),
-          remoteUrl: const Value(null),
-        ),
+        RecordingsCompanion(recordedAt: Value(recordedAt)),
       );
 
   Future<int> deleteRecordingsForProduction(String productionId) => (delete(
@@ -1192,6 +1193,11 @@ class AppDatabase extends _$AppDatabase {
       state.inFlight,
       DateTime.now().millisecondsSinceEpoch,
     ],
+  );
+
+  Future<void> removeScriptSyncState(String productionId) => customStatement(
+    'DELETE FROM script_sync_state WHERE production_id = ?',
+    [productionId],
   );
 
   Future<List<ScriptPushRow>> loadScriptPushes({

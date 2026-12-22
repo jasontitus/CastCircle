@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:castcircle/data/database/app_database.dart';
 import 'package:castcircle/data/models/production_models.dart' as models;
@@ -297,6 +298,31 @@ void main() {
       },
     );
   }
+
+  test('a new database gets its tables and its version together', () async {
+    // Closed in between, the next start would create the tables again and
+    // fail for good.
+    final file = File('${tempDir.path}/new.sqlite');
+    final versions = <int>[];
+    final db = AppDatabase.forTesting(
+      NativeDatabase(
+        file,
+        // Called before each commit: the file is as the last one left it.
+        setup: (raw) => raw.commitFilter = () {
+          final bytes = file.readAsBytesSync();
+          if (bytes.length > 64) {
+            versions.add(ByteData.sublistView(bytes).getUint32(60));
+          }
+          return true;
+        },
+      ),
+    );
+    await db.getAllProductions('__guest__');
+    await db.customStatement('CREATE TABLE another_commit (id INTEGER)');
+    expect(versions, isNotEmpty);
+    expect(versions.toSet(), {db.schemaVersion});
+    await db.close();
+  });
 
   test(
     'already-applied migration targets advance only after verification',

@@ -1,8 +1,6 @@
 import 'dart:async';
-import 'dart:io';
 
 import 'package:connectivity_plus/connectivity_plus.dart';
-import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter/material.dart' show SnackBar, Text;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/legacy.dart';
@@ -27,7 +25,6 @@ import '../data/services/voice_config_service.dart';
 import '../data/services/analytics_service.dart';
 import '../data/services/perf_service.dart';
 import '../data/services/supabase_service.dart';
-import '../data/services/sync_queue.dart';
 import '../data/services/recording_sync_service.dart';
 import '../main.dart';
 import '../core/toast.dart';
@@ -603,14 +600,6 @@ class RecordingsNotifier extends StateNotifier<Map<String, Recording>> {
     return remoteUrl;
   }
 
-  /// Show the stored state of a take that is still the line's.
-  void refresh(String productionId, Recording take) {
-    if (!mounted || _productionId != productionId) return;
-    _changes++;
-    if (state[take.scriptLineId]?.id != take.id) return;
-    state = {...state, take.scriptLineId: take};
-  }
-
   /// Drop a downloaded take from the in-memory map.
   void forget(String scriptLineId) {
     if (!state.containsKey(scriptLineId)) return;
@@ -1056,18 +1045,25 @@ class ScriptPersistResult {
 /// Persist the current script locally, then return a truthful cloud outcome.
 /// Local persistence failures throw. Cloud failures are returned to the caller
 /// so each UI operation can render exactly one result message.
-Future<ScriptPersistResult> persistScript(WidgetRef ref) async {
+///
+/// An [imported] script takes the place of the current one, unless it cannot
+/// be stored: then everything stays as it was.
+Future<ScriptPersistResult> persistScript(
+  WidgetRef ref, {
+  ParsedScript? imported,
+}) async {
   final trace = PerfService.instance.startTrace('persist_script');
   try {
-    final script = ref.read(currentScriptProvider);
+    final script = imported ?? ref.read(currentScriptProvider);
     final production = ref.read(currentProductionProvider);
     if (script == null || production == null) {
       return const ScriptPersistResult(ScriptPersistStatus.nothingToSave);
     }
 
-    final result = await ref
-        .read(scriptSaverProvider)
-        .save(production, script, askAgain: true);
+    final saver = ref.read(scriptSaverProvider);
+    final result = await (imported == null
+        ? saver.save(production, script, askAgain: true)
+        : saver.replace(production, script));
     switch (result.status) {
       case ScriptPersistStatus.cloudSynced:
         AnalyticsService.instance.logCloudSynced(direction: 'push');
@@ -1163,6 +1159,13 @@ void _reportUploads(WidgetRef ref) {
         "It is saved on this device and we'll keep trying.",
       );
     }
+    ..onSuperseded = (job) {
+      _toastUploadProblem(
+        'Your cast has a newer ${job.characterName} recording of yours, made '
+        'on another device, so the one on this device was not shared. To use '
+        'this one, record the line again.',
+      );
+    }
     ..onFileMissing = (job) {
       _toastUploadProblem(
         'A ${job.characterName} recording is missing from this device and '
@@ -1174,54 +1177,6 @@ void _reportUploads(WidgetRef ref) {
 void _toastUploadProblem(String message) {
   rootScaffoldMessengerKey.currentState?.showAutoToast(
     SnackBar(content: Text(message), duration: const Duration(seconds: 8)),
-  );
-}
-
-/// A background upload does not stop when its take is deleted, or given up for
-/// the one it replaced ("Keep old"), so look once it is done. A newer take of
-/// the line replaces the old one by itself.
-@visibleForTesting
-Future<void> reconcileUploadedTake({
-  required ProductionRepository repository,
-  required SyncQueue queue,
-  required String productionId,
-  required Recording uploaded,
-  required String audioUrl,
-  required String userId,
-  required void Function(Recording take) onResend,
-}) async {
-  // Whoever leaves a production does not delete their takes.
-  if (await repository.getProduction(productionId) == null) return;
-  final lineId = uploaded.scriptLineId;
-  final current = await repository.getRecording(productionId, lineId);
-  if (current != null) {
-    if (current.id == uploaded.id ||
-        !current.recordedAt.isBefore(uploaded.recordedAt)) {
-      return;
-    }
-    // The cast now has the take that was given up. The server keeps the latest,
-    // so the one that was kept has to go up again as the latest.
-    if (!await File(current.localPath).exists()) return;
-    final take = await repository.resendRecording(current);
-    if (take == null) return;
-    onResend(take);
-    queue.enqueue(
-      account: userId,
-      productionId: productionId,
-      characterName: take.character,
-      lineId: lineId,
-      recordingId: take.id,
-      localPath: take.localPath,
-      durationMs: take.durationMs,
-      recordedAt: take.recordedAt,
-    );
-    return;
-  }
-  await queue.deleteFromCloud(
-    productionId: productionId,
-    lineId: lineId,
-    audioUrl: audioUrl,
-    userId: userId,
   );
 }
 
@@ -1238,7 +1193,6 @@ void launchRecordingSync(WidgetRef ref, String productionId, int runToken) {
     return;
   }
   final userId = SupabaseService.instance.currentUser?.id;
-  final repository = ref.read(productionRepositoryProvider);
   final queue = ref.read(syncQueueProvider);
 
   _reportUploads(ref);
@@ -1268,18 +1222,12 @@ void launchRecordingSync(WidgetRef ref, String productionId, int runToken) {
             expectedRecordingId: recordingId,
           );
     }
-    ..reconcileUploaded = (take, url) async {
+    ..upload = (take) async {
       if (userId == null) return;
-      await reconcileUploadedTake(
-        repository: repository,
-        queue: queue,
+      await queue.enqueueMissing(
+        account: userId,
         productionId: productionId,
-        uploaded: take,
-        audioUrl: url,
-        userId: userId,
-        onResend: (take) => ref
-            .read(recordingsProvider.notifier)
-            .refresh(productionId, take),
+        take: take,
       );
     }
     ..onRecordingRemoved = (lineId) {
@@ -1620,10 +1568,13 @@ List<ScriptScene> _buildScenesFromLines(List<ScriptLine> lines) {
 /// Load a saved script from the database for the given production.
 /// Falls back to the backup copy if the Drift DB returns empty.
 /// (Cloud fallback is handled by the join flow, not here.)
+/// An edit that could not be stored yet is newer than either.
 Future<ParsedScript?> loadPersistedScript(
   WidgetRef ref,
   String productionId,
 ) async {
+  final unsaved = ref.read(scriptSaverProvider).unsavedScript(productionId);
+  if (unsaved != null) return unsaved;
   final repo = ref.read(productionRepositoryProvider);
   var lines = await repo.getScriptLines(productionId);
   final scenes = await repo.getScenes(productionId);

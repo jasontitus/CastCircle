@@ -39,7 +39,6 @@ class FakeCloud implements RecordingCloud {
         .toList();
   }
 
-  @override
   Future<String> uploadRecording({
     required String productionId,
     required String characterName,
@@ -53,7 +52,6 @@ class FakeCloud implements RecordingCloud {
         '${Uri.encodeFull(path)}';
   }
 
-  @override
   Future<void> saveRecordingMetadata({
     required String productionId,
     required String lineId,
@@ -124,7 +122,29 @@ void main() {
   RecordingSyncService deviceFor(String name) {
     final dir = Directory('${tempDir.path}/$name/recording_cache')
       ..createSync(recursive: true);
-    return RecordingSyncService.forTesting(cloud, cacheDirectory: dir.path);
+    final service = RecordingSyncService.forTesting(
+      cloud,
+      cacheDirectory: dir.path,
+    );
+    // Stands in for the upload queue.
+    return service
+      ..upload = (take) async {
+        final url = await cloud.uploadRecording(
+          productionId: productionId,
+          characterName: take.character,
+          lineId: take.scriptLineId,
+          audioFile: File(take.localPath),
+        );
+        await cloud.saveRecordingMetadata(
+          productionId: productionId,
+          lineId: take.scriptLineId,
+          userId: cloud.userId ?? 'local',
+          audioUrl: url,
+          durationMs: take.durationMs,
+          recordedAt: take.recordedAt,
+        );
+        await service.onLocalUploaded?.call(take.scriptLineId, url, take.id);
+      };
   }
 
   /// Write a local recording file and return its model.
@@ -785,32 +805,73 @@ void main() {
       expect(stamped, [take.id]);
     });
 
-    test('each upload, also one confirmed later, is checked for a deletion '
-        'meanwhile', () async {
+    test('a take is marked as shared once the cloud has it, not when it has '
+        'another one', () async {
       final service = deviceFor('phone');
       cloud.userId = 'me';
       final take = await makeLocalRecording('phone', 'l1', 'A');
       final events = <String>[];
       service
-        ..onLocalUploaded = ((line, _, _) async => events.add('stamp $line'))
-        ..reconcileUploaded = (take, url) async =>
-            events.add('check ${take.scriptLineId} $url');
+        ..upload = ((take) async => events.add('send ${take.id}'))
+        ..onLocalUploaded = ((_, url, id) async => events.add('$id is $url'));
       Future<void> sync(Recording take) => service.syncForProduction(
         productionId: productionId,
         localRecordings: {take.scriptLineId: take},
       );
       await sync(take);
-      final url = cloud.rows.single['audio_url'];
-      expect(events, ['stamp l1', 'check l1 $url']);
+      expect(events, ['send ${take.id}']);
 
       events.clear();
+      await cloud.saveRecordingMetadata(
+        productionId: productionId,
+        lineId: 'l1',
+        userId: 'me',
+        audioUrl: 'https://x/l1.m4a',
+        durationMs: 1,
+        recordedAt: take.recordedAt.add(const Duration(milliseconds: 400)),
+      );
       await sync(take); // the reply had been lost
-      expect(events, ['stamp l1', 'check l1 $url']);
+      expect(events, ['${take.id} is https://x/l1.m4a']);
 
-      // A newer take from another device is not the one that was deleted.
+      // Marked with a newer take from another device, deleting this one here
+      // would delete that one for the cast.
       events.clear();
       await sync(take.copyWith(recordedAt: DateTime(2026, 4)));
-      expect(events, ['stamp l1']);
+      expect(events, isEmpty);
+    });
+
+    test('a take that arrives while deleted ones are cleared stays', () async {
+      share('l1');
+      share('l2');
+      final dir = Directory('${tempDir.path}/phone/recording_cache')
+        ..createSync(recursive: true);
+      late RecordingSyncService service;
+      service = RecordingSyncService.forTesting(
+        cloud,
+        cacheDirectory: dir.path,
+        productionVisible: (_) async {
+          // The castmate records l1 again right now.
+          await service.handleRealtimeRecording(
+            {...row('l1'), 'recorded_at': '2026-05-02T10:00:00Z'},
+            productionId: productionId,
+            myUserId: 'me',
+          );
+          return true;
+        },
+      );
+      await service.syncForProduction(
+        productionId: productionId,
+        localRecordings: const {},
+      );
+      expect(service.getCachedPath('l1'), isNotNull);
+
+      cloud.rows.clear();
+      await service.syncForProduction(
+        productionId: productionId,
+        localRecordings: const {},
+      );
+      expect(service.getCachedPath('l2'), isNull);
+      expect(File(service.getCachedPath('l1')!).existsSync(), isTrue);
     });
 
     test('a take its owner deleted leaves the phone', () async {

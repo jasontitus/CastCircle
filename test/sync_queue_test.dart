@@ -7,7 +7,9 @@ import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:castcircle/data/services/supabase_service.dart'
-    show RecordingInUseException;
+    show RecordingInUseException, RecordingSupersededException;
+import 'package:castcircle/data/models/script_models.dart' show Recording;
+import 'package:castcircle/data/repositories/production_repository.dart';
 import 'package:castcircle/data/services/sync_queue.dart';
 
 /// In-memory uploader so queue behavior can be tested without Supabase.
@@ -63,10 +65,17 @@ class CloudUploader extends FakeUploader {
   bool loseReply = false;
   void Function()? duringMetadata;
 
+  /// When the take of a line that the cloud has was recorded.
+  final Map<String, DateTime> recordedAt = {};
+
   @override
   Future<void> saveMetadata(SyncJob job, String remoteUrl) async {
+    if (recordedAt[job.lineId]?.isAfter(job.recordedAt) ?? false) {
+      throw const RecordingSupersededException();
+    }
     await super.saveMetadata(job, remoteUrl);
     current[job.lineId] = remoteUrl;
+    recordedAt[job.lineId] = job.recordedAt;
     duringMetadata?.call();
     await Future<void>.delayed(Duration.zero);
     if (loseReply) {
@@ -907,6 +916,17 @@ void main() {
         expect(queue.pendingCount, 0);
       });
 
+      test('recording twice more cleans up both old files', () async {
+        final first = await uploadedWithoutReply();
+        cloud.ready = false;
+        await enqueue();
+        await enqueue();
+        cloud.ready = true;
+        await settle();
+        expect(cloud.uploads, hasLength(2));
+        expect(cloud.discardedUrls, [first]);
+      });
+
       test('recording again is not held up by the old file', () async {
         final old = await uploadedWithoutReply();
         await enqueue();
@@ -941,6 +961,252 @@ void main() {
         expect(queue.pendingCount, 0);
       });
     });
+
+    group('a take found missing by a sync', () {
+      late CloudUploader cloud;
+      late ProductionRepository repository;
+      late List<String> problems;
+
+      SyncQueue launch() => SyncQueue.forTesting(
+        cloud,
+        database: db,
+        persistence: SyncQueue.databasePersistence(db),
+        currentUserId: () => me,
+        deleteFromCloud: (row) async {
+          deleted.add(row.audioUrl);
+          cloud.current.removeWhere((_, url) => url == row.audioUrl);
+        },
+        takeInCloudAt: (job) async => cloud.recordedAt[job.lineId],
+      )..onSuperseded = ((job) => problems.add(job.recordingId!));
+
+      setUp(() async {
+        problems = [];
+        uploader = cloud = CloudUploader();
+        queue = launch();
+        repository = ProductionRepository(db, accountNamespace: 'me');
+        await db.customStatement(
+          'INSERT INTO productions (id, title, organizer_id, '
+          "account_namespace) VALUES ('prod-1', 'Hamlet', 'me', 'me')",
+        );
+      });
+
+      Future<Recording> record(String id, {DateTime? at}) async {
+        final take = Recording(
+          id: id,
+          scriptLineId: 'line-1',
+          character: 'HAMLET',
+          localPath: await makeAudioFile(id),
+          durationMs: 1,
+          recordedAt: at ?? DateTime.now(),
+        );
+        await repository.saveRecording('prod-1', take);
+        return take;
+      }
+
+      Future<void> found(Recording take) => queue.enqueueMissing(
+        account: 'me',
+        productionId: 'prod-1',
+        take: take,
+      );
+
+      /// The app ends here and starts again.
+      Future<void> restart() async {
+        await queue.flushPersistence();
+        queue.stop();
+        queue = launch();
+        await queue.processQueue();
+        await queue.retryNow();
+        await pumpEventQueue();
+        await queue.processQueue();
+      }
+
+      test('is sent once, however often it is found', () async {
+        final take = await record('take');
+        cloud.ready = false;
+        await found(take);
+        await found(take);
+        expect(queue.pending.single.recordingId, 'take');
+        cloud.ready = true;
+        await queue.processQueue();
+        expect(cloud.uploads, hasLength(1));
+
+        await repository.markRecordingUploaded('prod-1', 'line-1', 'https://x');
+        await found(take); // read before the upload was finished
+        expect(queue.pendingCount, 0);
+      });
+
+      test('does not take the place of a newer one', () async {
+        final old = await record('old', at: DateTime(2026));
+        cloud.ready = false;
+        final fresh = await record('fresh');
+        await found(fresh);
+        await found(old);
+        expect(queue.pending.single.recordingId, 'fresh');
+      });
+
+      test('is not sent when it was deleted meanwhile', () async {
+        final take = await record('take');
+        cloud.onUploadStarted = (_) =>
+            unawaited(repository.deleteRecording('take'));
+        await found(take);
+        await queue.processQueue();
+        await pumpEventQueue();
+        await queue.processQueue();
+        expect(cloud.savedUrls, isEmpty);
+        expect(cloud.discardedUrls, hasLength(1));
+        expect(queue.pendingCount, 0);
+
+        await found(take);
+        expect(queue.pendingCount, 0);
+      });
+
+      test('deleted right before the app closed, with the reply lost, is '
+          'removed for the cast', () async {
+        cloud.loseReply = true;
+        await found(await record('take'));
+        await queue.processQueue();
+        final url = cloud.current['line-1'];
+        expect(url, isNotNull);
+
+        await repository.deleteRecording('take'); // and no more than that
+        await restart();
+        expect(cloud.current, isEmpty);
+        expect(deleted, [url]);
+        expect(queue.pendingCount, 0);
+      });
+
+      test('given up for the old one, with the reply lost, gives way to it '
+          'after a restart', () async {
+        cloud.loseReply = true;
+        await found(await record('rejected'));
+        await queue.processQueue();
+        final rejected = cloud.current['line-1'];
+
+        final kept = await record('kept');
+        await restart();
+        expect(cloud.current.values, isNot(contains(rejected)));
+        await found(kept); // the next sync
+        await queue.processQueue();
+        expect(cloud.uploads.last.recordingId, 'kept');
+        expect(cloud.current['line-1'], isNotNull);
+        expect(queue.pendingCount, 0);
+      });
+
+      test('stays with the cast when its production was left', () async {
+        cloud.loseReply = true;
+        await found(await record('take'));
+        await queue.processQueue();
+        await repository.deleteProduction('prod-1');
+        await restart();
+        expect(cloud.current, isNotEmpty);
+        expect(deleted, isEmpty);
+        expect(queue.pendingCount, 0);
+      });
+
+      group('while the cloud has a later one', () {
+        late List<String> shared;
+        setUp(() {
+          shared = [];
+          queue.onUploaded = (job, url) async => shared.add(url);
+        });
+
+        test('is not marked as shared, and the actor is told', () async {
+          cloud.recordedAt['line-1'] = DateTime.now().subtract(
+            const Duration(hours: 1),
+          );
+          await found(await record('take', at: DateTime(2026)));
+          await queue.processQueue();
+          expect(problems, ['take']);
+          expect(shared, isEmpty);
+          expect(queue.pendingCount, 0);
+        });
+
+        test('goes up as the latest when made just now, by a clock that is '
+            'behind', () async {
+          final before = cloud.recordedAt['line-1'] = DateTime.now().add(
+            const Duration(minutes: 5),
+          );
+          await found(await record('take'));
+          await queue.processQueue();
+          expect(problems, isEmpty);
+          expect(shared, [cloud.current['line-1']]);
+          expect(cloud.recordedAt['line-1']!.isAfter(before), isTrue);
+          final stored = (await repository.getRecordings('prod-1'))['line-1']!;
+          expect(
+            stored.recordedAt.difference(before).inSeconds.abs(),
+            lessThan(2),
+          );
+        });
+
+        test('but not when it may be older', () async {
+          cloud.recordedAt['line-1'] = DateTime.now().add(
+            const Duration(minutes: 5),
+          );
+          await found(
+            await record(
+              'take',
+              at: DateTime.now().subtract(const Duration(hours: 1)),
+            ),
+          );
+          await queue.processQueue();
+          expect(problems, ['take']);
+          expect(cloud.current, isEmpty);
+        });
+      });
+    });
+
+    test('a delete that cannot be crossed off neither spins nor holds up '
+        'uploads', () async {
+      var tries = 0;
+      queue = SyncQueue.forTesting(
+        uploader,
+        database: db,
+        currentUserId: () => me,
+        deleteFromCloud: (row) async {
+          tries++;
+          await Future<void>.delayed(const Duration(milliseconds: 5));
+        },
+      );
+      for (final operation in ['UPDATE', 'DELETE']) {
+        await db.customStatement(
+          'CREATE TRIGGER full_$operation '
+          'BEFORE $operation ON recording_delete_outbox '
+          "BEGIN SELECT RAISE(ABORT, 'disk is full'); END",
+        );
+      }
+      await queue.deleteFromCloud(
+        productionId: 'prod-1',
+        lineId: 'line-1',
+        audioUrl: 'https://x/recordings/a.m4a',
+      );
+      await enqueue('line-2');
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      expect(uploader.uploads, hasLength(1));
+      expect(tries, lessThan(4));
+      expect(await queue.pendingCloudDeletes(), hasLength(1));
+    });
+
+    test(
+      'an outbox that cannot be read is not tried without a pause',
+      () async {
+        var reads = 0;
+        queue = SyncQueue.forTesting(
+          uploader,
+          database: db,
+          persistenceRetryDelay: const Duration(seconds: 1),
+          currentUserId: () {
+            reads++;
+            return me;
+          },
+        );
+        await enqueue();
+        await db.customStatement('DROP TABLE recording_delete_outbox');
+        reads = 0;
+        unawaited(queue.processQueue());
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+        expect(reads, lessThan(20));
+      },
+    );
 
     group('when a production is removed', () {
       Future<List<String>> rows() async => [
@@ -981,6 +1247,17 @@ void main() {
         await File('${tempDir.path}/line-1.m4a').delete();
         uploader.ready = true;
         await queue.retryNow();
+        expect(problems, isEmpty);
+      });
+
+      test('nobody is told that its files are missing', () async {
+        queue.onFileMissing = null; // nobody is listening yet
+        await enqueue();
+        await File('${tempDir.path}/line-1.m4a').delete();
+        await queue.processQueue();
+        await queue.forgetProduction('prod-1');
+        queue.onFileMissing = (job) => problems.add(job.lineId);
+        await queue.processQueue();
         expect(problems, isEmpty);
       });
 
@@ -1097,6 +1374,22 @@ void main() {
     queue.onFileMissing = (job) => missing.add(job.lineId);
     await queue.processQueue();
     expect(missing, ['line-1']);
+  });
+
+  test("a take made after signing out is nobody's yet", () async {
+    String? me = 'me';
+    queue = SyncQueue.forTesting(uploader, currentUserId: () => me)..start();
+    uploader.ready = false;
+    await queue.teardownAccount();
+    me = null;
+    queue.enqueue(
+      productionId: 'prod-1',
+      characterName: 'HAMLET',
+      lineId: 'line-1',
+      localPath: await makeAudioFile('line-1'),
+      durationMs: 1,
+    );
+    expect(queue.pending.single.userId, isNull);
   });
 
   test('starting again after a sign-out resumes failed takes', () async {

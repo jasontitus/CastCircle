@@ -1,3 +1,5 @@
+import 'dart:math';
+
 import 'package:castcircle/data/models/script_line_matching.dart';
 import 'package:castcircle/data/models/script_models.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -103,5 +105,52 @@ void main() {
     ]);
     expect(result.where((id) => id.startsWith('n')), isEmpty);
     expect(watch.elapsed, lessThan(const Duration(seconds: 5)));
+  });
+
+  test('of several similar lines the first one still free is corrected', () {
+    final before = [
+      ('A', 'We must go to the old house now'),
+      ('B', 'We must go to the old house now'),
+      ('A', 'We must go to the old house soon'),
+      ('A', 'We must go to the old barn soon'),
+    ];
+    expect(
+      ids(before, [
+        ('A', 'We must go to the new house soon'),
+        ('A', 'We must go to the new barn soon'),
+      ]),
+      ['o0', 'o2'],
+    );
+  });
+
+  test('repeating a word does not make lines alike', () {
+    expect(
+      ids(
+        [('A', 'No and then he left us')],
+        [('A', 'No no no no and then')],
+      ),
+      ['n0'],
+    );
+  });
+
+  test('replacing a long script by a different one is quick', () {
+    List<(String, String)> play(int seed) {
+      final random = Random(seed);
+      // A few words are very common and most are rare, as in real text.
+      String word() => 'w${pow(3000, random.nextDouble()).floor()}';
+      return [
+        for (var i = 0; i < 6000; i++)
+          (
+            'C${random.nextInt(4)}',
+            [for (var n = 4 + random.nextInt(16); n > 0; n--) word()].join(' '),
+          ),
+      ];
+    }
+
+    final before = script('o', play(1));
+    final after = script('n', play(2));
+    final watch = Stopwatch()..start();
+    matchLineIds(before, after);
+    expect(watch.elapsed, lessThan(const Duration(seconds: 4)));
   });
 }

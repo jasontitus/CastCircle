@@ -176,6 +176,28 @@ ScriptLine scriptLineFromCloudRow(Map<String, dynamic> row) => ScriptLine(
       (row['multi_characters'] as List?)?.cast<String>() ?? const [],
 );
 
+/// The cloud does not know where a line was in the scanned script. Take that
+/// from the [stored] line, and how well it was read while the words are the
+/// same.
+List<ScriptLine> withScanDetails(
+  List<ScriptLine> cloud,
+  List<ScriptLine> stored,
+) {
+  final known = {for (final line in stored) line.id: line};
+  return [
+    for (final line in cloud)
+      if (known[line.id] case final old?
+          when old.sourcePage != null || old.ocrConfidence != null)
+        line.copyWith(
+          sourcePage: () => old.sourcePage,
+          sourceLineOnPage: () => old.sourceLineOnPage,
+          ocrConfidence: () => old.text == line.text ? old.ocrConfidence : null,
+        )
+      else
+        line,
+  ];
+}
+
 /// One row of the `replace_script` and `save_script_changes` payloads.
 Map<String, dynamic> scriptLineToCloudRow(
   String productionId,
