@@ -128,6 +128,9 @@ git rev-parse HEAD       # write it down; compare it with the green CI run
    firebase deploy --only hosting --project castcircle-app
    ```
 
+   It first checks that the page and its security headers in `firebase.json`
+   belong together. If it stops there, run `node scripts/web_editor_csp.js` and
+   commit the result. Then open the page and sign in: it must not stay empty.
    To undo a bad one: Firebase console → Hosting → release history → Roll back.
 6. **Try it** with a test account: save a script in the web editor, request a
    password reset and set a new password from the email.
