@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:audio_session/audio_session.dart';
@@ -35,6 +36,53 @@ class PlaybackSession {
         'PlaybackSession.ensurePlayback failed',
         e,
       );
+    }
+  }
+}
+
+/// Reports phone calls and unplugged headphones on Android.
+///
+/// iOS has its own native source for the same two events (AppleSttPlugin), so
+/// this is only used on Android: listening to both would pause twice.
+class AndroidAudioInterruptions {
+  AndroidAudioInterruptions._(this._subscriptions);
+
+  /// The streams come from `audio_session`. Android only delivers them while
+  /// the app holds audio focus, so callers must have called
+  /// [PlaybackSession.ensurePlayback] first.
+  static Future<AndroidAudioInterruptions> listen({
+    required void Function() onInterrupted,
+    required void Function() onRouteLost,
+  }) async {
+    final session = await AudioSession.instance;
+    return AndroidAudioInterruptions.fromStreams(
+      interruptions: session.interruptionEventStream,
+      becomingNoisy: session.becomingNoisyEventStream,
+      onInterrupted: onInterrupted,
+      onRouteLost: onRouteLost,
+    );
+  }
+
+  factory AndroidAudioInterruptions.fromStreams({
+    required Stream<AudioInterruptionEvent> interruptions,
+    required Stream<void> becomingNoisy,
+    required void Function() onInterrupted,
+    required void Function() onRouteLost,
+  }) => AndroidAudioInterruptions._([
+    interruptions.listen((event) {
+      // A duck is a notification sound over ours; the scene carries on.
+      if (event.begin && event.type != AudioInterruptionType.duck) {
+        onInterrupted();
+      }
+    }),
+    becomingNoisy.listen((_) => onRouteLost()),
+  ]);
+
+  final List<StreamSubscription<void>> _subscriptions;
+
+  Future<void> cancel() async {
+    for (final subscription in _subscriptions) {
+      await subscription.cancel();
     }
   }
 }
