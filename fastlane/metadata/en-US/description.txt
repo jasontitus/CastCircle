@@ -10,7 +10,7 @@ COLLABORATE WITH YOUR CAST
 Share a join code with your cast so everyone can access the script. Track rehearsal progress across your entire production — see who's learned their lines and who needs more practice.
 
 100% ON-DEVICE AI
-All speech processing happens locally on your device. Your scripts, voice recordings, and personal data never leave your phone. No cloud AI services, no data harvesting.
+All speech processing happens locally on your device, with no cloud AI services. Scripts and recordings are uploaded only if you sign in and share a production with your cast.
 
 WORKS OFFLINE
 Core features work without an internet connection. Import scripts, rehearse, and record — anytime, anywhere. Cloud sync is optional for backing up and sharing across devices.

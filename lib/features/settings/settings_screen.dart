@@ -18,6 +18,7 @@ import '../../data/services/supabase_service.dart';
 import '../../data/services/tts_service.dart';
 import '../../main.dart' show sharedPreferencesProvider;
 import '../auth/auth_screen.dart';
+import '../rehearsal/rehearsal_settings.dart';
 import 'sign_out.dart';
 
 const _rehearsalSettingsKey = 'rehearsal_settings_v1';
@@ -268,7 +269,7 @@ class SettingsScreen extends ConsumerWidget {
               onChanged: (value) =>
                   ref.read(matchThresholdProvider.notifier).state = value,
             ),
-            // "If I go quiet" goes here, with the other everyday settings.
+            const QuietBehaviorTile(),
             _sectionHeader(context, 'Voices'),
             SwitchListTile(
               title: const Text('Use understudy recordings'),
