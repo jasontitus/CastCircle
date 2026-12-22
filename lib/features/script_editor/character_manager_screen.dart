@@ -73,7 +73,8 @@ class _CharacterManagerScreenState
     final singleLineChars = script.characters
         .where((c) => c.lineCount == 1)
         .toList();
-    final hasIssues = singleLineChars.isNotEmpty;
+    final canEdit = ref.watch(canEditScriptProvider);
+    final hasIssues = canEdit && singleLineChars.isNotEmpty;
 
     return Scaffold(
       appBar: AppBar(
@@ -86,6 +87,7 @@ class _CharacterManagerScreenState
       ),
       body: Column(
         children: [
+          if (!canEdit) const ScriptReadOnlyNotice(),
           // Warnings
           if (hasIssues)
             Container(
@@ -161,7 +163,7 @@ class _CharacterManagerScreenState
                               size: 22,
                             ),
                             tooltip: 'Change gender',
-                            onPressed: () => _toggleGender(ref, char, script),
+                            onPressed: () => _toggleGender(ref, char),
                           ),
                           PopupMenuButton<String>(
                             tooltip: 'Character options',
@@ -181,23 +183,25 @@ class _CharacterManagerScreenState
                                   dense: true,
                                 ),
                               ),
-                              const PopupMenuItem(
-                                value: 'rename',
-                                child: ListTile(
-                                  leading: Icon(Icons.edit),
-                                  title: Text('Rename'),
-                                  dense: true,
+                              if (canEdit)
+                                const PopupMenuItem(
+                                  value: 'rename',
+                                  child: ListTile(
+                                    leading: Icon(Icons.edit),
+                                    title: Text('Rename'),
+                                    dense: true,
+                                  ),
                                 ),
-                              ),
-                              PopupMenuItem(
-                                value: 'merge',
-                                child: ListTile(
-                                  leading: const Icon(Icons.merge_type),
-                                  title: Text('Merge into another'),
-                                  dense: true,
+                              if (canEdit)
+                                PopupMenuItem(
+                                  value: 'merge',
+                                  child: ListTile(
+                                    leading: const Icon(Icons.merge_type),
+                                    title: Text('Merge into another'),
+                                    dense: true,
+                                  ),
                                 ),
-                              ),
-                              if (char.lineCount <= 1)
+                              if (canEdit && char.lineCount <= 1)
                                 const PopupMenuItem(
                                   value: 'delete',
                                   child: ListTile(
@@ -247,11 +251,7 @@ class _CharacterManagerScreenState
     CharacterGender.nonGendered => Colors.purple,
   };
 
-  Future<void> _toggleGender(
-    WidgetRef ref,
-    ScriptCharacter char,
-    ParsedScript script,
-  ) async {
+  Future<void> _toggleGender(WidgetRef ref, ScriptCharacter char) async {
     final newGender = switch (char.gender) {
       CharacterGender.female => CharacterGender.male,
       CharacterGender.male => CharacterGender.nonGendered,
@@ -283,21 +283,26 @@ class _CharacterManagerScreenState
       if (!mounted) return;
     }
 
-    final updatedCharacters = script.characters.map((c) {
-      if (c.name == char.name) return c.copyWith(gender: newGender);
-      return c;
-    }).toList();
-
-    applyScriptEdit(
-      ref,
-      ParsedScript(
-        title: script.title,
-        lines: script.lines,
-        characters: updatedCharacters,
-        scenes: script.scenes,
-        rawText: script.rawText,
-      ),
+    // Read only now: the script may have been updated during the save.
+    final script = ref.read(currentScriptProvider);
+    if (script == null) return;
+    final updated = ParsedScript(
+      title: script.title,
+      lines: script.lines,
+      characters: [
+        for (final c in script.characters)
+          c.name == char.name ? c.copyWith(gender: newGender) : c,
+      ],
+      scenes: script.scenes,
+      rawText: script.rawText,
     );
+    if (ref.read(canEditScriptProvider)) {
+      applyScriptEdit(ref, updated);
+    } else {
+      // A voice choice for this device, saved above. Not a change to the
+      // shared script.
+      ref.read(currentScriptProvider.notifier).state = updated;
+    }
   }
 
   void _handleAction(
@@ -383,6 +388,7 @@ class _CharacterManagerScreenState
     showDialog(
       context: context,
       builder: (context) => AlertDialog(
+        scrollable: true,
         title: const Text('Rename Character'),
         content: TextField(
           controller: controller,
@@ -405,7 +411,7 @@ class _CharacterManagerScreenState
                 Navigator.pop(context);
                 return;
               }
-              _applyRename(ref, script, char.name, newName);
+              _applyRename(ref, char.name, newName);
               Navigator.pop(context);
             },
             child: const Text('Rename'),
@@ -449,7 +455,7 @@ class _CharacterManagerScreenState
                 title: Text(target.name),
                 subtitle: Text('${target.lineCount} lines'),
                 onTap: () {
-                  _applyRename(ref, script, char.name, target.name);
+                  _applyRename(ref, char.name, target.name);
                   Navigator.pop(context);
                 },
               );
@@ -492,6 +498,7 @@ class _CharacterManagerScreenState
     showDialog(
       context: context,
       builder: (context) => AlertDialog(
+        scrollable: true,
         title: Text('Delete "${char.name}"?'),
         content: Text(
           'This will remove $removedCount line(s) attributed only to '
@@ -623,10 +630,17 @@ class _CharacterManagerScreenState
   /// custom voice vanished.
   Future<void> _applyRename(
     WidgetRef ref,
-    ParsedScript script,
     String oldName,
     String newName,
   ) async {
+    // Read only now: the script may have been updated while the dialog was
+    // open.
+    final script = ref.read(currentScriptProvider);
+    if (script == null) return;
+    if (!script.characters.any((c) => c.name == oldName)) {
+      sayScriptChanged(context);
+      return;
+    }
     final updatedLines = script.lines.map((l) {
       // Also rename within multiCharacters
       if (l.multiCharacters.contains(oldName)) {

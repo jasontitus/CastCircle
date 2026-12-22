@@ -22,12 +22,13 @@ void main() {
     ParsedScript? script,
     String route = '/editor',
     String productionId = 'p1',
+    String organizerId = 'local',
   }) async {
     final app = await AppHarness.pump(
       tester,
       size: size,
       textScale: textScale,
-      production: testProduction(id: productionId),
+      production: testProduction(id: productionId, organizerId: organizerId),
       script: script ?? demoScript(),
     );
     await app.open(route);
@@ -435,6 +436,51 @@ void main() {
     });
   }
 
+  for (final layout in layouts.entries) {
+    testWidgets('scene and character dialogs fit: ${layout.key}', (t) async {
+      final app = await openEditor(
+        t,
+        route: '/scenes',
+        size: layout.value.$1,
+        textScale: layout.value.$2,
+      );
+      Future<void> check(Finder open, Finder confirm) async {
+        await t.ensureVisible(open);
+        await app.settle(2);
+        await tap(app, open);
+        expect(t.takeException(), isNull, reason: '$open');
+        await t.ensureVisible(confirm);
+        await t.pump();
+        expect(confirm.hitTestable(), findsOneWidget);
+        await tap(app, find.text('Cancel').last);
+      }
+
+      await tap(app, find.byType(ExpansionTile).first);
+      for (final (button, confirm) in [
+        ('Rename', 'Save'),
+        ('Split', 'Split'),
+        ('Merge Next', 'Merge'),
+      ]) {
+        await check(
+          find.text(button).first,
+          find.widgetWithText(FilledButton, confirm),
+        );
+      }
+
+      app.router.pop();
+      await app.open('/characters');
+      await tap(app, find.byTooltip('Character options').first);
+      await check(
+        find.text('Rename'),
+        find.widgetWithText(FilledButton, 'Rename'),
+      );
+      await tap(app, find.byTooltip('Character options').first);
+      await tap(app, find.text('Merge into another'));
+      expect(t.takeException(), isNull);
+      await app.close();
+    });
+  }
+
   testWidgets('the editor meets the accessibility guidelines', (t) async {
     final handle = t.ensureSemantics();
     for (final size in [const Size(390, 844), tablet]) {
@@ -517,6 +563,52 @@ void main() {
         'HAMLET': 'en-GB',
         'OPHELIA': 'en-US',
       });
+      await app.close();
+    });
+
+    testWidgets('a rename keeps a script update that arrived meanwhile', (
+      t,
+    ) async {
+      final app = await openCharacters(t, 'meanwhile');
+      final script = app.container.read(currentScriptProvider.notifier);
+      final updated = ParsedScript(
+        title: app.script.title,
+        lines: [
+          for (final (i, line) in app.script.lines.indexed)
+            i == 3 ? line.copyWith(text: 'Corrected online') : line,
+        ],
+        characters: app.script.characters,
+        scenes: app.script.scenes,
+        rawText: '',
+      );
+      await tap(app, menuOf('HAMLET'));
+      await tap(app, find.text('Rename'));
+      await t.enterText(find.byType(TextField), 'PRINCE');
+      script.state = updated;
+      await app.settle(2);
+      await tap(app, find.widgetWithText(FilledButton, 'Rename'));
+      expect(app.script.lines[3].text, 'Corrected online');
+      expect(app.script.linesForCharacter('PRINCE'), isNotEmpty);
+
+      await tap(app, menuOf('OPHELIA'));
+      await tap(app, find.text('Merge into another'));
+      script.state = ParsedScript(
+        title: updated.title,
+        lines: [
+          for (final line in updated.lines)
+            if (!line.isForCharacter('OPHELIA')) line,
+        ],
+        characters: [
+          for (final c in updated.characters)
+            if (c.name != 'OPHELIA') c,
+        ],
+        scenes: updated.scenes,
+        rawText: '',
+      );
+      final latest = app.script;
+      await tap(app, find.widgetWithText(ListTile, 'PRINCE').last);
+      expect(app.script, same(latest));
+      expect(find.textContaining('has just been updated'), findsOneWidget);
       await app.close();
     });
 
@@ -622,5 +714,180 @@ void main() {
     await undoes('Rename', 'Save', 'Scene renamed');
     await undoes('Merge Next', 'Merge', 'Scenes merged');
     await app.close();
+  });
+
+  testWidgets('scenes: an edit keeps an update that arrived meanwhile', (
+    t,
+  ) async {
+    final app = await openEditor(t, route: '/scenes');
+    final script = app.container.read(currentScriptProvider.notifier);
+    ParsedScript corrected(List<ScriptScene> scenes) => ParsedScript(
+      title: 'Hamlet',
+      lines: [
+        app.script.lines.first.copyWith(text: 'Corrected online'),
+        ...app.script.lines.skip(1),
+      ],
+      characters: app.script.characters,
+      scenes: scenes,
+      rawText: '',
+    );
+    Future<void> press(String button) async {
+      // A split gives the scene a new tile, which starts closed.
+      if (find.text(button).evaluate().isEmpty) {
+        await tap(app, find.byType(ExpansionTile).first);
+      }
+      await tap(app, find.text(button).first);
+    }
+
+    for (final (button, confirm) in [
+      ('Rename', 'Save'),
+      ('Split', 'Split'),
+      ('Merge Next', 'Merge'),
+    ]) {
+      final original = app.script;
+      await press(button);
+      script.state = corrected(original.scenes);
+      await app.settle(2);
+      final before = app.script;
+      await tap(app, find.widgetWithText(FilledButton, confirm));
+      expect(app.script, isNot(same(before)), reason: button);
+      expect(app.script.lines.first.text, 'Corrected online', reason: button);
+      script.state = original;
+      await app.settle(2);
+    }
+
+    // The scene itself is gone.
+    await press('Rename');
+    script.state = corrected(app.script.scenes.skip(1).toList());
+    final latest = app.script;
+    await tap(app, find.widgetWithText(FilledButton, 'Save'));
+    expect(app.script, same(latest));
+    expect(find.textContaining('has just been updated'), findsOneWidget);
+    await app.close();
+  });
+
+  group('leaving the sheet on a phone', () {
+    for (final (name, leave) in <(String, Future<void> Function(AppHarness))>[
+      ('a tap outside', (app) => app.tester.tapAt(const Offset(200, 40))),
+      ('Back', (app) => app.tester.binding.handlePopRoute()),
+      (
+        'dragging it down',
+        (app) => app.tester.fling(
+          find.textContaining('Edit Line'),
+          const Offset(0, 600),
+          2000,
+        ),
+      ),
+    ]) {
+      testWidgets('$name keeps what was typed', (t) async {
+        final app = await openEditor(t);
+        final line = firstOf(app.script, LineType.dialogue);
+        await openLine(app, line);
+        await t.enterText(lineText, 'Typed on the phone');
+        await leave(app);
+        await app.settle();
+        expect(lineText, findsNothing);
+        expect(app.location, '/ > /editor');
+        expect(
+          app.script.lines.firstWhere((l) => l.id == line.id).text,
+          'Typed on the phone',
+        );
+        await app.close();
+      });
+    }
+
+    testWidgets('Cancel still drops it', (t) async {
+      final app = await openEditor(t);
+      final before = app.script;
+      await openLine(app, firstOf(before, LineType.dialogue));
+      await t.enterText(lineText, 'Never mind');
+      await tap(app, find.widgetWithText(TextButton, 'Cancel'));
+      expect(lineText, findsNothing);
+      expect(app.script, same(before));
+      await app.close();
+    });
+
+    testWidgets('it stays open when the line cannot be saved', (t) async {
+      final app = await openEditor(t);
+      await openLine(app, firstOf(app.script, LineType.dialogue));
+      await t.enterText(lineText, '');
+      await t.tapAt(const Offset(200, 40));
+      await app.settle();
+      expect(lineText, findsOneWidget);
+      expect(find.text('Enter the text, or delete the line'), findsOneWidget);
+      await tap(app, find.widgetWithText(TextButton, 'Cancel'));
+      expect(lineText, findsNothing);
+      await app.close();
+    });
+  });
+
+  group('someone else\'s production', () {
+    final notice = find.text('Only your director can change this script.');
+
+    for (final layout in [
+      ...layouts.entries,
+      const MapEntry('tablet', (tablet, 1.0)),
+    ]) {
+      testWidgets('can be read, not changed: ${layout.key}', (t) async {
+        final app = await openEditor(
+          t,
+          size: layout.value.$1,
+          textScale: layout.value.$2,
+          organizerId: 'the-director',
+        );
+        final before = app.script;
+        expect(notice, findsOneWidget);
+        for (final tool in ['Edit on web', 'Sync to cloud', 'Reorder lines']) {
+          expect(find.byTooltip(tool), findsNothing);
+        }
+        expect(find.text('Select a line to edit'), findsNothing);
+        await openLine(app, firstOf(before, LineType.stageDirection));
+        expect(lineText, findsNothing);
+        expect(t.takeException(), isNull);
+
+        app.router.pop();
+        await app.open('/characters');
+        expect(notice, findsOneWidget);
+        expect(t.takeException(), isNull);
+        await tap(app, find.byTooltip('Character options').first);
+        expect(find.text('Set Dialect'), findsOneWidget);
+        expect(find.text('Rename'), findsNothing);
+        expect(find.text('Merge into another'), findsNothing);
+        expect(find.text('Delete'), findsNothing);
+        await t.tapAt(const Offset(5, 5));
+        await app.settle();
+
+        app.router.pop();
+        await app.open('/scenes');
+        expect(notice, findsOneWidget);
+        expect(t.takeException(), isNull);
+        await tap(app, find.byType(ExpansionTile).first);
+        for (final tool in ['Rename', 'Split', 'Merge Next']) {
+          expect(find.text(tool), findsNothing);
+        }
+        expect(t.takeException(), isNull);
+        expect(app.script, same(before));
+        await app.close();
+      });
+    }
+
+    testWidgets('a voice choice is not an edit of the script', (t) async {
+      final app = await openEditor(
+        t,
+        route: '/characters',
+        organizerId: 'the-director',
+        productionId: 'voices',
+      );
+      final gender = app.script.characters.first.gender;
+      await tap(app, find.byTooltip('Change gender').first);
+      expect(app.script.characters.first.gender, isNot(gender));
+      await t.pump(const Duration(seconds: 5));
+      await app.settle();
+      final stored = await t.runAsync(
+        () => app.container.read(databaseProvider).getScriptLines('voices'),
+      );
+      expect(stored, isEmpty);
+      await app.close();
+    });
   });
 }

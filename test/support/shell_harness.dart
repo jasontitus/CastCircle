@@ -288,6 +288,12 @@ PlatformException? contactPickerError;
 
 late String _documentsPath;
 
+/// The app's documents folder during these tests.
+String get documentsPath => _documentsPath;
+
+/// Whether the last share told iPads where to point the share sheet.
+bool sharedWithOrigin = false;
+
 void _mockPlugins() {
   final messenger =
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
@@ -321,7 +327,10 @@ void _mockPlugins() {
     const MethodChannel('dev.fluttercommunity.plus/share'),
     (call) async {
       final arguments = call.arguments;
-      if (arguments is Map) sharedTexts.add('${arguments['text']}');
+      if (arguments is Map) {
+        sharedTexts.add('${arguments['text']}');
+        sharedWithOrigin = ((arguments['originWidth'] as num?) ?? 0) > 0;
+      }
       return 'shared';
     },
   );
@@ -434,6 +443,7 @@ Future<ShellApp> pumpShell(
   await _loadFonts();
   _mockPlugins();
   sharedTexts.clear();
+  sharedWithOrigin = false;
   contactPickerError = null;
 
   tester.view

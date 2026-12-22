@@ -11,6 +11,7 @@ const _sizes = {
   'phone': (phone, 1.0),
   'phone, double text': (phone, 2.0),
   'landscape phone': (landscapePhone, 1.0),
+  'landscape phone, double text': (landscapePhone, 2.0),
   'tablet': (tablet, 1.0),
 };
 
@@ -20,6 +21,13 @@ const _routes = [
   '/cast',
   '/cast-setup',
   '/voice-config',
+  '/editor',
+  '/characters',
+  '/scenes',
+  '/welcome',
+  '/setup-models',
+  '/ai-models',
+  '/kokoro-debug',
   '/settings',
   '/join',
   '/auth',
@@ -109,5 +117,21 @@ void main() {
         semantics.dispose();
       }
     }, semanticsEnabled: false);
+  }
+
+  for (final size in [smallPhone, landscapePhone]) {
+    testWidgets('the end of the walkthrough fits at double text on $size', (
+      tester,
+    ) async {
+      final app = await pumpShell(tester, size: size, textScale: 2);
+      app.router.push('/welcome');
+      await app.settle();
+      while (find.text('Next').evaluate().isNotEmpty) {
+        await app.tap(find.text('Next'));
+      }
+      expect(find.text('Try the demo').hitTestable(), findsOneWidget);
+      expect(app.errors, isEmpty);
+      await app.close();
+    });
   }
 }

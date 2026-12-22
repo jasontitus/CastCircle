@@ -307,6 +307,49 @@ void main() {
     await backend.signOut(tester);
   });
 
+  testWidgets('a part is ours when only the answer got lost', (tester) async {
+    _Server();
+    final app = await lookUp(tester);
+    await _enter(app, 'Your name', 'Sam');
+    final claim = backend.rpc['claim_cast_invitation']!;
+    backend.rpc['claim_cast_invitation'] = (args) {
+      claim(args);
+      return FakeBackend.jsonResponse({'message': 'timeout'}, 504);
+    };
+    await app.tap(find.widgetWithText(CheckboxListTile, 'HAMLET'));
+    await app.tap(find.widgetWithText(FilledButton, 'Join Production'));
+    await app.expectStack('/ > /production');
+    expect(_myParts(app), ['HAMLET']);
+    expect(find.textContaining('taken'), findsNothing);
+    expect(find.textContaining('couldn\'t be added'), findsNothing);
+    await app.close();
+    await backend.signOut(tester);
+  });
+
+  testWidgets('one lost answer among two parts is not called a failure', (
+    tester,
+  ) async {
+    _Server();
+    final app = await lookUp(tester);
+    await _enter(app, 'Your name', 'Sam');
+    final claim = backend.rpc['claim_cast_invitation']!;
+    var claims = 0;
+    backend.rpc['claim_cast_invitation'] = (args) {
+      final answer = claim(args);
+      return claims++ == 0
+          ? FakeBackend.jsonResponse({'message': 'timeout'}, 504)
+          : answer;
+    };
+    await app.tap(find.widgetWithText(CheckboxListTile, 'HAMLET'));
+    await app.tap(find.widgetWithText(CheckboxListTile, 'OPHELIA'));
+    await app.tap(find.widgetWithText(FilledButton, 'Join Production'));
+    await app.expectStack('/ > /production');
+    expect(_myParts(app), unorderedEquals(['HAMLET', 'OPHELIA']));
+    expect(find.textContaining('couldn\'t be added'), findsNothing);
+    await app.close();
+    await backend.signOut(tester);
+  });
+
   group('a primary and an understudy place for one character', () {
     Future<ShellApp> follow(WidgetTester tester, String link) async {
       final server = _Server(openRoles: const ['OPHELIA', 'OPHELIA']);

@@ -174,6 +174,7 @@ class _KokoroDebugScreenState extends State<KokoroDebugScreen> {
         actions: [
           IconButton(
             icon: const Icon(Icons.refresh),
+            tooltip: 'Refresh',
             onPressed: _loadDebugInfo,
           ),
         ],

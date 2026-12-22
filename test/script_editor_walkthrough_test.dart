@@ -40,8 +40,13 @@ void main() {
       ProviderScope(
         overrides: [
           currentScriptProvider.overrideWith((ref) => script),
-          if (production != null)
+          if (production != null) ...[
             currentProductionProvider.overrideWith((ref) => production),
+            // Signed in as its organizer.
+            activeAccountNamespaceProvider.overrideWith(
+              (ref) => production.organizerId,
+            ),
+          ],
         ],
         child: const MaterialApp(home: ScriptEditorScreen()),
       ),

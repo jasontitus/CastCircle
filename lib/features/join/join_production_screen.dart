@@ -653,10 +653,23 @@ class _JoinProductionScreenState extends ConsumerState<JoinProductionScreen> {
         // Someone may have taken the part since the list was loaded.
         final cast = await supa.fetchCastMembers(productionId, joinCode: code);
         if (!mounted) return;
+        // The part may be ours all the same, and only the answer got lost.
+        joined.addAll(
+          cast
+              .where(
+                (row) =>
+                    row['user_id'] == user.id &&
+                    _selectedRoles.contains(row['id']),
+              )
+              .map((row) => castMemberFromCloud(productionId, row)),
+        );
+        if (joined.isNotEmpty) {
+          await _openJoined(productionId, joined, refused);
+          return;
+        }
         final stillOpen = cast.any(
           (row) =>
-              row['is_claimed'] != true &&
-              _selectedRoles.contains(row['id']),
+              row['is_claimed'] != true && _selectedRoles.contains(row['id']),
         );
         setState(() {
           // The invite was for the place that is gone, not for another one with
@@ -805,11 +818,14 @@ class _JoinProductionScreenState extends ConsumerState<JoinProductionScreen> {
     GoRouter.of(context)
       ..go('/')
       ..push('/production');
-    if (refused.isNotEmpty) {
+    // A part whose claim failed may be ours after all: see the roster.
+    final mine = partsHeldBy(supa.currentUser?.id, members);
+    final missing = refused.where((part) => !mine.contains(part));
+    if (missing.isNotEmpty) {
       messenger.showAutoToast(
         SnackBar(
           content: Text(
-            'You\'re in, but ${refused.join(' and ')} couldn\'t be added. Ask '
+            'You\'re in, but ${missing.join(' and ')} couldn\'t be added. Ask '
             'your director.',
           ),
           duration: const Duration(seconds: 6),

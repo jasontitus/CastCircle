@@ -80,6 +80,10 @@
 			</array>
 		</dict>
 	</array>
+	<!-- app_links delivers invite links. Left on, Flutter would also open each
+	     link as a page and replace whatever is on screen. -->
+	<key>FlutterDeepLinkingEnabled</key>
+	<false/>
 	<key>FirebaseCrashlyticsCollectionEnabled</key>
 	<true/>
 	<key>FirebasePerformanceCollectionEnabled</key>

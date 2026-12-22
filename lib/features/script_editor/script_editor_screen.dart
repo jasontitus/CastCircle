@@ -115,6 +115,7 @@ class _ScriptEditorScreenState extends ConsumerState<ScriptEditorScreen> {
     // list identity + the three filter knobs.
     final filteredLines = _memoFilteredLines(script);
     final lowOcrCount = _memoLowOcrCount(script);
+    final canEdit = ref.watch(canEditScriptProvider);
 
     return Scaffold(
       appBar: AppBar(
@@ -125,80 +126,84 @@ class _ScriptEditorScreenState extends ConsumerState<ScriptEditorScreen> {
           onPressed: () => context.pop(),
         ),
         actions: [
-          IconButton(
-            icon: const Icon(Icons.language),
-            tooltip: 'Edit on web',
-            onPressed: () {
-              final production = ref.read(currentProductionProvider);
-              final email = SupabaseService.instance.currentUser?.email ?? '';
-              final productionName = production?.title ?? script.title;
+          if (canEdit)
+            IconButton(
+              icon: const Icon(Icons.language),
+              tooltip: 'Edit on web',
+              onPressed: () {
+                final production = ref.read(currentProductionProvider);
+                final email = SupabaseService.instance.currentUser?.email ?? '';
+                final productionName = production?.title ?? script.title;
 
-              showDialog(
-                context: context,
-                builder: (ctx) => AlertDialog(
-                  icon: const Icon(Icons.desktop_windows, size: 40),
-                  title: const Text('Edit on a Big Screen'),
-                  content: Text(
-                    'Editing scripts is easier with a real keyboard and mouse. '
-                    'Share this link to open the web editor in any browser — '
-                    'your script syncs automatically via the cloud.'
-                    '${email.isNotEmpty ? '\n\nSign in as: $email' : ''}',
+                showDialog(
+                  context: context,
+                  builder: (ctx) => AlertDialog(
+                    icon: const Icon(Icons.desktop_windows, size: 40),
+                    title: const Text('Edit on a Big Screen'),
+                    content: Text(
+                      'Editing scripts is easier with a real keyboard and mouse. '
+                      'Share this link to open the web editor in any browser — '
+                      'your script syncs automatically via the cloud.'
+                      '${email.isNotEmpty ? '\n\nSign in as: $email' : ''}',
+                    ),
+                    actions: [
+                      TextButton(
+                        onPressed: () => Navigator.pop(ctx),
+                        child: const Text('Not Now'),
+                      ),
+                      FilledButton.icon(
+                        onPressed: () async {
+                          Navigator.pop(ctx);
+                          await Future.delayed(
+                            const Duration(milliseconds: 300),
+                          );
+                          final box = context.findRenderObject() as RenderBox?;
+                          final origin = box != null
+                              ? box.localToGlobal(Offset.zero) & box.size
+                              : null;
+                          final productionId = production?.id ?? '';
+                          final url = productionId.isNotEmpty
+                              ? 'https://castcircle-app.web.app?production=$productionId'
+                              : 'https://castcircle-app.web.app';
+                          final text =
+                              'Edit "$productionName" on the web:\n'
+                              '$url\n'
+                              '${email.isNotEmpty ? '\nSign in with: $email' : ''}';
+                          Share.share(
+                            text,
+                            subject: 'CastCircle: Edit $productionName',
+                            sharePositionOrigin: origin,
+                          );
+                        },
+                        icon: const Icon(Icons.share),
+                        label: const Text('Share Link'),
+                      ),
+                    ],
                   ),
-                  actions: [
-                    TextButton(
-                      onPressed: () => Navigator.pop(ctx),
-                      child: const Text('Not Now'),
-                    ),
-                    FilledButton.icon(
-                      onPressed: () async {
-                        Navigator.pop(ctx);
-                        await Future.delayed(const Duration(milliseconds: 300));
-                        final box = context.findRenderObject() as RenderBox?;
-                        final origin = box != null
-                            ? box.localToGlobal(Offset.zero) & box.size
-                            : null;
-                        final productionId = production?.id ?? '';
-                        final url = productionId.isNotEmpty
-                            ? 'https://castcircle-app.web.app?production=$productionId'
-                            : 'https://castcircle-app.web.app';
-                        final text =
-                            'Edit "$productionName" on the web:\n'
-                            '$url\n'
-                            '${email.isNotEmpty ? '\nSign in with: $email' : ''}';
-                        Share.share(
-                          text,
-                          subject: 'CastCircle: Edit $productionName',
-                          sharePositionOrigin: origin,
-                        );
-                      },
-                      icon: const Icon(Icons.share),
-                      label: const Text('Share Link'),
-                    ),
-                  ],
-                ),
-              );
-            },
-          ),
-          IconButton(
-            icon: const Icon(Icons.cloud_upload_outlined),
-            tooltip: 'Sync to cloud',
-            onPressed: () async {
-              String message;
-              try {
-                final result = await persistScript(ref);
-                message = scriptPersistOutcomeMessage(result.status);
-              } catch (_) {
-                message = 'Script could not be saved';
-              }
-              if (!context.mounted) return;
-              ScaffoldMessenger.of(context).showAutoToast(
-                SnackBar(
-                  content: Text(message),
-                  duration: const Duration(seconds: 2),
-                ),
-              );
-            },
-          ),
+                );
+              },
+            ),
+          if (canEdit)
+            IconButton(
+              icon: const Icon(Icons.cloud_upload_outlined),
+              tooltip: 'Sync to cloud',
+              onPressed: () async {
+                String message;
+                try {
+                  final result = await persistScript(ref);
+                  message = scriptPersistOutcomeMessage(result.status);
+                } catch (_) {
+                  message = 'Script could not be saved';
+                }
+                if (!context.mounted) return;
+                ScaffoldMessenger.of(context).showAutoToast(
+                  SnackBar(
+                    content: Text(message),
+                    duration: const Duration(seconds: 2),
+                  ),
+                );
+              },
+            ),
           IconButton(
             icon: Icon(
               _showDirections ? Icons.speaker_notes : Icons.speaker_notes_off,
@@ -209,16 +214,17 @@ class _ScriptEditorScreenState extends ConsumerState<ScriptEditorScreen> {
                 : 'Show stage directions',
             onPressed: () => setState(() => _showDirections = !_showDirections),
           ),
-          IconButton(
-            icon: Icon(
-              Icons.swap_vert,
-              color: _reorderMode
-                  ? Theme.of(context).colorScheme.primary
-                  : null,
+          if (canEdit)
+            IconButton(
+              icon: Icon(
+                Icons.swap_vert,
+                color: _reorderMode
+                    ? Theme.of(context).colorScheme.primary
+                    : null,
+              ),
+              tooltip: _reorderMode ? 'Done reordering' : 'Reorder lines',
+              onPressed: () => setState(() => _reorderMode = !_reorderMode),
             ),
-            tooltip: _reorderMode ? 'Done reordering' : 'Reorder lines',
-            onPressed: () => setState(() => _reorderMode = !_reorderMode),
-          ),
           PopupMenuButton<String>(
             icon: const Icon(Icons.more_vert),
             tooltip: 'More',
@@ -264,6 +270,7 @@ class _ScriptEditorScreenState extends ConsumerState<ScriptEditorScreen> {
       ),
       body: Column(
         children: [
+          if (!canEdit) const ScriptReadOnlyNotice(),
           // Character filter chips
           SizedBox(
             height: 56,
@@ -382,7 +389,7 @@ class _ScriptEditorScreenState extends ConsumerState<ScriptEditorScreen> {
             ),
           // Script lines (with optional detail panel on tablets)
           Expanded(
-            child: _useDetailPanel(context)
+            child: canEdit && _useDetailPanel(context)
                 ? Row(
                     children: [
                       // Line list (left side)
@@ -420,7 +427,7 @@ class _ScriptEditorScreenState extends ConsumerState<ScriptEditorScreen> {
                     script,
                     filteredLines,
                     charColors,
-                    onTap: (line) => _editLine(context, line),
+                    onTap: canEdit ? (line) => _editLine(context, line) : null,
                   ),
           ),
         ],
@@ -437,7 +444,7 @@ class _ScriptEditorScreenState extends ConsumerState<ScriptEditorScreen> {
     ParsedScript script,
     List<ScriptLine> lines,
     Map<String, Color> charColors, {
-    required ValueChanged<ScriptLine> onTap,
+    required ValueChanged<ScriptLine>? onTap,
   }) {
     const padding = EdgeInsets.symmetric(horizontal: 16);
     if (_reorderMode && _canReorder) {
@@ -495,6 +502,9 @@ class _ScriptEditorScreenState extends ConsumerState<ScriptEditorScreen> {
     );
   }
 
+  /// The sheet's own buttons have already saved, or are meant not to.
+  static const _closed = 'closed';
+
   /// The phone's version of the panel.
   void _editLine(BuildContext context, ScriptLine line) {
     var lineId = line.id;
@@ -502,7 +512,7 @@ class _ScriptEditorScreenState extends ConsumerState<ScriptEditorScreen> {
     final pdfPath = _existingPdfPath();
     final hasPage = pdfPath != null && line.sourcePage != null;
 
-    showModalBottomSheet<void>(
+    showModalBottomSheet<Object?>(
       context: context,
       isScrollControlled: true,
       useSafeArea: true,
@@ -514,21 +524,32 @@ class _ScriptEditorScreenState extends ConsumerState<ScriptEditorScreen> {
           ? BoxConstraints(maxHeight: MediaQuery.of(context).size.height * 0.92)
           : null,
       builder: (sheetContext) => StatefulBuilder(
-        builder: (sheetContext, setSheetState) => Padding(
-          padding: EdgeInsets.only(
-            bottom: MediaQuery.of(sheetContext).viewInsets.bottom,
-            left: 16,
-            right: 16,
-            top: 8,
-          ),
-          child: LineEditor(
-            key: ValueKey(lineId),
-            lineId: lineId,
-            controller: controller,
-            screenRef: ref,
-            pdfPath: pdfPath,
-            onShowLine: (id) => setSheetState(() => lineId = id),
-            onClose: () => Navigator.pop(sheetContext),
+        // Only Cancel drops what was typed. Tapping outside and Back save it
+        // like the tablet does, or stay open to say why it can't be saved.
+        builder: (sheetContext, setSheetState) => PopScope<Object?>(
+          canPop: false,
+          onPopInvokedWithResult: (didPop, result) {
+            if (result == _closed) return;
+            if (controller.commit() && !didPop) {
+              Navigator.pop(sheetContext, _closed);
+            }
+          },
+          child: Padding(
+            padding: EdgeInsets.only(
+              bottom: MediaQuery.of(sheetContext).viewInsets.bottom,
+              left: 16,
+              right: 16,
+              top: 8,
+            ),
+            child: LineEditor(
+              key: ValueKey(lineId),
+              lineId: lineId,
+              controller: controller,
+              screenRef: ref,
+              pdfPath: pdfPath,
+              onShowLine: (id) => setSheetState(() => lineId = id),
+              onClose: () => Navigator.pop(sheetContext, _closed),
+            ),
           ),
         ),
       ),
@@ -655,7 +676,7 @@ class _ScriptEditorScreenState extends ConsumerState<ScriptEditorScreen> {
     Map<String, Color> charColors, {
     Key? key,
     bool showDragHandle = false,
-    required ValueChanged<ScriptLine> onTap,
+    required ValueChanged<ScriptLine>? onTap,
   }) {
     final selected = _useDetailPanel(context) && _selectedLineId == line.id;
     final card = _buildLineContent(
@@ -676,7 +697,7 @@ class _ScriptEditorScreenState extends ConsumerState<ScriptEditorScreen> {
         borderRadius: BorderRadius.circular(8),
         child: MergeSemantics(
           child: InkWell(
-            onTap: () => onTap(line),
+            onTap: onTap == null ? null : () => onTap(line),
             borderRadius: BorderRadius.circular(8),
             child: card,
           ),

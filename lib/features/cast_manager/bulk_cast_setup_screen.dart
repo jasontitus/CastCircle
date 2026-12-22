@@ -58,8 +58,24 @@ class _BulkCastSetupScreenState extends ConsumerState<BulkCastSetupScreen> {
     );
   }
 
-  int get _filledCount =>
-      _nameControllers.values.where((c) => c.text.trim().isNotEmpty).length;
+  /// Characters without a primary actor. A name saved earlier belongs to a
+  /// character that has left this list, so it is not saved again.
+  List<ScriptCharacter> get _openCharacters {
+    final taken = {
+      for (final m in ref.read(castMembersProvider))
+        if (m.role == CastRole.primary) m.characterName,
+    };
+    return [
+      for (final char
+          in ref.read(currentScriptProvider)?.characters ??
+              const <ScriptCharacter>[])
+        if (!taken.contains(char.name)) char,
+    ];
+  }
+
+  int get _filledCount => _openCharacters
+      .where((c) => _nameFor(c.name).text.trim().isNotEmpty)
+      .length;
 
   /// Rebuild scope for keystrokes: only the summary bar and Save buttons
   /// depend on the name texts, so typing bumps this notifier instead of
@@ -70,7 +86,7 @@ class _BulkCastSetupScreenState extends ConsumerState<BulkCastSetupScreen> {
   @override
   Widget build(BuildContext context) {
     final script = ref.watch(currentScriptProvider);
-    final castMembers = ref.watch(castMembersProvider);
+    ref.watch(castMembersProvider);
     if (script == null) {
       return Scaffold(
         appBar: AppBar(title: const Text('Set Up Cast')),
@@ -78,12 +94,7 @@ class _BulkCastSetupScreenState extends ConsumerState<BulkCastSetupScreen> {
       );
     }
 
-    // Show only characters that don't already have a primary actor
-    final unassigned = script.characters.where((char) {
-      return !castMembers.any(
-        (m) => m.characterName == char.name && m.role == CastRole.primary,
-      );
-    }).toList();
+    final unassigned = _openCharacters;
 
     return Scaffold(
       appBar: AppBar(
@@ -272,22 +283,22 @@ class _BulkCastSetupScreenState extends ConsumerState<BulkCastSetupScreen> {
   /// These survive restarts and retry automatically after connectivity.
   final List<String> _failedCloudInvites = [];
 
-  Future<void> _saveCastAssignments() async {
+  Future<List<CastMemberModel>> _saveCastAssignments() async {
     final production = ref.read(currentProductionProvider);
-    if (production == null) return;
+    if (production == null) return const [];
     final notifier = ref.read(castMembersProvider.notifier);
     _failedCloudInvites.clear();
 
     final localMembers = <CastMemberModel>[];
-    for (final entry in _nameControllers.entries) {
-      final name = entry.value.text.trim();
+    for (final char in _openCharacters) {
+      final name = _nameFor(char.name).text.trim();
       if (name.isEmpty) continue;
-      final contact = _contactFor(entry.key).text.trim();
+      final contact = _contactFor(char.name).text.trim();
       localMembers.add(
         CastMemberModel(
           id: const Uuid().v4(),
           productionId: production.id,
-          characterName: entry.key,
+          characterName: char.name,
           displayName: name,
           contactInfo: contact.isEmpty ? null : contact,
           role: CastRole.primary,
@@ -301,7 +312,7 @@ class _BulkCastSetupScreenState extends ConsumerState<BulkCastSetupScreen> {
       for (final member in localMembers) {
         await notifier.save(member);
       }
-      return;
+      return localMembers;
     }
 
     // One transaction persists local members and stable-id retry owners. The
@@ -312,6 +323,7 @@ class _BulkCastSetupScreenState extends ConsumerState<BulkCastSetupScreen> {
     _failedCloudInvites.addAll(
       pending.map((invitation) => invitation.characterName),
     );
+    return localMembers;
   }
 
   Future<void> _saveAndShowInvites() async {
@@ -328,7 +340,7 @@ class _BulkCastSetupScreenState extends ConsumerState<BulkCastSetupScreen> {
 
     setState(() => _saving = true);
     try {
-      await _saveCastAssignments();
+      final actors = await _saveCastAssignments();
       if (!mounted) return;
       final production = ref.read(currentProductionProvider);
       if (production != null && isOnThisDeviceOnly(production)) {
@@ -337,6 +349,21 @@ class _BulkCastSetupScreenState extends ConsumerState<BulkCastSetupScreen> {
             content: Text(
               'Your cast is saved. To invite them, share this production '
               'from Cast & Roles.',
+            ),
+            duration: Duration(seconds: 6),
+          ),
+        );
+        return;
+      }
+      if (ref
+          .read(productionCloudCreationProvider)
+          .containsKey(production?.id)) {
+        // Until the server knows the production, its code opens nothing.
+        ScaffoldMessenger.of(context).showAutoToast(
+          const SnackBar(
+            content: Text(
+              'Your cast is saved. This production isn\'t online yet. Once it '
+              'is, invite them from Cast & Roles.',
             ),
             duration: Duration(seconds: 6),
           ),
@@ -359,7 +386,7 @@ class _BulkCastSetupScreenState extends ConsumerState<BulkCastSetupScreen> {
           context,
         ).showAutoToast(const SnackBar(content: Text('Your cast is saved')));
       }
-      _showInviteLinksSheet();
+      _showInviteLinksSheet(actors);
     } catch (_, stack) {
       if (!mounted) return;
       DebugLogService.instance.logError(
@@ -376,7 +403,7 @@ class _BulkCastSetupScreenState extends ConsumerState<BulkCastSetupScreen> {
     }
   }
 
-  void _showInviteLinksSheet() {
+  void _showInviteLinksSheet(List<CastMemberModel> actors) {
     final production = ref.read(currentProductionProvider);
     final joinCode = production?.joinCode ?? '';
     final title = production?.title ?? 'a production';
@@ -393,15 +420,6 @@ class _BulkCastSetupScreenState extends ConsumerState<BulkCastSetupScreen> {
         ),
       );
       return;
-    }
-
-    // Collect actors that were filled in
-    final actors = <MapEntry<String, String>>[];
-    for (final entry in _nameControllers.entries) {
-      final name = entry.value.text.trim();
-      if (name.isNotEmpty) {
-        actors.add(MapEntry(entry.key, name));
-      }
     }
 
     if (actors.isEmpty) return;
@@ -451,8 +469,8 @@ class _BulkCastSetupScreenState extends ConsumerState<BulkCastSetupScreen> {
                 controller: scrollController,
                 itemCount: actors.length,
                 itemBuilder: (context, index) {
-                  final charName = actors[index].key;
-                  final actorName = actors[index].value;
+                  final charName = actors[index].characterName;
+                  final actorName = actors[index].displayName;
                   final text = inviteText(
                     productionTitle: title,
                     joinCode: joinCode,
