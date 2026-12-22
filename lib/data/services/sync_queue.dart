@@ -665,7 +665,13 @@ class SyncQueue {
     });
   }
 
-  @visibleForTesting
+  /// Drop any queued or running upload of this line, because its take was
+  /// deleted. Safe to call when nothing is queued.
+  Future<void> cancel(String productionId, String lineId) async {
+    throw UnimplementedError();
+  }
+
+  /// Retry everything now, including jobs that had given up.
   Future<void> retryNow() {
     _retryTimer?.cancel();
     _retryTimer = null;

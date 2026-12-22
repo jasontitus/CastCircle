@@ -125,6 +125,26 @@ class SupabaseService {
 
   Future<void> signOut() => _client.auth.signOut();
 
+  /// Where the emailed reset link lands. Hosted by the web editor, and must be
+  /// listed under Authentication > URL Configuration in the Supabase project.
+  static const passwordResetUrl =
+      'https://castcircle-app.web.app/?reset-password=1';
+
+  /// Email a password reset link. Succeeds whether or not the account exists.
+  Future<void> sendPasswordReset(String email) => _client.auth
+      .resetPasswordForEmail(email, redirectTo: passwordResetUrl);
+
+  /// Productions that deleting this account would delete for the whole cast.
+  Future<List<AccountDeletionImpact>> fetchAccountDeletionImpact() async {
+    throw UnimplementedError();
+  }
+
+  /// Permanently delete the signed-in account, its recordings and memberships,
+  /// and every production it organizes.
+  Future<void> deleteAccount() async {
+    throw UnimplementedError();
+  }
+
   // ── Productions ───────────────────────────────────────
 
   Future<List<Map<String, dynamic>>> fetchMyProductions() async {
@@ -918,4 +938,19 @@ class SupabaseService {
   Future<void> unsubscribe(RealtimeChannel channel) {
     return _client.removeChannel(channel);
   }
+}
+
+/// One production that disappears for its whole cast with the account.
+class AccountDeletionImpact {
+  const AccountDeletionImpact({
+    required this.productionId,
+    required this.title,
+    required this.castCount,
+  });
+
+  final String productionId;
+  final String title;
+
+  /// Other people who have joined it.
+  final int castCount;
 }

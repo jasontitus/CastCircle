@@ -361,6 +361,28 @@ final currentProductionProvider = StateProvider<Production?>((ref) => null);
 /// Parsed script for the current production.
 final currentScriptProvider = StateProvider<ParsedScript?>((ref) => null);
 
+/// Make [production] current with [script], or with no script. The only safe
+/// way to switch: setting the production alone leaves the previous
+/// production's script on screen, and an edit would then save it here.
+void setCurrentProduction(
+  WidgetRef ref,
+  Production? production, {
+  ParsedScript? script,
+}) {
+  ref.read(currentScriptProvider.notifier).state = script;
+  ref.read(currentProductionProvider.notifier).state = production;
+}
+
+/// Turn a production made while signed out into a shared one owned by the
+/// signed-in user. The cloud copy and its script follow from durable queues.
+/// Returns the updated production.
+Future<Production> shareLocalProduction(
+  WidgetRef ref,
+  Production production,
+) async {
+  throw UnimplementedError();
+}
+
 /// Script import service.
 final scriptImportServiceProvider = Provider<ScriptImportService>((ref) {
   return ScriptImportService();
