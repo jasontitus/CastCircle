@@ -59,6 +59,8 @@ select claim_recording_cleanup(t.p1(), t.a())->0->>'id' as pending \gset
 select t.eq('not removed yet', complete_recording_cleanup(:'pending'), false);
 -- After leaving, people can still remove what they queued.
 delete from cast_members where user_id = t.a() and production_id = t.p1();
+select t.eq('only their own files are left to see', (select array_agg(distinct owner_id) from storage.objects), array[t.a()::text]);
+select t.eq('also one that is not queued', (select count(*) from storage.objects where name = t.object(t.p1(), 1, 'newer')), 1::bigint);
 select t.eq('cleanup after leaving', t.clean(claim_recording_cleanup(t.p1(), t.a())), 1);
 -- Deleting your own take, as the app and web editor do it.
 select t.sign_in(t.b());
@@ -78,3 +80,25 @@ select t.sign_in(t.d());
 select t.eq('production deleted', delete_production(t.p1())->>'deleted', 'true');
 select t.ok('castmates'' files removed too', t.clean(claim_recording_cleanup(t.p1(), t.d())) >= 1);
 select t.eq('nothing left', t.objects(t.p1() || '%'), 0::bigint);
+-- The reply was lost, or another device deleted it: say "gone", not nothing.
+select t.eq('deleting again', delete_production(t.p1())::jsonb, '{"deleted":false}');
+select t.eq('never existed', delete_production(t.x())::jsonb, '{"deleted":false}');
+select t.sign_in(t.b());
+select t.fails('not mine', $$select delete_production(t.p2())$$, 'P0001', 'Only the production organizer%');
+
+-- A long-running production with 10,000 takes.
+select t.admin();
+set session_replication_role = replica;
+insert into script_lines(id, production_id, order_index) select t.line(t.p2(), n), t.p2(), n - 1 from generate_series(7, 5000) n;
+insert into recordings(production_id, line_id, user_id, audio_url, object_name)
+  select t.p2(), t.line(t.p2(), n)::text, who, 'u', t.object(t.p2(), n, who::text) from generate_series(1, 5000) n, unnest(array[t.a(), t.b()]) who;
+insert into storage.objects(bucket_id, name, owner_id) select 'recordings', object_name, user_id::text from recordings where production_id = t.p2();
+set session_replication_role = origin;
+analyze;
+select t.sign_in(t.d());
+set statement_timeout = '3s';
+select t.eq('deleted in time', delete_production(t.p2())->>'deleted', 'true');
+reset statement_timeout;
+select t.admin();
+select t.eq('every file queued with its line', (select count(*) from recording_object_cleanup
+  where production_id = t.p2() and object_name like '%/' || line_id || '/%'), 10000::bigint);

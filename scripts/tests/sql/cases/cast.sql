@@ -66,6 +66,9 @@ select t.eq('actor rows fold', t.parts(t.a(), t.p1()), 'HAMLET/actor');
 update cast_members set character_name = 'YORICK' where user_id = t.d() and role = 'organizer' and production_id = t.p1();
 update cast_members set character_name = 'YORICK' where user_id = t.d() and character_name = 'OSRIC';
 select t.eq('the organizer role survives folding', t.parts(t.d(), t.p1()), 'YORICK/organizer');
+select create_cast_invitation('cccccccc-0000-4000-8000-000000000014', t.p1(), 'YORICK', '', null, 'actor');
+select claim_cast_invitation('cccccccc-0000-4000-8000-000000000014', 'ABCDEF');
+select t.eq('and claiming the same part', t.parts(t.d(), t.p1()), 'YORICK/organizer');
 
 -- Members still cannot promote themselves or take over a row.
 select t.sign_in(t.a());

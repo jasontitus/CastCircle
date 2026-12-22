@@ -64,6 +64,23 @@ hold 't.d()' "select replace_script(t.p1(), jsonb_set(t.lines(t.p1(), 6), '{0,li
 as 't.d()' "select t.fails('device B', \$\$select replace_script(t.p1(), t.lines(t.p1(), 6), '[]', '$base')\$\$, 'CC001')"
 finish 'device A'
 
+# Two productions save the same new line id at once: neither changes the other.
+as 't.b()' "select create_production('44444444-4444-4444-8444-444444444444', 'Other', 'OTHERS')"
+as 't.b()' "select replace_script('44444444-4444-4444-8444-444444444444', '[]', '[]')"
+hold 't.d()' "select replace_script(t.p2(), t.lines(t.p2(), 6) || t.edit(t.p1(), 9, jsonb_build_object('production_id', t.p2(), 'order_index', 6)), t.scenes(t.p2(), 6))" 1
+as 't.b()' "select t.fails('same id', \$\$select replace_script('44444444-4444-4444-8444-444444444444', jsonb_build_array(
+  t.edit(t.p1(), 9, '{\"production_id\":\"44444444-4444-4444-8444-444444444444\",\"order_index\":6,\"line_text\":\"other\"}')), '[]')\$\$, 'CC004')"
+finish 'first production'
+sql -d race -c "select t.eq('line kept', (select line_text from script_lines where id = t.line(t.p1(), 9)), 'line 9')" >/dev/null
+# The same for a scene, sent with a list of changes.
+as 't.d()' "select replace_script(t.p2(), t.lines(t.p2(), 6), '[]')"
+hold 't.d()' "select replace_script(t.p2(), t.lines(t.p2(), 6), t.scenes(t.p2(), 6))" 1
+as 't.b()' "select t.fails('same scene id', \$\$select save_script_changes('44444444-4444-4444-8444-444444444444',
+  t.revision('44444444-4444-4444-8444-444444444444'), '[]', '{}', jsonb_build_array((t.scenes(t.p2(), 6)->0)
+    || '{\"production_id\":\"44444444-4444-4444-8444-444444444444\",\"scene_name\":\"other\"}'), 0)\$\$, 'CC004')"
+finish 'first production, scenes'
+sql -d race -c "select t.eq('scene kept', (select scene_name from script_scenes where id = t.scene(t.p2(), 1)), 'SCENE 1')" >/dev/null
+
 # The same person claims and joins the same part from two devices.
 hold 't.b()' "select join_production(t.p1()::text, 'ABCDEF', 'GHOST', 'Raj')" 1
 as 't.b()' "select t.eq('claim', claim_cast_invitation('cccccccc-0000-4000-8000-000000000002', 'ABCDEF'), 'claimed')"
