@@ -13,6 +13,23 @@
 
 begin;
 
+-- ── Accounts that still exist ───────────────────────────────
+-- A sign-in outlives its deleted account until it expires. Whatever does not
+-- depend on a membership or an own production has to ask for the account.
+create or replace function public.require_account()
+returns void
+language plpgsql
+security definer
+stable
+set search_path = public
+as $$
+begin
+  if not exists (select 1 from auth.users u where u.id = auth.uid()) then
+    raise exception 'This account no longer exists';
+  end if;
+end;
+$$;
+
 -- ── Script lock ─────────────────────────────────────────────
 -- Script writes take this exclusively and recording writes share it, so a take
 -- can never be added for a line that is being removed. It covers one
@@ -165,7 +182,22 @@ begin
 end;
 $$;
 
--- Ids are unique across productions. Call before writing and again afterwards:
+-- The ids of lines and scenes a production has removed. They stay its own, so
+-- that whoever undoes a cut can always save. Lines and scenes are told apart
+-- because an id is only unique among its own kind.
+create table if not exists public.removed_script_ids (
+  id uuid not null,
+  is_scene boolean not null,
+  production_id uuid not null
+    references public.productions(id) on delete cascade,
+  primary key (id, is_scene)
+);
+create index if not exists idx_removed_script_ids_production
+  on public.removed_script_ids (production_id);
+alter table public.removed_script_ids enable row level security;
+revoke all on table public.removed_script_ids from anon, authenticated;
+
+-- An id belongs to one production. Call before writing and again afterwards:
 -- another production may add a row with the same id in between.
 create or replace function public.check_script_ownership(
   p_production_id uuid,
@@ -190,6 +222,16 @@ begin
     join jsonb_array_elements(p_scenes) payload
       on (payload->>'id')::uuid = ss.id
     where ss.production_id <> p_production_id
+    union
+    select removed.id from public.removed_script_ids removed
+    join (
+      select (value->>'id')::uuid as id, false as is_scene
+      from jsonb_array_elements(p_lines)
+      union all
+      select (value->>'id')::uuid, true
+      from jsonb_array_elements(p_scenes)
+    ) payload using (id, is_scene)
+    where removed.production_id <> p_production_id
   ) elsewhere;
   if taken is not null then
     raise exception 'Script payload contains ids owned by another production'
@@ -345,9 +387,15 @@ begin
   select coalesce(array_agg((value->>'id')::uuid), '{}') into scene_ids
   from jsonb_array_elements(p_scenes);
 
-  delete from public.script_scenes ss
-  where ss.production_id = p_production_id
-    and ss.id <> all (scene_ids);
+  with removed as (
+    delete from public.script_scenes ss
+    where ss.production_id = p_production_id
+      and ss.id <> all (scene_ids)
+    returning ss.id
+  )
+  insert into public.removed_script_ids (id, is_scene, production_id)
+  select removed.id, true, p_production_id from removed
+  on conflict do nothing;
 
   -- Free the order values first, so any reordering avoids the unique key.
   update public.script_scenes ss
@@ -439,6 +487,9 @@ begin
 
   delete from public.script_lines sl
   where sl.production_id = p_production_id and sl.id = any (removed_ids);
+  insert into public.removed_script_ids (id, is_scene, production_id)
+  select removed.id, false, p_production_id from unnest(removed_ids) removed(id)
+  on conflict do nothing;
 
   -- When any order value moves, shift every current value out of the payload's
   -- nonnegative range so no reordering can hit the unique key halfway.
@@ -539,6 +590,9 @@ begin
     p_production_id, removed_ids, p_remove_recorded, caller);
   delete from public.script_lines sl
   where sl.production_id = p_production_id and sl.id = any (removed_ids);
+  insert into public.removed_script_ids (id, is_scene, production_id)
+  select removed.id, false, p_production_id from unnest(removed_ids) removed(id)
+  on conflict do nothing;
 
   -- Only rows whose position moves need to step aside.
   update public.script_lines sl
@@ -666,6 +720,89 @@ as $$
     'castcircle.member:' || p_production_id::text || p_user_id::text, 0));
 $$;
 
+-- These two are unchanged apart from require_account.
+create or replace function public.check_join_rate_limit()
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  recent integer;
+begin
+  if auth.uid() is null then
+    raise exception 'Sign in to look up a join code';
+  end if;
+  perform public.require_account();
+  -- Opportunistic cleanup keeps the table tiny.
+  delete from join_code_attempts
+    where user_id = auth.uid() and attempted_at < now() - interval '1 hour';
+  select count(*) into recent from join_code_attempts
+    where user_id = auth.uid() and attempted_at > now() - interval '5 minutes';
+  if recent >= 20 then
+    raise exception 'Too many join-code attempts — try again in a few minutes';
+  end if;
+  insert into join_code_attempts (user_id) values (auth.uid());
+end;
+$$;
+
+create or replace function public.fetch_cast_for_join(prod_id text, code text)
+returns json
+language plpgsql
+security definer
+stable
+set search_path = public
+as $$
+declare
+  result json;
+  production_uuid uuid := prod_id::uuid;
+  has_member_access boolean;
+begin
+  if auth.uid() is null then
+    raise exception 'Sign in to fetch a production roster';
+  end if;
+  perform public.require_account();
+  has_member_access :=
+    public.is_production_member(production_uuid, auth.uid())
+    or public.is_production_organizer(production_uuid, auth.uid());
+  if not has_member_access and not exists (
+    select 1 from public.productions p
+    where p.id = production_uuid and p.join_code = upper(code)
+  ) then
+    raise exception 'Invalid join code for this production';
+  end if;
+
+  if has_member_access then
+    select coalesce(json_agg(json_build_object(
+      'id', cm.id,
+      'production_id', cm.production_id,
+      'character_name', cm.character_name,
+      'display_name', cm.display_name,
+      'role', cm.role,
+      'user_id', cm.user_id,
+      'contact_info', cm.contact_info,
+      'invited_at', cm.invited_at,
+      'joined_at', cm.joined_at,
+      'is_claimed', cm.user_id is not null
+    ) order by cm.created_at, cm.id), '[]'::json)
+    into result
+    from public.cast_members cm
+    where cm.production_id = production_uuid;
+  else
+    select coalesce(json_agg(json_build_object(
+      'id', cm.id,
+      'character_name', cm.character_name,
+      'role', cm.role,
+      'is_claimed', cm.user_id is not null
+    ) order by cm.created_at, cm.id), '[]'::json)
+    into result
+    from public.cast_members cm
+    where cm.production_id = production_uuid;
+  end if;
+  return result;
+end;
+$$;
+
 create or replace function public.join_production(
   prod_id text,
   code text,
@@ -687,6 +824,7 @@ begin
   if caller is null then
     raise exception 'Sign in to join a production';
   end if;
+  perform public.require_account();
   if not exists (
     select 1 from public.productions p
     where p.id = production_uuid and p.join_code = upper(code)
@@ -745,6 +883,7 @@ begin
   if caller is null then
     raise exception 'Sign in to claim an invitation';
   end if;
+  perform public.require_account();
 
   select cm.* into invitation
   from public.cast_members cm
@@ -868,11 +1007,13 @@ as $$
 declare
   caller uuid := auth.uid();
   production_uuid uuid := coalesce(p_id, gen_random_uuid());
+  new_code text := upper(p_join_code);
   production_row public.productions%rowtype;
 begin
   if caller is null then
     raise exception 'Sign in to create a production';
   end if;
+  perform public.require_account();
   if nullif(btrim(p_title), '') is null or nullif(btrim(p_join_code), '') is null then
     raise exception 'Production title and join code are required';
   end if;
@@ -881,20 +1022,25 @@ begin
     select 1 from public.productions p where p.id = production_uuid
   ) then
     perform public.check_join_rate_limit();
+    -- A code that is taken is replaced; clients read theirs from the reply.
+    while exists (
+      select 1 from public.productions p where p.join_code = new_code
+    ) loop
+      new_code := public.generate_join_code();
+    end loop;
   end if;
 
   insert into public.productions
     (id, title, organizer_id, status, join_code)
   values
-    (production_uuid, p_title, caller, 'draft', upper(p_join_code))
+    (production_uuid, p_title, caller, 'draft', new_code)
   on conflict (id) do nothing;
 
   select p.* into production_row
   from public.productions p
   where p.id = production_uuid;
   if production_row.organizer_id is distinct from caller
-     or production_row.title is distinct from p_title
-     or production_row.join_code is distinct from upper(p_join_code) then
+     or production_row.title is distinct from p_title then
     raise exception 'Production id is already in use with different values';
   end if;
 
@@ -1412,6 +1558,7 @@ begin
     where n.nspname = 'public'
       and p.proname in (
         'check_join_rate_limit',  -- only called by the join-code lookup
+        'require_account',
         'lock_production_script',
         'lock_cast_membership',
         'recording_object_name_from_url',
@@ -1424,6 +1571,7 @@ begin
         'add_production_organizer',
         'replace_script',
         'save_script_changes',
+        'fetch_cast_for_join',
         'join_production',
         'claim_cast_invitation',
         'create_cast_invitation',
@@ -1447,6 +1595,8 @@ grant execute on function public.replace_script(uuid, jsonb, jsonb, uuid, uuid[]
 grant execute on function public.save_script_changes(
   uuid, uuid, jsonb, uuid[], jsonb, integer, uuid[]
 ) to authenticated;
+grant execute on function public.fetch_cast_for_join(text, text)
+  to authenticated;
 grant execute on function public.join_production(text, text, text, text)
   to authenticated;
 grant execute on function public.claim_cast_invitation(text, text)

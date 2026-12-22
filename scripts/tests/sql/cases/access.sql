@@ -101,6 +101,11 @@ select t.fails('choosing a code', $$insert into productions(title, organizer_id,
 select t.fails('changing a code', $$update productions set join_code = 'NEWNEW' where id = t.p1()$$, '42501');
 select t.fails('changing the revision', $$update productions set script_revision = null where id = t.p1()$$, '42501');
 select t.fails('for someone else', $$insert into productions(title, organizer_id, status) values ('x', t.a(), 'draft')$$, '42501');
+-- A code that is taken is replaced, and a retry gets the same answer.
+select create_production('77777777-7777-4777-8777-777777777777', 'Same code', 'ABCDEF')::jsonb as created \gset
+select t.ok('another code', :'created'::jsonb->>'join_code' ~ '^[A-Z2-9]{6}$' and :'created'::jsonb->>'join_code' <> 'ABCDEF');
+select t.eq('retry', create_production('77777777-7777-4777-8777-777777777777', 'Same code', 'ABCDEF')::jsonb, :'created'::jsonb);
+select t.fails('other title', $$select create_production('77777777-7777-4777-8777-777777777777', 'Else', 'ABCDEF')$$, 'P0001', '%different values%');
 -- New productions and code lookups share one limit; retrying an existing one is free.
 select t.sign_in(t.b());
 select create_production(t.scene(t.p1(), n), 'Play ' || n, 'RAJ' || n) from generate_series(1, 20) n;

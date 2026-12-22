@@ -45,6 +45,21 @@ select t.eq('nothing left to do', prepare_account_deletion(), '[]'::jsonb);
 select t.eq('deleted', delete_account(), true);
 select t.eq('repeat after a lost reply', delete_account(), true);
 select t.eq('prepare after deletion', prepare_account_deletion(), '[]'::jsonb);
+-- A deleted account's sign-in works until it expires. It gets one answer.
+select t.fails('after deletion: ' || call, 'select ' || call, 'P0001', 'This account no longer exists') from unnest(array[
+  $$create_production(null, 'x', 'ABCDEF')$$, $$create_production(null, 'x', 'NOBODY')$$, $$create_production(t.p1(), 'Hamlet', 'ABCDEF')$$,
+  $$lookup_production_by_join_code('ABCDEF')$$, $$lookup_production_by_join_code('NOBODY')$$,
+  $$fetch_cast_for_join(t.p1()::text, 'ABCDEF')$$, $$fetch_cast_for_join(t.p1()::text, 'NOBODY')$$,
+  $$join_production(t.p1()::text, 'ABCDEF')$$, $$join_production(t.p1()::text, 'NOBODY')$$,
+  $$claim_cast_invitation('cccccccc-0000-4000-8000-000000000003', 'ABCDEF')$$, $$claim_cast_invitation('cccccccc-0000-4000-8000-000000000003', 'NOBODY')$$]) call;
+select t.fails('after deletion: organizer calls', $$select create_cast_invitation(null, t.p1(), 'X', '', null, 'actor')$$, 'P0001', 'Only the production organizer%');
+select t.fails('after deletion: organizer calls', $$select replace_script(t.p1(), '[]', '[]')$$, 'P0001', 'Only the production organizer%');
+select t.fails('after deletion: takes', $$select save_recording_metadata(t.p1(), t.line(t.p1(), 1)::text, t.a(), null, null, 'u', 'u', 1, now())$$, 'P0001', 'Users may save only%');
+select t.fails('after deletion: uploads', $$select t.upload(t.object(t.p1(), 1, 'ghost'))$$, '42501');
+select t.fails('after deletion: a production', $$insert into productions(title, organizer_id, status) values ('x', t.a(), 'draft')$$, '23503');
+select t.fails('after deletion: a report', $$insert into debug_reports(user_id, content) values (t.a(), 'x')$$, '23503');
+select t.eq('after deletion: nothing to read', (select count(*) from productions) + (select count(*) from script_lines)
+  + (select count(*) from cast_members) + (select count(*) from recordings) + (select count(*) from storage.objects), 0::bigint);
 
 select t.admin();
 select t.eq('sign-in and profile gone', (select count(*) from auth.users u full join profiles p on p.id = u.id where coalesce(u.id, p.id) = t.a()), 0::bigint);

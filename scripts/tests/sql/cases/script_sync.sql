@@ -121,6 +121,36 @@ select t.script(t.p1()) as other \gset
 select save_script_changes(t.p2(), t.revision(t.p2()), '[]', array[t.line(t.p1(), 2)], t.scenes(t.p2(), 6), 6);
 select t.eq('other production untouched', t.script(t.p1()), :'other');
 
+-- ── A cut line stays the production's own, so it can always be put back ──
+select create_production('66666666-6666-4666-8666-666666666666', 'Third', 'THIRDS');
+select replace_script(t.p2(), t.lines(t.p2(), 6), t.scenes(t.p2(), 6));
+select save_script_changes(t.p2(), t.revision(t.p2()), '[]', array[t.line(t.p2(), 6)], t.scenes(t.p2(), 6) - 1, 5);
+select replace_script(t.p2(), t.lines(t.p2(), 3), t.scenes(t.p2(), 6) - 1);
+select t.admin();
+create function t.elsewhere(lines jsonb, scenes jsonb) returns text language sql as $$
+  select format('select replace_script(%L, %L, %L)', p, (select coalesce(jsonb_agg(l || jsonb_build_object('production_id', p, 'order_index', n)), '[]') from jsonb_array_elements(lines) with ordinality x(l, n)),
+    (select coalesce(jsonb_agg(l || jsonb_build_object('production_id', p)), '[]') from jsonb_array_elements(scenes) l))
+  from (values ('66666666-6666-4666-8666-666666666666'::uuid)) v(p) $$;
+select t.sign_in(t.d());
+select t.eq('cut lines, named', t.fails('cut lines', t.elsewhere(t.lines(t.p2(), 6), '[]'), 'CC004')::jsonb,
+  (select jsonb_agg(t.line(t.p2(), n) order by n) from generate_series(1, 6) n));
+select t.fails('only the cut ones', t.elsewhere(jsonb_build_array(t.edit(t.p2(), n, '{}')), '[]'), 'CC004') from generate_series(4, 6) n;
+select t.fails('a cut scene', t.elsewhere('[]', t.scenes(t.p2(), 6) - 0), 'CC004');
+select t.eq('back in one save', replace_script(t.p2(), t.lines(t.p2(), 5), t.scenes(t.p2(), 6))->>'line_count', '5');
+select t.eq('and in a list of changes', save_script_changes(t.p2(), t.revision(t.p2()), jsonb_build_array(t.edit(t.p2(), 6, '{}')), '{}', t.scenes(t.p2(), 6), 6)->>'line_count', '6');
+select t.eq('cut and back again', replace_script(t.p2(), t.lines(t.p2(), 5), '[]')->>'line_count', '5');
+select t.eq('twice', replace_script(t.p2(), t.lines(t.p2(), 6), t.scenes(t.p2(), 6))->>'line_count', '6');
+-- Lines and scenes are told apart: an id of one kind says nothing about the other.
+do $$ begin
+  execute t.elsewhere(jsonb_build_array(t.edit(t.p2(), 1, jsonb_build_object('id', t.scene(t.p2(), 1)))), '[]');
+  execute t.elsewhere('[]', '[]');
+end $$;
+select t.eq('its scene still saves', replace_script(t.p2(), t.lines(t.p2(), 6), t.scenes(t.p2(), 6))->>'scene_count', '2');
+select t.fails('not readable', 'select * from removed_script_ids', '42501');
+select delete_production('66666666-6666-4666-8666-666666666666');
+select t.admin();
+select t.eq('forgotten with the production', (select count(*) from removed_script_ids where production_id = '66666666-6666-4666-8666-666666666666'), 0::bigint);
+
 -- F18
 select t.admin();
 select t.eq('realtime carries recordings only',
