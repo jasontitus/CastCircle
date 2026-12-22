@@ -160,7 +160,7 @@ void main() {
         );
 
         final uploadedUrls = <String, String>{};
-        service.onLocalUploaded = (lineId, url) async {
+        service.onLocalUploaded = (lineId, url, recordingId) async {
           uploadedUrls[lineId] = url;
         };
 
@@ -239,7 +239,7 @@ void main() {
         );
         var failStamp = true;
         var stampCalls = 0;
-        service.onLocalUploaded = (lineId, url) async {
+        service.onLocalUploaded = (lineId, url, recordingId) async {
           stampCalls++;
           if (failStamp) throw StateError('zero affected rows');
         };

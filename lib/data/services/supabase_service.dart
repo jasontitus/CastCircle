@@ -1,13 +1,16 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
+import 'package:uuid/uuid.dart';
 
 import 'debug_log_service.dart';
 import '../models/cast_member_model.dart';
+import '../models/script_sync_models.dart';
 
 /// Lightweight Supabase service for production management, auth, and recording sync.
 ///
@@ -88,6 +91,7 @@ class SupabaseService {
                 'Supabase init failed after timeout',
                 e,
               );
+              _completeInitialization(false);
             }),
       );
     } catch (e) {
@@ -102,6 +106,60 @@ class SupabaseService {
 
   void _completeInitialization(bool ok) {
     if (!_initializationResult.isCompleted) _initializationResult.complete(ok);
+  }
+
+  // ── Paged reads ───────────────────────────────────────
+
+  static const _pageSize = 500;
+
+  /// Read every row of [query]. The server cuts a response at its row limit
+  /// (1,000 by default) without an error, so ask for pages and check the total
+  /// it reports. [query] must have an order that is unique per row, and [key]
+  /// must return that row identity: a row seen twice means the data moved
+  /// between two pages.
+  Future<List<Map<String, dynamic>>> _fetchAll(
+    PostgrestTransformBuilder<PostgrestList> Function() query, {
+    required String what,
+    required String Function(Map<String, dynamic> row) key,
+  }) async {
+    final rows = <Map<String, dynamic>>[];
+    final seen = <String>{};
+    while (true) {
+      final page = await query()
+          .range(rows.length, rows.length + _pageSize - 1)
+          .count(CountOption.exact);
+      for (final row in page.data) {
+        if (!seen.add(key(row))) {
+          throw IncompleteReadException(what: what, got: rows.length);
+        }
+        rows.add(row);
+      }
+      if (rows.length == page.count) return rows;
+      // The server's own limit may be below the page size, so a short page is
+      // not the last one; only an empty page means there is no progress.
+      if (page.data.isEmpty || rows.length > page.count) {
+        throw IncompleteReadException(
+          what: what,
+          got: rows.length,
+          expected: page.count,
+        );
+      }
+    }
+  }
+
+  static bool _isMissingFunction(Object error) =>
+      error is PostgrestException && error.code == 'PGRST202';
+
+  final Set<String> _missingFunctions = {};
+
+  /// Remember that the server lacks [function], so later saves go straight to
+  /// the call it does have. Logged once.
+  void _noteMissingFunction(String function) {
+    if (!_missingFunctions.add(function)) return;
+    _dlog.log(
+      LogCategory.network,
+      'Server has no $function; using the older call',
+    );
   }
 
   // ── Auth ──────────────────────────────────────────────
@@ -131,18 +189,86 @@ class SupabaseService {
       'https://castcircle-app.web.app/?reset-password=1';
 
   /// Email a password reset link. Succeeds whether or not the account exists.
-  Future<void> sendPasswordReset(String email) => _client.auth
-      .resetPasswordForEmail(email, redirectTo: passwordResetUrl);
+  ///
+  /// The app signs in with PKCE, whose links only work in the app that asked
+  /// for them. This link opens a web page, so it has to carry the session
+  /// itself; a separate client asks for that kind.
+  Future<void> sendPasswordReset(String email) async {
+    if (!_initialized) throw Exception('Supabase is not initialized');
+    final auth = GoTrueClient(
+      url: _client.rest.url.replaceFirst(RegExp(r'/rest/v1/?$'), '/auth/v1'),
+      headers: _client.auth.headers,
+      autoRefreshToken: false,
+      flowType: AuthFlowType.implicit,
+    );
+    try {
+      await auth.resetPasswordForEmail(email, redirectTo: passwordResetUrl);
+    } finally {
+      auth.dispose();
+    }
+  }
 
   /// Productions that deleting this account would delete for the whole cast.
+  /// Throws [ServerTooOldException] when the server cannot delete accounts.
   Future<List<AccountDeletionImpact>> fetchAccountDeletionImpact() async {
-    throw UnimplementedError();
+    final result = await _accountRpc('account_deletion_impact');
+    if (result is! List) {
+      throw StateError('The account service returned an invalid response.');
+    }
+    return [
+      for (final row in result.cast<Map>())
+        AccountDeletionImpact(
+          productionId: row['production_id'] as String,
+          title: row['title'] as String? ?? 'Untitled',
+          castCount: (row['cast_count'] as num?)?.toInt() ?? 0,
+        ),
+    ];
   }
 
   /// Permanently delete the signed-in account, its recordings and memberships,
-  /// and every production it organizes.
+  /// and every production it organizes. The caller signs out locally after it
+  /// returns.
+  ///
+  /// Every step can be repeated: if this throws part-way, calling it again
+  /// continues where it stopped. Throws [ServerTooOldException] before
+  /// anything is deleted when the server cannot delete accounts.
   Future<void> deleteAccount() async {
-    throw UnimplementedError();
+    if (!isSignedIn) throw StateError('Not signed in');
+    Object? lastError;
+    for (var attempt = 0; attempt < 3; attempt++) {
+      final files = await _accountRpc('prepare_account_deletion');
+      if (files is! List) {
+        throw StateError('The account service returned an invalid response.');
+      }
+      for (final file in files.cast<Map>()) {
+        try {
+          await _removeClaimedObject(file);
+        } catch (error) {
+          // One stubborn file must not keep the others in Storage. The server
+          // refuses the last step while any is left.
+          lastError = error;
+        }
+      }
+      if (await _accountRpc('delete_account') == true) {
+        _dlog.log(LogCategory.network, 'Account deleted');
+        return;
+      }
+    }
+    _dlog.logError(
+      LogCategory.network,
+      'Account deletion is not finished; some recordings remain',
+      lastError,
+    );
+    throw const AccountDeletionIncompleteException();
+  }
+
+  Future<dynamic> _accountRpc(String function) async {
+    try {
+      return await _client.rpc(function);
+    } catch (error) {
+      if (_isMissingFunction(error)) throw ServerTooOldException(function);
+      rethrow;
+    }
   }
 
   // ── Productions ───────────────────────────────────────
@@ -157,9 +283,10 @@ class SupabaseService {
         .select('production_id')
         .eq('user_id', userId);
 
-    final productionIds = castRows
-        .map((r) => r['production_id'] as String)
-        .toList();
+    // One row per part: somebody playing two parts is listed twice.
+    final productionIds = {
+      for (final row in castRows) row['production_id'] as String,
+    }.toList();
 
     if (productionIds.isEmpty) return [];
 
@@ -488,10 +615,16 @@ class SupabaseService {
   Future<List<Map<String, dynamic>>> fetchRecordingProgress(
     String productionId,
   ) async {
-    return _client
-        .from('recordings')
-        .select('line_id, user_id')
-        .eq('production_id', productionId);
+    return _fetchAll(
+      () => _client
+          .from('recordings')
+          .select('line_id, user_id')
+          .eq('production_id', productionId)
+          .order('line_id', ascending: true)
+          .order('user_id', ascending: true),
+      what: 'recordings',
+      key: (row) => '${row['line_id']}/${row['user_id']}',
+    );
   }
 
   // ── Join Code Generation ───────────────────────────────
@@ -523,8 +656,16 @@ class SupabaseService {
     return value;
   }
 
+  /// Storage key for a new take. The character's name is left out: Storage
+  /// rejects accents, curly quotes and '#', and the line id already says whose
+  /// line it is. Access rules only look at the production segment.
+  static String _newObjectPath(String productionId, String lineId) =>
+      '$productionId/$recordingKeySegment/$lineId/${const Uuid().v4()}.m4a';
+
+  /// Second segment of new storage keys, where older ones have the character.
+  static const recordingKeySegment = 'lines';
+
   /// Upload a recorded line to Supabase Storage.
-  /// Path: recordings/{productionId}/{characterName}/{lineId}.m4a
   Future<String> uploadRecording({
     required String productionId,
     required String characterName,
@@ -536,10 +677,7 @@ class SupabaseService {
     // the owner-only/organizer DELETE policy. No storage UPDATE is needed.
     _requireUuid(productionId, 'productionId');
     _requireUuid(lineId, 'lineId');
-    final safeChar = characterName.replaceAll('/', '-');
-    final unique =
-        '${DateTime.now().millisecondsSinceEpoch}${Random().nextInt(1000)}';
-    final path = '$productionId/$safeChar/$lineId/$unique.m4a';
+    final path = _newObjectPath(productionId, lineId);
     final sizeKb = (audioFile.lengthSync() / 1024).toStringAsFixed(0);
     _dlog.log(
       LogCategory.network,
@@ -570,10 +708,7 @@ class SupabaseService {
   }) async {
     _requireUuid(productionId, 'productionId');
     _requireUuid(lineId, 'lineId');
-    final safeChar = characterName.replaceAll('/', '-');
-    final unique =
-        '${DateTime.now().millisecondsSinceEpoch}${Random().nextInt(1000)}';
-    final path = '$productionId/$safeChar/$lineId/$unique.m4a';
+    final path = _newObjectPath(productionId, lineId);
     await _client.storage
         .from('recordings')
         .uploadBinary(
@@ -615,20 +750,30 @@ class SupabaseService {
     }
   }
 
+  static final _objectUrl = RegExp(r'/recordings/(.+?\.m4a)(?:\?.*)?$');
+
   /// Extract the storage object key (everything after the `recordings/` bucket
-  /// segment, minus any query string) from a Supabase storage URL.
+  /// segment) from a Supabase storage URL. Older keys contain the character's
+  /// name, so a '?' may be part of the key ("WHO?"): only what follows the
+  /// file name is a query string.
   static String? _objectPathFromUrl(String url) {
-    const marker = '/recordings/';
-    final i = url.indexOf(marker);
-    if (i < 0) return null;
-    var path = url.substring(i + marker.length);
-    final q = path.indexOf('?');
-    if (q >= 0) path = path.substring(0, q);
-    return Uri.decodeFull(path);
+    final path = _objectUrl.firstMatch(url)?.group(1);
+    if (path == null) return null;
+    return path.split('/').map((segment) {
+      try {
+        return Uri.decodeComponent(segment);
+      } on ArgumentError {
+        return segment; // a literal '%', never encoded
+      }
+    }).join('/');
   }
 
-  /// List available recordings after retrying any durable object cleanup left
-  /// by an interrupted replacement or explicit delete.
+  @visibleForTesting
+  static String? objectPathFromUrl(String url) => _objectPathFromUrl(url);
+
+  /// List every recording, after retrying any durable object cleanup left by an
+  /// interrupted replacement or explicit delete. The list is complete or this
+  /// throws, so a caller may treat a missing row as a deleted take.
   Future<List<Map<String, dynamic>>> fetchRecordings(
     String productionId,
   ) async {
@@ -639,15 +784,25 @@ class SupabaseService {
         userId: userId,
       );
     }
-    return _client
-        .from('recordings')
-        .select('line_id, user_id, audio_url, duration_ms, recorded_at')
-        .eq('production_id', productionId);
+    return _fetchAll(
+      () => _client
+          .from('recordings')
+          .select('line_id, user_id, audio_url, duration_ms, recorded_at')
+          .eq('production_id', productionId)
+          .order('line_id', ascending: true)
+          .order('user_id', ascending: true),
+      what: 'recordings',
+      key: (row) => '${row['line_id']}/${row['user_id']}',
+    );
   }
 
   /// Atomically switch recording metadata and enqueue the superseded object,
   /// then drain the durable cleanup queue. A failed Storage request leaves its
   /// queue row intact, so retrying this method cannot lose the old object path.
+  ///
+  /// Pass [flushCleanup] false when saving several takes and drain once at the
+  /// end. Throws [RecordingSupersededException] when the cloud already has a
+  /// newer take of this line by the same person.
   Future<void> saveRecordingMetadata({
     required String productionId,
     required String lineId,
@@ -655,22 +810,12 @@ class SupabaseService {
     required String audioUrl,
     required int durationMs,
     DateTime? recordedAt,
+    bool flushCleanup = true,
   }) async {
     final objectName = _objectPathFromUrl(audioUrl);
     if (objectName == null) {
       throw ArgumentError('audioUrl does not identify a recordings object');
     }
-    final previous = await _client
-        .from('recordings')
-        .select('audio_url')
-        .eq('production_id', productionId)
-        .eq('line_id', lineId)
-        .eq('user_id', userId)
-        .maybeSingle();
-    final previousAudioUrl = previous?['audio_url'] as String?;
-    final previousObjectName = previousAudioUrl == null
-        ? null
-        : _objectPathFromUrl(previousAudioUrl);
     final result = await _client.rpc(
       'save_recording_metadata',
       params: {
@@ -679,21 +824,29 @@ class SupabaseService {
         'p_user_id': userId,
         'p_audio_url': audioUrl,
         'p_object_name': objectName,
-        'p_previous_audio_url': previousAudioUrl,
-        'p_previous_object_name': previousObjectName,
+        // The server finds the take being replaced itself.
+        'p_previous_audio_url': null,
+        'p_previous_object_name': null,
         'p_duration_ms': durationMs,
         'p_recorded_at': (recordedAt ?? DateTime.now())
             .toUtc()
             .toIso8601String(),
       },
     );
-    if (result is! Map || result['saved'] != true) {
+    final superseded =
+        result is Map &&
+        result['saved'] == false &&
+        result['superseded'] == true;
+    if (!superseded && (result is! Map || result['saved'] != true)) {
       throw StateError('The recording service returned an invalid response.');
     }
-    await _flushRecordingCleanupDeferred(
-      productionId: productionId,
-      userId: userId,
-    );
+    if (flushCleanup) {
+      await _flushRecordingCleanupDeferred(
+        productionId: productionId,
+        userId: userId,
+      );
+    }
+    if (superseded) throw const RecordingSupersededException();
     _dlog.log(LogCategory.network, 'Recording metadata saved');
   }
 
@@ -783,23 +936,46 @@ class SupabaseService {
         'The recording service returned an invalid cleanup response.',
       );
     }
+    // One file that cannot be deleted must not keep the ones after it. It
+    // stays claimed on the server and is handed out again next time.
+    (Object, StackTrace)? failure;
     for (final rawEntry in cleanup) {
-      if (rawEntry is! Map ||
-          rawEntry['id'] is! String ||
-          rawEntry['object_name'] is! String) {
-        throw StateError('The recording cleanup queue contains invalid data.');
-      }
-      await _client.storage.from('recordings').remove([
-        rawEntry['object_name'] as String,
-      ]);
-      final acknowledged = await _client.rpc(
-        'complete_recording_cleanup',
-        params: {'p_cleanup_id': rawEntry['id']},
-      );
-      if (acknowledged != true) {
-        throw StateError('Recording cleanup could not be acknowledged.');
+      try {
+        await _removeClaimedObject(rawEntry);
+      } catch (error, stack) {
+        failure ??= (error, stack);
       }
     }
+    if (failure != null) Error.throwWithStackTrace(failure.$1, failure.$2);
+  }
+
+  Future<void> _removeClaimedObject(Object? entry) async {
+    if (entry is! Map ||
+        entry['id'] is! String ||
+        entry['object_name'] is! String) {
+      throw StateError('The recording cleanup queue contains invalid data.');
+    }
+    await _client.storage.from('recordings').remove([
+      entry['object_name'] as String,
+    ]);
+    final acknowledged = await _client.rpc(
+      'complete_recording_cleanup',
+      params: {'p_cleanup_id': entry['id']},
+    );
+    if (acknowledged != true) {
+      throw StateError('Recording cleanup could not be acknowledged.');
+    }
+  }
+
+  /// Drain cleanup for [productionId] without failing the caller; whatever
+  /// remains is retried by a later sync.
+  Future<void> flushRecordingCleanupDeferred(String productionId) async {
+    final userId = currentUser?.id;
+    if (userId == null) return;
+    await _flushRecordingCleanupDeferred(
+      productionId: productionId,
+      userId: userId,
+    );
   }
 
   Future<void> _flushRecordingCleanupDeferred({
@@ -820,52 +996,213 @@ class SupabaseService {
 
   // ── Script Lines (cloud sync) ────────────────────────
 
-  /// Fetch script lines for a production from the cloud.
-  Future<List<Map<String, dynamic>>> fetchScriptLines(
+  /// Revision and line count of the shared script, or null when the production
+  /// is not visible to this account. A null revision means it was last shared
+  /// before the server kept count, so [lineCount] says nothing.
+  Future<({String? revision, int lineCount})?> fetchScriptHead(
     String productionId,
   ) async {
-    return _client
-        .from('script_lines')
-        .select()
-        .eq('production_id', productionId)
-        .order('order_index', ascending: true);
+    final row = await _client
+        .from('productions')
+        .select('script_revision, script_line_count')
+        .eq('id', productionId)
+        .maybeSingle();
+    if (row == null) return null;
+    return (
+      revision: row['script_revision'] as String?,
+      lineCount: row['script_line_count'] as int? ?? 0,
+    );
   }
 
-  /// Fetch cloud scene metadata (empty list for productions pushed before
-  /// scenes synced — the caller falls back to tag-derived scenes).
-  Future<List<Map<String, dynamic>>> fetchScriptScenes(
-    String productionId,
-  ) async {
-    return _client
-        .from('script_scenes')
-        .select()
-        .eq('production_id', productionId)
-        .order('sort_order', ascending: true);
+  /// Fetch the complete shared script: lines and scenes of one revision.
+  /// Throws [IncompleteReadException] rather than return part of it. Has no
+  /// lines when nothing was shared yet.
+  Future<CloudScript> fetchScript(String productionId) async {
+    Object? failure;
+    // Somebody may be saving while we read; the next attempt sees the result.
+    for (var attempt = 0; attempt < 3; attempt++) {
+      try {
+        final before = await fetchScriptHead(productionId);
+        final lines = await _fetchAll(
+          () => _client
+              .from('script_lines')
+              .select()
+              .eq('production_id', productionId)
+              .order('order_index', ascending: true),
+          what: 'script',
+          key: (row) => row['id'] as String,
+        );
+        final scenes = await _fetchAll(
+          () => _client
+              .from('script_scenes')
+              .select()
+              .eq('production_id', productionId)
+              .order('sort_order', ascending: true),
+          what: 'script',
+          key: (row) => row['id'] as String,
+        );
+        final after = await fetchScriptHead(productionId);
+        final countKnown = after?.revision != null;
+        if (before?.revision == after?.revision &&
+            (!countKnown || lines.length == after!.lineCount)) {
+          return CloudScript.fromRows(
+            revision: after?.revision,
+            lines: lines,
+            scenes: scenes,
+          );
+        }
+        failure = IncompleteReadException(
+          what: 'script',
+          got: lines.length,
+          expected: after?.lineCount,
+        );
+      } on IncompleteReadException catch (error) {
+        failure = error;
+      }
+    }
+    _dlog.logError(
+      LogCategory.network,
+      'Script read did not match the server count',
+      failure,
+    );
+    throw failure!;
   }
 
   /// Atomically replace lines and scene metadata through one transactional RPC.
   /// The server validates the complete payload before touching the known-good
   /// revision and returns the committed counts for contract verification.
+  ///
+  /// With [baseRevision], nothing is saved when the cloud moved on since:
+  /// throws [ScriptConflictException]. Throws [RecordedLinesException] when a
+  /// recorded line is missing from [lines] and not named in [removeRecorded].
   Future<String> saveScript({
     required String productionId,
     required List<Map<String, dynamic>> lines,
     required List<Map<String, dynamic>> scenes,
+    String? baseRevision,
+    List<String> removeRecorded = const [],
   }) async {
-    final result = await _client.rpc(
-      'replace_script',
-      params: {
+    final basic = {
+      'p_production_id': productionId,
+      'p_lines': lines,
+      'p_scenes': scenes,
+    };
+    final extended = baseRevision != null || removeRecorded.isNotEmpty;
+    if (extended && !_missingFunctions.contains('replace_script v2')) {
+      try {
+        return await _scriptRpc('replace_script', {
+          ...basic,
+          'p_base_revision': baseRevision,
+          'p_remove_recorded': removeRecorded,
+        }, lines.length, scenes.length);
+      } on PostgrestException catch (error) {
+        if (!_isMissingFunction(error)) rethrow;
+        _noteMissingFunction('replace_script v2');
+      }
+    }
+    if (baseRevision != null) {
+      // Older servers cannot compare revisions while saving. Comparing just
+      // before leaves a gap of one request instead of none at all.
+      final head = await fetchScriptHead(productionId);
+      if (head?.revision != baseRevision) throw const ScriptConflictException();
+    }
+    return _scriptRpc('replace_script', basic, lines.length, scenes.length);
+  }
+
+  /// Save only the lines that changed since [baseRevision]. [upserts] has every
+  /// line whose content or position differs. Throws [ServerTooOldException] or
+  /// [ScriptChangesRejectedException] when the whole script must be sent with
+  /// [saveScript] instead, and otherwise fails like [saveScript].
+  Future<String> saveScriptChanges({
+    required String productionId,
+    required String baseRevision,
+    required List<Map<String, dynamic>> upserts,
+    required List<String> deletedIds,
+    required List<Map<String, dynamic>> scenes,
+    required int lineCount,
+    List<String> removeRecorded = const [],
+  }) async {
+    const function = 'save_script_changes';
+    if (_missingFunctions.contains(function)) {
+      throw const ServerTooOldException(function);
+    }
+    try {
+      return await _scriptRpc(function, {
         'p_production_id': productionId,
-        'p_lines': lines,
+        'p_base_revision': baseRevision,
+        'p_upserts': upserts,
+        'p_deleted_ids': deletedIds,
         'p_scenes': scenes,
-      },
-    );
+        'p_line_count': lineCount,
+        'p_remove_recorded': removeRecorded,
+      }, lineCount, scenes.length);
+    } on PostgrestException catch (error) {
+      if (!_isMissingFunction(error)) rethrow;
+      _noteMissingFunction(function);
+      throw const ServerTooOldException(function);
+    }
+  }
+
+  /// Whether this server can delete recordings together with their line, as
+  /// far as earlier calls have shown.
+  bool get canRemoveRecordedLines =>
+      !_missingFunctions.contains('replace_script v2');
+
+  Future<String> _scriptRpc(
+    String function,
+    Map<String, dynamic> params,
+    int lineCount,
+    int sceneCount,
+  ) async {
+    final Object? result;
+    try {
+      result = await _client.rpc(function, params: params);
+    } on PostgrestException catch (error) {
+      switch (error.code) {
+        case 'CC001':
+          throw const ScriptConflictException();
+        case 'CC002':
+          throw RecordedLinesException(_recordedLines(error.details));
+        case 'CC003':
+          throw const ScriptChangesRejectedException();
+      }
+      // Servers from before the codes existed only have the message.
+      if (error.message == 'Recorded script lines cannot be removed') {
+        throw const RecordedLinesException([]);
+      }
+      rethrow;
+    }
     if (result is! Map ||
         result['revision'] is! String ||
-        result['line_count'] != lines.length ||
-        result['scene_count'] != scenes.length) {
+        result['line_count'] != lineCount ||
+        result['scene_count'] != sceneCount) {
       throw StateError('The script service returned an invalid commit result.');
     }
     return result['revision'] as String;
+  }
+
+  static List<RecordedLine> _recordedLines(Object? details) {
+    try {
+      final entries = details is String ? jsonDecode(details) : details;
+      return [
+        for (final entry in (entries as List).cast<Map>())
+          RecordedLine(
+            lineId: entry['line_id'] as String,
+            character: entry['character'] as String? ?? '',
+            text: entry['line_text'] as String? ?? '',
+            recordedBy:
+                (entry['recorded_by'] as List?)?.whereType<String>().toList() ??
+                const [],
+          ),
+      ];
+    } catch (error) {
+      DebugLogService.instance.logError(
+        LogCategory.network,
+        'Could not read which recorded lines block the script',
+        error,
+      );
+      return const [];
+    }
   }
 
   // ── Realtime ──────────────────────────────────────────
@@ -953,4 +1290,21 @@ class AccountDeletionImpact {
 
   /// Other people who have joined it.
   final int castCount;
+}
+
+/// The account still exists because some of its files could not be deleted.
+/// Trying again continues where it stopped.
+class AccountDeletionIncompleteException implements Exception {
+  const AccountDeletionIncompleteException();
+
+  @override
+  String toString() =>
+      'Your account could not be fully deleted yet. Check your connection and '
+      'try again.';
+}
+
+/// The cloud has a newer take of this line by the same person, so this one was
+/// not used. There is nothing left to upload.
+class RecordingSupersededException implements Exception {
+  const RecordingSupersededException();
 }
