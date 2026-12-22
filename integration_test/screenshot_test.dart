@@ -190,7 +190,7 @@ void main() {
     _context(tester).push('/rehearsal');
     await tester.pumpAndSettle(const Duration(seconds: 2));
     expect(
-      find.text('READ'),
+      find.text('LISTEN'),
       findsOneWidget,
       reason: 'readthrough screenshot must show readthrough mode',
     );
