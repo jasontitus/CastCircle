@@ -58,8 +58,14 @@ class PaddleOcrPlugin: NSObject {
   }
 
   private let channel: FlutterMethodChannel
+  private let registrar: FlutterPluginRegistrar
   private let inferenceQueue = DispatchQueue(label: "com.lineguide.paddle_ocr.inference",
                                              qos: .userInitiated)
+  // The models are only touched on inferenceQueue. They load with the first job
+  // and are given back after a minute without one: idle, they can keep
+  // around 300 MB, and most people import a script once.
+  private static let idleSeconds = 60.0
+  private var idleRelease: DispatchWorkItem?
   private var env: ORTEnv?
   private var detModel: ModelSession?
   private var recModel: ModelSession?
@@ -96,12 +102,10 @@ class PaddleOcrPlugin: NSObject {
   private let detStd: [Float] = [0.229, 0.224, 0.225]
 
   init(registrar: FlutterPluginRegistrar, messenger: FlutterBinaryMessenger) {
+    self.registrar = registrar
     channel = FlutterMethodChannel(name: "com.lineguide/paddle_ocr", binaryMessenger: messenger)
     super.init()
     channel.setMethodCallHandler(handle)
-    inferenceQueue.async { [weak self] in
-      self?.loadModels(registrar: registrar)
-    }
   }
 
   // MARK: - Model loading
@@ -132,7 +136,34 @@ class PaddleOcrPlugin: NSObject {
     return nil
   }
 
-  private func loadModels(registrar: FlutterPluginRegistrar) {
+  /// Run [job] on the inference queue with the models in memory. If they could
+  /// not be loaded, `ready` is false and the next job tries again.
+  private func enqueue(_ job: @escaping () -> Void) {
+    inferenceQueue.async {
+      self.idleRelease?.cancel()
+      self.idleRelease = nil
+      if !self.ready { self.loadModels() }
+      job()
+      // On the same serial queue, so it never runs in the middle of a
+      // document, and a job that starts first cancels it.
+      let release = DispatchWorkItem { [weak self] in self?.releaseModels() }
+      self.idleRelease = release
+      self.inferenceQueue.asyncAfter(deadline: .now() + Self.idleSeconds, execute: release)
+    }
+  }
+
+  /// Only on inferenceQueue.
+  private func releaseModels() {
+    idleRelease?.cancel()
+    idleRelease = nil
+    guard detModel != nil || recModel != nil else { return }
+    ready = false
+    detModel = nil
+    recModel = nil
+    NSLog("PaddleOCR: models released")
+  }
+
+  private func loadModels() {
     guard let detPath = assetPath(registrar, "assets/paddle_ocr/det.onnx"),
           let recPath = assetPath(registrar, "assets/paddle_ocr/rec.onnx"),
           let keysPath = assetPath(registrar, "assets/paddle_ocr/keys.txt") else {
@@ -142,7 +173,7 @@ class PaddleOcrPlugin: NSObject {
     }
     do {
       let t0 = Date()
-      let environment = try ORTEnv(loggingLevel: ORTLoggingLevel.warning)
+      let environment = try env ?? ORTEnv(loggingLevel: ORTLoggingLevel.warning)
       env = environment
       let opts = try ORTSessionOptions()
       // Thread config. Passing 0 through the onnxruntime-objc wrapper silently
@@ -196,7 +227,7 @@ class PaddleOcrPlugin: NSObject {
       guard let path = (call.arguments as? [String: Any])?["path"] as? String else {
         result(FlutterError(code: "INVALID_ARGS", message: "Missing 'path'", details: nil)); return
       }
-      inferenceQueue.async {
+      enqueue {
         guard self.ensureReady(result) else { return }
         guard let image = self.loadCGImage(path) else {
           self.finishError(result, code: "IMAGE_OPEN_FAILED", message: "Could not open image")
@@ -242,6 +273,10 @@ class PaddleOcrPlugin: NSObject {
         return
       }
       result(cancelOcrRequest(requestId))
+    case "releaseModels":
+      // Waits its turn behind a document that is being read.
+      inferenceQueue.async { self.releaseModels() }
+      result(nil)
     default:
       result(FlutterMethodNotImplemented)
     }
@@ -362,7 +397,7 @@ class PaddleOcrPlugin: NSObject {
 
   private func ocrPdf(path: String, scale: Double, requestId: String,
                       result: @escaping FlutterResult) {
-    inferenceQueue.async {
+    enqueue {
       guard self.ready else {
         self.finishOcrRequest(
           requestId,
@@ -444,7 +479,7 @@ class PaddleOcrPlugin: NSObject {
   /// rects — used by the page viewer to highlight where a flagged line's
   /// text sits on the scanned page.
   private func ocrPdfPage(path: String, pageNumber: Int, result: @escaping FlutterResult) {
-    inferenceQueue.async {
+    enqueue {
       guard self.ensureReady(result) else { return }
       guard let doc = PDFDocument(url: URL(fileURLWithPath: path)),
             pageNumber >= 1, pageNumber <= doc.pageCount,
