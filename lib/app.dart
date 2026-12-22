@@ -31,6 +31,7 @@ import 'features/rehearsal/rehearsal_screen.dart';
 import 'features/onboarding/model_setup_screen.dart';
 import 'features/onboarding/welcome_screen.dart';
 import 'features/settings/ai_models_screen.dart';
+import 'features/settings/delete_account_screen.dart';
 import 'features/settings/settings_screen.dart';
 import 'features/settings/kokoro_debug_screen.dart';
 import 'features/settings/debug_log_screen.dart';
@@ -72,6 +73,7 @@ const _screenNames = {
   '/rehearsal': 'Rehearsal',
   '/history': 'History',
   '/settings': 'Settings',
+  '/delete-account': 'Delete Account',
   '/ai-models': 'AI Models',
   '/setup-models': 'AI Setup',
   '/debug-log': 'Debug Log',
@@ -108,6 +110,11 @@ GoRouter _buildRouter(Ref ref) => GoRouter(
       name: '/settings',
       path: '/settings',
       builder: (context, state) => const SettingsScreen(),
+    ),
+    GoRoute(
+      name: '/delete-account',
+      path: '/delete-account',
+      builder: (context, state) => const DeleteAccountScreen(),
     ),
     GoRoute(
       name: '/production',
@@ -239,15 +246,31 @@ class _CastCircleAppState extends ConsumerState<CastCircleApp> {
 
     // Subscribe before sampling currentUser so an auth event cannot slip
     // between the restored-session check and listener installation.
-    _authSub = supabase.authStateChanges.listen((state) {
-      unawaited(_applyAccountIdentity(state.session?.user.id));
-    });
+    _authSub = supabase.authStateChanges.listen(
+      (state) => unawaited(_applyAccountIdentity(state.session?.user.id)),
+      // A failed token refresh or a stale email link arrives here. It does not
+      // end the session: when the session really is gone, a signed-out event
+      // follows.
+      onError: (Object error, StackTrace stack) =>
+          DebugLogService.instance.logError(
+            LogCategory.network,
+            'Sign-in state stream reported an error',
+            error,
+            stack,
+          ),
+    );
     await _applyAccountIdentity(supabase.currentUser?.id);
   }
 
   Future<void> _applyAccountIdentity(String? userId) async {
     try {
       await setAccountIdentity(ref, userId);
+      if (!mounted) return;
+      if (userId != null) {
+        // Productions made before signing in belong to the account only once
+        // the call above has finished, so read the list again.
+        await ref.read(productionsProvider.notifier).addAll(const []);
+      }
     } catch (e, stack) {
       DebugLogService.instance.logError(
         LogCategory.error,
@@ -350,8 +373,11 @@ class _CastCircleAppState extends ConsumerState<CastCircleApp> {
   void _handlePendingJoin(PendingJoin pending) {
     ref.read(pendingJoinProvider.notifier).state = pending;
     final router = ref.read(_routerProvider);
-    // If already authed, navigate to join. Otherwise auth screen will pick it up.
-    if (ref.read(authGatePassedProvider)) {
+    // If already authed, navigate to join. Otherwise auth screen will pick it
+    // up. A join screen that is already open picks the new invite up itself.
+    final pages = router.routerDelegate.currentConfiguration;
+    final joinOpen = pages.isNotEmpty && pages.last.matchedLocation == '/join';
+    if (ref.read(authGatePassedProvider) && !joinOpen) {
       router.push('/join');
     }
     // If not authed, the auth screen will see the pending join and

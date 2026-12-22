@@ -11,9 +11,10 @@ import '../../data/models/cast_member_model.dart';
 import '../../data/models/script_models.dart';
 import '../../data/services/contact_picker_service.dart';
 import '../../data/services/debug_log_service.dart';
-import '../../data/services/deep_link_service.dart';
 import '../../providers/production_providers.dart';
 import '../../core/toast.dart';
+import 'invite_text.dart';
+import 'share_production.dart';
 
 /// Bulk cast setup: single scrollable form for assigning actors to characters.
 /// Fill in as many or as few as you want, then save.
@@ -89,7 +90,8 @@ class _BulkCastSetupScreenState extends ConsumerState<BulkCastSetupScreen> {
         title: const Text('Set Up Cast'),
         leading: IconButton(
           icon: const Icon(Icons.arrow_back),
-          onPressed: () => context.pop(),
+          tooltip: 'Back',
+          onPressed: () => context.canPop() ? context.pop() : context.go('/'),
         ),
         actions: [
           ValueListenableBuilder<int>(
@@ -235,7 +237,9 @@ class _BulkCastSetupScreenState extends ConsumerState<BulkCastSetupScreen> {
                 border: OutlineInputBorder(),
                 isDense: true,
               ),
-              keyboardType: TextInputType.phone,
+              // The phone keypad has no letters, so an address could not be
+              // typed. This one has digits as well.
+              keyboardType: TextInputType.emailAddress,
               textInputAction: TextInputAction.next,
             ),
           ],
@@ -259,6 +263,8 @@ class _BulkCastSetupScreenState extends ConsumerState<BulkCastSetupScreen> {
         null,
         stack,
       );
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showAutoToast(contactPickerFailedMessage);
     }
   }
 
@@ -290,6 +296,14 @@ class _BulkCastSetupScreenState extends ConsumerState<BulkCastSetupScreen> {
       );
     }
 
+    if (isOnThisDeviceOnly(production)) {
+      // The server has never heard of it. Sharing sends the invitations.
+      for (final member in localMembers) {
+        await notifier.save(member);
+      }
+      return;
+    }
+
     // One transaction persists local members and stable-id retry owners. The
     // app-scoped pending-invitation notifier performs bounded cloud retries on
     // startup and connectivity, so this screen never races a second sender.
@@ -316,13 +330,26 @@ class _BulkCastSetupScreenState extends ConsumerState<BulkCastSetupScreen> {
     try {
       await _saveCastAssignments();
       if (!mounted) return;
+      final production = ref.read(currentProductionProvider);
+      if (production != null && isOnThisDeviceOnly(production)) {
+        ScaffoldMessenger.of(context).showAutoToast(
+          const SnackBar(
+            content: Text(
+              'Your cast is saved. To invite them, share this production '
+              'from Cast & Roles.',
+            ),
+            duration: Duration(seconds: 6),
+          ),
+        );
+        return;
+      }
       if (_failedCloudInvites.isNotEmpty) {
         ScaffoldMessenger.of(context).showAutoToast(
           SnackBar(
             content: Text(
-              '$saved actor(s) saved. Invitations remain pending '
-              'for: ${_failedCloudInvites.join(', ')}. They will retry '
-              'automatically when the connection returns.',
+              'Your cast is saved. Still sending invitations for '
+              '${_failedCloudInvites.join(', ')}. This finishes by itself '
+              'when you\'re online.',
             ),
             duration: const Duration(seconds: 8),
           ),
@@ -330,7 +357,7 @@ class _BulkCastSetupScreenState extends ConsumerState<BulkCastSetupScreen> {
       } else {
         ScaffoldMessenger.of(
           context,
-        ).showAutoToast(SnackBar(content: Text('$saved actor(s) saved')));
+        ).showAutoToast(const SnackBar(content: Text('Your cast is saved')));
       }
       _showInviteLinksSheet();
     } catch (_, stack) {
@@ -359,8 +386,8 @@ class _BulkCastSetupScreenState extends ConsumerState<BulkCastSetupScreen> {
       ScaffoldMessenger.of(context).showAutoToast(
         const SnackBar(
           content: Text(
-            'This production has no join code yet — invite links '
-            'need one. Try again once the production has synced.',
+            'This production isn\'t online yet, so nobody can join. Try '
+            'again in a moment.',
           ),
           duration: Duration(seconds: 6),
         ),
@@ -426,16 +453,12 @@ class _BulkCastSetupScreenState extends ConsumerState<BulkCastSetupScreen> {
                 itemBuilder: (context, index) {
                   final charName = actors[index].key;
                   final actorName = actors[index].value;
-                  final deepLink = PendingJoin.buildUri(
-                    code: joinCode,
+                  final text = inviteText(
+                    productionTitle: title,
+                    joinCode: joinCode,
                     characterName: charName,
                     actorName: actorName,
                   );
-                  final inviteText =
-                      'You\'re invited to play $charName in "$title" '
-                      'on CastCircle!\n\n'
-                      'Tap to join: $deepLink\n\n'
-                      'Or open CastCircle and enter code: $joinCode';
 
                   return ListTile(
                     title: Text(actorName),
@@ -447,7 +470,7 @@ class _BulkCastSetupScreenState extends ConsumerState<BulkCastSetupScreen> {
                           icon: const Icon(Icons.copy, size: 20),
                           tooltip: 'Copy invite',
                           onPressed: () {
-                            Clipboard.setData(ClipboardData(text: inviteText));
+                            Clipboard.setData(ClipboardData(text: text));
                             ScaffoldMessenger.of(context).showAutoToast(
                               SnackBar(
                                 content: Text('Invite for $actorName copied'),
@@ -467,7 +490,7 @@ class _BulkCastSetupScreenState extends ConsumerState<BulkCastSetupScreen> {
                                   ? box.localToGlobal(Offset.zero) & box.size
                                   : null;
                               Share.share(
-                                inviteText,
+                                text,
                                 subject: 'CastCircle: $charName',
                                 sharePositionOrigin: origin,
                               );

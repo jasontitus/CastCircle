@@ -1,28 +1,28 @@
-import 'dart:ui' as ui;
-
 import 'package:flutter/material.dart';
-import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
-import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:uuid/uuid.dart';
-import 'dart:io';
 
 import '../../core/responsive.dart';
 import '../../core/theme/app_theme.dart';
 import '../../data/database/app_database.dart' show PendingCastInvitationRow;
 import '../../data/models/cast_member_model.dart';
+import '../../data/models/production_models.dart';
 import '../../data/models/script_models.dart';
 import '../../data/models/voice_preset.dart';
 import '../../data/services/contact_picker_service.dart';
 import '../../data/services/debug_log_service.dart';
-import '../../data/services/deep_link_service.dart';
 import '../../data/services/supabase_service.dart';
 import '../../data/services/voice_config_service.dart';
 import '../../providers/production_providers.dart';
 import '../../core/toast.dart';
+import '../auth/auth_screen.dart' show openSignIn;
+import '../home/home_screen.dart' show isOwnProduction;
+import 'cloud_cast.dart';
+import 'invite_text.dart';
+import 'share_production.dart';
 
 class CastManagerScreen extends ConsumerStatefulWidget {
   const CastManagerScreen({super.key});
@@ -100,9 +100,7 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
         _loadVoiceConfig(production.id);
         _syncCastFromCloud(
           production.id,
-          cloudBacked:
-              production.organizerId.isNotEmpty &&
-              production.organizerId != 'local',
+          cloudBacked: !isOnThisDeviceOnly(production),
         );
       }
     });
@@ -114,14 +112,12 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
     required bool cloudBacked,
   }) async {
     final supa = SupabaseService.instance;
-    if (!mounted) return;
+    if (!mounted || !cloudBacked) return;
     if (!supa.isSignedIn) {
-      if (cloudBacked) {
-        setState(() {
-          _castSyncFailed = true;
-          _castSyncing = false;
-        });
-      }
+      setState(() {
+        _castSyncFailed = true;
+        _castSyncing = false;
+      });
       return;
     }
 
@@ -135,25 +131,8 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
       final cloudIds = <String>{};
 
       for (final cm in cloudMembers) {
-        final cloudId = cm['id'] as String;
-        final charName = cm['character_name'] as String? ?? '';
-        cloudIds.add(cloudId);
-
-        final member = CastMemberModel(
-          id: cloudId,
-          productionId: productionId,
-          userId: cm['user_id'] as String?,
-          characterName: charName,
-          displayName: cm['display_name'] as String? ?? '',
-          contactInfo: cm['contact_info'] as String?,
-          role: CastRole.fromString(cm['role'] as String? ?? 'actor'),
-          invitedAt: cm['invited_at'] != null
-              ? DateTime.tryParse(cm['invited_at'] as String)
-              : null,
-          joinedAt: cm['joined_at'] != null
-              ? DateTime.tryParse(cm['joined_at'] as String)
-              : null,
-        );
+        final member = castMemberFromCloud(productionId, cm);
+        cloudIds.add(member.id);
         await notifier.save(member);
         if (!mounted || generation != _castSyncGeneration) return;
       }
@@ -215,6 +194,16 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
     final castMembers = ref.watch(castMembersProvider);
     final recordings = ref.watch(recordingsProvider);
     final pendingInvitations = ref.watch(pendingCastInvitationProvider);
+    final cloudCreations = ref.watch(productionCloudCreationProvider);
+    // Invitations made before the production reached the server were refused
+    // there. Send them as soon as it exists.
+    ref.listen(productionCloudCreationProvider, (previous, next) {
+      if (production == null) return;
+      if ((previous?.containsKey(production.id) ?? false) &&
+          !next.containsKey(production.id)) {
+        ref.read(pendingCastInvitationProvider.notifier).retryAll();
+      }
+    });
 
     if (script == null) {
       return Scaffold(
@@ -223,7 +212,13 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
       );
     }
 
-    final joinCode = production?.joinCode;
+    final canManage = production != null && isOwnProduction(production);
+    final deviceOnly = production != null && isOnThisDeviceOnly(production);
+    final cloudCreation = cloudCreations[production?.id];
+    // Until the server knows the production, its code opens nothing.
+    final joinCode = deviceOnly || cloudCreation != null
+        ? null
+        : production?.joinCode;
     final pendingForProduction = production == null
         ? const <PendingCastInvitationRow>[]
         : pendingInvitations
@@ -232,8 +227,13 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
     final failedInvitationCount = pendingForProduction
         .where((row) => row.lastError != null)
         .length;
-    final joinedCount = castMembers
-        .where((m) => m.hasJoined && m.role != CastRole.organizer)
+    // Parts, not people: one person may play several.
+    final joinedParts = {
+      for (final m in castMembers)
+        if (m.hasJoined && m.role == CastRole.primary) m.characterName,
+    };
+    final joinedCount = script.characters
+        .where((char) => joinedParts.contains(char.name))
         .length;
 
     // Adjacency-aware voice assignment — memoized on its actual inputs
@@ -270,12 +270,227 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
         .where((char) => !primaryByChar.containsKey(char.name))
         .length;
 
+    // Scrolls with the list: pinned, these filled a small or sideways screen.
+    final header = Column(
+      children: [
+        if (_castSyncing && !_castSyncFailed) const LinearProgressIndicator(),
+        if (_castSyncFailed)
+          MaterialBanner(
+            content: const Text(
+              'This cast list may be out of date. The latest one couldn\'t '
+              'be loaded.',
+            ),
+            actions: [
+              TextButton(
+                onPressed: _castSyncing || production == null
+                    ? null
+                    : () async {
+                        await _syncCastFromCloud(
+                          production.id,
+                          cloudBacked: !isOnThisDeviceOnly(production),
+                        );
+                      },
+                child: Text(_castSyncing ? 'Retrying…' : 'Retry'),
+              ),
+            ],
+          ),
+        if (pendingForProduction.isNotEmpty)
+          MaterialBanner(
+            content: Text(
+              failedInvitationCount == 0
+                  ? 'Invitations waiting to be sent: '
+                        '${pendingForProduction.length}.'
+                  : 'Invitations not sent yet: '
+                        '$failedInvitationCount. They will be tried again '
+                        'when you\'re online.',
+            ),
+            actions: [
+              TextButton(
+                onPressed: () async {
+                  await ref
+                      .read(pendingCastInvitationProvider.notifier)
+                      .retryAll();
+                },
+                child: const Text('Retry'),
+              ),
+            ],
+          ),
+        if (_voiceConfigCorrupt)
+          MaterialBanner(
+            content: const Text(
+              'Your saved voice choices couldn\'t be read, so voices can\'t '
+              'be changed right now. Nothing has been lost.',
+            ),
+            actions: [
+              TextButton(
+                onPressed: production == null
+                    ? null
+                    : () async {
+                        await _loadVoiceConfig(production.id);
+                      },
+                child: const Text('Retry'),
+              ),
+            ],
+          ),
+        if (production != null && canShareWithCast(production))
+          _buildShareBanner(context, production),
+        if (cloudCreation != null)
+          MaterialBanner(
+            content: Text(
+              cloudCreation.status == 'failed'
+                  ? 'This production isn\'t online yet, so nobody can join. '
+                        'Check your connection and try again.'
+                  : 'Putting this production online. You can invite people '
+                        'once it\'s done.',
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => ref
+                    .read(productionCloudCreationProvider.notifier)
+                    .retry(cloudCreation.productionId),
+                child: const Text('Retry'),
+              ),
+            ],
+          ),
+        // -- Join code banner --
+        if (joinCode != null)
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+            color: Theme.of(context).colorScheme.primaryContainer,
+            child: Row(
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'Join Code',
+                        style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                          color: Theme.of(
+                            context,
+                          ).colorScheme.onPrimaryContainer,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        joinCode,
+                        style: Theme.of(context).textTheme.headlineMedium
+                            ?.copyWith(
+                              fontWeight: FontWeight.bold,
+                              letterSpacing: 4,
+                              color: Theme.of(
+                                context,
+                              ).colorScheme.onPrimaryContainer,
+                            ),
+                      ),
+                    ],
+                  ),
+                ),
+                IconButton(
+                  icon: const Icon(Icons.copy),
+                  tooltip: 'Copy code',
+                  onPressed: () {
+                    Clipboard.setData(ClipboardData(text: joinCode));
+                    ScaffoldMessenger.of(context).showAutoToast(
+                      const SnackBar(
+                        content: Text('Join code copied'),
+                        duration: Duration(seconds: 1),
+                      ),
+                    );
+                  },
+                ),
+                IconButton(
+                  icon: const Icon(Icons.share),
+                  tooltip: 'Share code',
+                  onPressed: () => _shareJoinCode(joinCode),
+                ),
+              ],
+            ),
+          ),
+        // -- Bulk setup banner --
+        if (canManage && unassignedCount > 0)
+          InkWell(
+            onTap: () => context.push('/cast-setup'),
+            child: Container(
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+              color: Theme.of(context).colorScheme.tertiaryContainer,
+              child: Row(
+                children: [
+                  Icon(
+                    Icons.group_add,
+                    color: Theme.of(context).colorScheme.onTertiaryContainer,
+                    size: 20,
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Text(
+                      '$unassignedCount characters need actors — Set up cast',
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                        color: Theme.of(
+                          context,
+                        ).colorScheme.onTertiaryContainer,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                  ),
+                  Icon(
+                    Icons.arrow_forward_ios,
+                    size: 14,
+                    color: Theme.of(
+                      context,
+                    ).colorScheme.onTertiaryContainer.withValues(alpha: 0.5),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        // -- Summary bar --
+        Container(
+          padding: const EdgeInsets.all(16),
+          color: Theme.of(context).colorScheme.surfaceContainerHighest,
+          child: Column(
+            children: [
+              Row(
+                children: [
+                  Icon(
+                    Icons.people,
+                    color: Theme.of(context).colorScheme.primary,
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Text(
+                      '$joinedCount of ${script.characters.length} parts joined'
+                      ' · $totalRecordedLines/$totalLines lines recorded ($progressPct%)',
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                  ),
+                ],
+              ),
+              if (totalLines > 0) ...[
+                const SizedBox(height: 8),
+                LinearProgressIndicator(
+                  value: totalRecordedLines / totalLines,
+                  backgroundColor: Theme.of(
+                    context,
+                  ).colorScheme.primary.withValues(alpha: 0.1),
+                ),
+              ],
+            ],
+          ),
+        ),
+        const Divider(height: 1),
+      ],
+    );
+
     return Scaffold(
       appBar: AppBar(
         title: const Text('Cast & Roles'),
         leading: IconButton(
           icon: const Icon(Icons.arrow_back),
-          onPressed: () => context.pop(),
+          tooltip: 'Back',
+          onPressed: () => context.canPop() ? context.pop() : context.go('/'),
         ),
         actions: [
           IconButton(
@@ -290,240 +505,45 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
           ),
         ],
       ),
-      body: Column(
-        children: [
-          if (_castSyncing && !_castSyncFailed) const LinearProgressIndicator(),
-          if (_castSyncFailed)
-            MaterialBanner(
-              content: const Text(
-                'This cast list may be out of date because cloud sync failed.',
-              ),
-              actions: [
-                TextButton(
-                  onPressed: _castSyncing || production == null
-                      ? null
-                      : () async {
-                          await _syncCastFromCloud(
-                            production.id,
-                            cloudBacked:
-                                production.organizerId.isNotEmpty &&
-                                production.organizerId != 'local',
-                          );
-                        },
-                  child: Text(_castSyncing ? 'Retrying…' : 'Retry'),
-                ),
-              ],
-            ),
-          if (pendingForProduction.isNotEmpty)
-            MaterialBanner(
-              content: Text(
-                failedInvitationCount == 0
-                    ? '${pendingForProduction.length} cast invitation(s) '
-                          'are waiting to sync.'
-                    : '$failedInvitationCount of '
-                          '${pendingForProduction.length} cast invitation(s) '
-                          'could not sync and remain retryable.',
-              ),
-              actions: [
-                TextButton(
-                  onPressed: () async {
-                    await ref
-                        .read(pendingCastInvitationProvider.notifier)
-                        .retryAll();
-                  },
-                  child: const Text('Retry'),
-                ),
-              ],
-            ),
-          if (_voiceConfigCorrupt)
-            MaterialBanner(
-              content: const Text(
-                'Saved voice overrides could not be read. The original data '
-                'was preserved and voice edits are blocked.',
-              ),
-              actions: [
-                TextButton(
-                  onPressed: production == null
-                      ? null
-                      : () async {
-                          await _loadVoiceConfig(production.id);
-                        },
-                  child: const Text('Retry'),
-                ),
-              ],
-            ),
-          // -- Join code banner --
-          if (joinCode != null)
-            Container(
-              width: double.infinity,
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-              color: Theme.of(context).colorScheme.primaryContainer,
-              child: Row(
-                children: [
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          'Join Code',
-                          style: Theme.of(context).textTheme.labelSmall
-                              ?.copyWith(
-                                color: Theme.of(context)
-                                    .colorScheme
-                                    .onPrimaryContainer
-                                    .withValues(alpha: 0.7),
-                              ),
-                        ),
-                        const SizedBox(height: 2),
-                        SelectableText(
-                          joinCode,
-                          style: Theme.of(context).textTheme.headlineMedium
-                              ?.copyWith(
-                                fontWeight: FontWeight.bold,
-                                letterSpacing: 4,
-                                color: Theme.of(
-                                  context,
-                                ).colorScheme.onPrimaryContainer,
-                              ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  IconButton(
-                    icon: const Icon(Icons.copy),
-                    tooltip: 'Copy code',
-                    onPressed: () {
-                      Clipboard.setData(ClipboardData(text: joinCode));
-                      ScaffoldMessenger.of(context).showAutoToast(
-                        const SnackBar(
-                          content: Text('Join code copied'),
-                          duration: Duration(seconds: 1),
-                        ),
-                      );
-                    },
-                  ),
-                  IconButton(
-                    icon: const Icon(Icons.share),
-                    tooltip: 'Share code',
-                    onPressed: () => _shareJoinCode(joinCode),
-                  ),
-                ],
-              ),
-            ),
-          // -- Bulk setup banner --
-          if (unassignedCount > 0)
-            InkWell(
-              onTap: () => context.push('/cast-setup'),
-              child: Container(
-                width: double.infinity,
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 16,
-                  vertical: 10,
-                ),
-                color: Theme.of(context).colorScheme.tertiaryContainer,
-                child: Row(
-                  children: [
-                    Icon(
-                      Icons.group_add,
-                      color: Theme.of(context).colorScheme.onTertiaryContainer,
-                      size: 20,
-                    ),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: Text(
-                        '$unassignedCount characters need actors — Set up cast',
-                        style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                          color: Theme.of(
-                            context,
-                          ).colorScheme.onTertiaryContainer,
-                          fontWeight: FontWeight.w500,
-                        ),
-                      ),
-                    ),
-                    Icon(
-                      Icons.arrow_forward_ios,
-                      size: 14,
-                      color: Theme.of(
-                        context,
-                      ).colorScheme.onTertiaryContainer.withValues(alpha: 0.5),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          // -- Summary bar --
-          Container(
-            padding: const EdgeInsets.all(16),
-            color: Theme.of(context).colorScheme.surfaceContainerHighest,
-            child: Column(
-              children: [
-                Row(
-                  children: [
-                    Icon(
-                      Icons.people,
-                      color: Theme.of(context).colorScheme.primary,
-                    ),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: Text(
-                        '$joinedCount of ${script.characters.length} actors joined'
-                        ' · $totalRecordedLines/$totalLines lines recorded ($progressPct%)',
-                        style: Theme.of(context).textTheme.bodySmall,
-                      ),
-                    ),
-                  ],
-                ),
-                if (totalLines > 0) ...[
-                  const SizedBox(height: 8),
-                  LinearProgressIndicator(
-                    value: totalRecordedLines / totalLines,
-                    backgroundColor: Theme.of(
-                      context,
-                    ).colorScheme.primary.withValues(alpha: 0.1),
-                  ),
-                ],
-              ],
-            ),
-          ),
-          const Divider(height: 1),
-          // -- Character list --
-          Expanded(
-            child: ContentConstraint(
-              maxWidth: 720,
-              child: ListView.builder(
-                padding: const EdgeInsets.all(16),
-                itemCount: script.characters.length,
-                itemBuilder: (context, index) {
-                  final char = script.characters[index];
-                  final color = AppTheme.colorForCharacter(char.colorIndex);
-                  final primary = primaryByChar[char.name];
-                  final understudy = understudyByChar[char.name];
+      body: ListView.builder(
+        padding: const EdgeInsets.only(bottom: 16),
+        itemCount: script.characters.length + 1,
+        itemBuilder: (context, index) {
+          if (index == 0) return header;
+          final char = script.characters[index - 1];
+          final color = AppTheme.colorForCharacter(char.colorIndex);
+          final primary = primaryByChar[char.name];
+          final understudy = understudyByChar[char.name];
 
-                  // Recording progress for this character
-                  final charLines = linesByChar[char.name] ?? const [];
-                  final recordedCount = charLines
-                      .where((l) => recordings.containsKey(l.id))
-                      .length;
-                  final recordProgress = charLines.isEmpty
-                      ? 0.0
-                      : recordedCount / charLines.length;
+          // Recording progress for this character
+          final charLines = linesByChar[char.name] ?? const [];
+          final recordedCount = charLines
+              .where((l) => recordings.containsKey(l.id))
+              .length;
+          final recordProgress = charLines.isEmpty
+              ? 0.0
+              : recordedCount / charLines.length;
 
-                  return _buildCharacterCard(
-                    context,
-                    char,
-                    primary,
-                    understudy,
-                    color,
-                    recordProgress,
-                    recordedCount,
-                    charLines.length,
-                    autoAssignment,
-                  );
-                },
+          return ContentConstraint(
+            maxWidth: 720,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+              child: _buildCharacterCard(
+                context,
+                char,
+                primary,
+                understudy,
+                color,
+                recordProgress,
+                recordedCount,
+                charLines.length,
+                autoAssignment,
+                canManage: canManage,
+                canInvite: canManage && joinCode != null,
               ),
             ),
-          ),
-        ],
+          );
+        },
       ),
     );
   }
@@ -537,8 +557,10 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
     double recordProgress,
     int recordedCount,
     int totalLines,
-    Map<String, String> autoAssignment,
-  ) {
+    Map<String, String> autoAssignment, {
+    required bool canManage,
+    required bool canInvite,
+  }) {
     final override = _voiceOverrides[char.name];
     final presetVoice = autoAssignment[char.name] ?? 'af_heart';
     final activeVoice = override?.voiceId ?? presetVoice;
@@ -591,15 +613,15 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
                     color: _genderColor(char.gender),
                     size: 22,
                   ),
-                  tooltip: _genderLabel(char.gender),
-                  visualDensity: VisualDensity.compact,
+                  tooltip: '${_genderLabel(char.gender)} voice, tap to change',
                   onPressed: () => _toggleGender(char),
                 ),
-                IconButton(
-                  icon: const Icon(Icons.person_add_outlined),
-                  tooltip: 'Invite actor',
-                  onPressed: () => _inviteActor(char.name),
-                ),
+                if (canInvite)
+                  IconButton(
+                    icon: const Icon(Icons.person_add_outlined),
+                    tooltip: 'Invite actor to play ${char.name}',
+                    onPressed: () => _inviteActor(char.name),
+                  ),
               ],
             ),
             // Voice config row
@@ -612,7 +634,7 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
                     'Voice',
                     style: Theme.of(
                       context,
-                    ).textTheme.bodySmall?.copyWith(color: Colors.grey[600]),
+                    ).textTheme.bodySmall?.copyWith(color: Colors.grey[400]),
                   ),
                 ),
                 Expanded(
@@ -626,7 +648,7 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
                       overflow: TextOverflow.ellipsis,
                     ),
                     style: OutlinedButton.styleFrom(
-                      visualDensity: VisualDensity.compact,
+                      minimumSize: const Size(64, 48),
                       textStyle: const TextStyle(fontSize: 12),
                       foregroundColor: override != null
                           ? Theme.of(context).colorScheme.primary
@@ -643,6 +665,8 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
               label: 'Primary',
               member: primary,
               color: color,
+              canManage: canManage,
+              canInvite: canInvite,
               onAssign: () => _assignRole(char.name, CastRole.primary),
             ),
             const SizedBox(height: 8),
@@ -651,7 +675,9 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
               context,
               label: 'Understudy',
               member: understudy,
-              color: color.withValues(alpha: 0.6),
+              color: color,
+              canManage: canManage,
+              canInvite: canInvite,
               onAssign: () => _assignRole(char.name, CastRole.understudy),
             ),
             // Recording progress
@@ -672,7 +698,7 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
                     style: Theme.of(context).textTheme.bodySmall,
                   ),
                   const SizedBox(width: 4),
-                  Icon(Icons.mic, size: 14, color: Colors.grey[600]),
+                  Icon(Icons.mic, size: 14, color: Colors.grey[400]),
                 ],
               ),
             ],
@@ -687,8 +713,11 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
     required String label,
     required CastMemberModel? member,
     required Color color,
+    required bool canManage,
+    required bool canInvite,
     required VoidCallback onAssign,
   }) {
+    final otherParts = member == null ? const <String>[] : _otherParts(member);
     return Row(
       children: [
         SizedBox(
@@ -697,61 +726,121 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
             label,
             style: Theme.of(
               context,
-            ).textTheme.bodySmall?.copyWith(color: Colors.grey[600]),
+            ).textTheme.bodySmall?.copyWith(color: Colors.grey[400]),
           ),
         ),
         if (member != null) ...[
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-            decoration: BoxDecoration(
-              color: color.withValues(alpha: 0.15),
-              borderRadius: BorderRadius.circular(16),
-              border: Border.all(color: color.withValues(alpha: 0.3)),
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(
-                  member.displayName.isNotEmpty
-                      ? member.displayName
-                      : 'Unnamed',
-                  style: TextStyle(color: color, fontSize: 13),
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 4,
+                  ),
+                  decoration: BoxDecoration(
+                    color: color.withValues(alpha: 0.15),
+                    borderRadius: BorderRadius.circular(16),
+                    border: Border.all(color: color.withValues(alpha: 0.3)),
+                  ),
+                  child: Wrap(
+                    spacing: 6,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      Text(
+                        _nameOf(member),
+                        style: TextStyle(color: color, fontSize: 13),
+                      ),
+                      _statusBadge(member),
+                    ],
+                  ),
                 ),
-                const SizedBox(width: 6),
-                _statusBadge(member),
+                if (otherParts.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.only(left: 10, top: 2),
+                    child: Text(
+                      'Also plays ${otherParts.join(', ')}',
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                  ),
               ],
             ),
           ),
-          const Spacer(),
           // Nudge button if invited but not joined
-          if (!member.hasJoined)
+          if (canInvite && !member.hasJoined)
             IconButton(
               icon: Icon(
                 Icons.notifications_active,
-                size: 16,
-                color: Colors.orange[600],
+                size: 20,
+                color: Colors.orange[400],
               ),
-              tooltip: 'Send reminder',
+              tooltip: 'Send ${_nameOf(member)} a reminder',
               onPressed: () => _nudge(member),
-              visualDensity: VisualDensity.compact,
             ),
-          IconButton(
-            icon: Icon(Icons.close, size: 16, color: Colors.grey[600]),
-            onPressed: () => _unassignRole(member),
-            visualDensity: VisualDensity.compact,
+          if (canManage)
+            IconButton(
+              icon: Icon(Icons.close, size: 20, color: Colors.grey[400]),
+              tooltip: 'Remove ${_nameOf(member)} from role',
+              onPressed: () => _confirmUnassign(member),
+            ),
+        ] else if (canManage)
+          Flexible(
+            child: OutlinedButton.icon(
+              onPressed: onAssign,
+              icon: const Icon(Icons.add, size: 16),
+              label: Text('Assign $label'),
+              style: OutlinedButton.styleFrom(
+                minimumSize: const Size(64, 48),
+                textStyle: const TextStyle(fontSize: 12),
+              ),
+            ),
+          )
+        else
+          Text('Open', style: Theme.of(context).textTheme.bodySmall),
+      ],
+    );
+  }
+
+  static String _nameOf(CastMemberModel member) =>
+      member.displayName.isNotEmpty ? member.displayName : 'Unnamed';
+
+  /// The other characters the same person plays or is invited to play.
+  List<String> _otherParts(CastMemberModel member) => {
+    for (final other in ref.read(castMembersProvider))
+      if (other.characterName.isNotEmpty &&
+          other.characterName != member.characterName &&
+          isSamePerson(member, other))
+        other.characterName,
+  }.toList();
+
+  Widget _buildShareBanner(BuildContext context, Production production) {
+    final signedIn = SupabaseService.instance.isSignedIn;
+    final colors = Theme.of(context).colorScheme;
+    return Container(
+      color: colors.primaryContainer,
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            signedIn
+                ? 'This production is only on this device. Share it to invite '
+                      'your cast. The script will be uploaded.'
+                : 'This production is only on this device. Sign in to share it '
+                      'and invite your cast.',
+            style: TextStyle(color: colors.onPrimaryContainer),
           ),
-        ] else ...[
-          OutlinedButton.icon(
-            onPressed: onAssign,
-            icon: const Icon(Icons.add, size: 16),
-            label: Text('Assign $label'),
-            style: OutlinedButton.styleFrom(
-              visualDensity: VisualDensity.compact,
-              textStyle: const TextStyle(fontSize: 12),
-            ),
+          const SizedBox(height: 8),
+          FilledButton.icon(
+            onPressed: signedIn
+                ? () => offerToShareWithCast(context, ref, production)
+                : () => openSignIn(context, ref),
+            icon: Icon(signedIn ? Icons.group_add : Icons.login),
+            label: Text(signedIn ? 'Share with a cast' : 'Sign in to share'),
           ),
         ],
-      ],
+      ),
     );
   }
 
@@ -782,15 +871,64 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
     // cast member with its own id, its own cloud invitation and its own live
     // invite link.
     var isSubmitting = false;
+    final production = ref.read(currentProductionProvider);
+    if (production == null) return;
+    final shared = !isOnThisDeviceOnly(production);
+    final canTakeItMyself = shared && SupabaseService.instance.isSignedIn;
+    // Doubling is normal in a small cast: offer the people already in it.
+    final people = <CastMemberModel>[];
+    for (final member in ref.read(castMembersProvider)) {
+      if (member.displayName.trim().isEmpty) continue;
+      if (member.userId != null &&
+          member.userId == SupabaseService.instance.currentUser?.id) {
+        continue;
+      }
+      if (!people.any((known) => isSamePerson(known, member))) {
+        people.add(member);
+      }
+    }
 
     showDialog(
       context: context,
       builder: (dialogContext) => StatefulBuilder(
         builder: (dialogContext, setDialogState) => AlertDialog(
           title: Text('Assign ${role.name} for $characterName'),
+          scrollable: true,
           content: Column(
             mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
+              if (people.isNotEmpty || canTakeItMyself) ...[
+                Wrap(
+                  spacing: 8,
+                  children: [
+                    if (canTakeItMyself)
+                      ActionChip(
+                        avatar: const Icon(Icons.person, size: 18),
+                        label: const Text('I\'m playing this'),
+                        onPressed: isSubmitting
+                            ? null
+                            : () {
+                                Navigator.pop(dialogContext);
+                                _takePartMyself(production, characterName);
+                              },
+                      ),
+                    for (final person in people)
+                      ActionChip(
+                        label: Text(person.displayName),
+                        tooltip: 'Already in the cast',
+                        onPressed: isSubmitting
+                            ? null
+                            : () {
+                                nameController.text = person.displayName;
+                                contactController.text =
+                                    person.contactInfo ?? '';
+                              },
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+              ],
               Row(
                 children: [
                   Expanded(
@@ -801,7 +939,8 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
                         border: OutlineInputBorder(),
                         hintText: 'Enter actor name',
                       ),
-                      autofocus: true,
+                      autofocus: people.isEmpty && !canTakeItMyself,
+                      textCapitalization: TextCapitalization.words,
                     ),
                   ),
                   const SizedBox(width: 8),
@@ -826,16 +965,9 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
                           e,
                         );
                         if (!mounted) return;
-                        ScaffoldMessenger.of(context).showAutoToast(
-                          const SnackBar(
-                            content: Text(
-                              "Couldn't open your contacts — check that "
-                              'CastCircle has Contacts permission, or type '
-                              'the name in by hand.',
-                            ),
-                            duration: Duration(seconds: 5),
-                          ),
-                        );
+                        ScaffoldMessenger.of(
+                          context,
+                        ).showAutoToast(contactPickerFailedMessage);
                       }
                     },
                   ),
@@ -849,7 +981,9 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
                   border: OutlineInputBorder(),
                   hintText: 'For sending join code',
                 ),
-                keyboardType: TextInputType.phone,
+                // The phone keypad has no letters, so an address could not be
+                // typed. This one has digits as well.
+                keyboardType: TextInputType.emailAddress,
               ),
             ],
           ),
@@ -865,9 +999,6 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
                       final name = nameController.text.trim();
                       if (name.isEmpty) return;
 
-                      final production = ref.read(currentProductionProvider);
-                      if (production == null) return;
-
                       setDialogState(() => isSubmitting = true);
 
                       final contact = contactController.text.trim();
@@ -880,56 +1011,33 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
                         role: role,
                         invitedAt: DateTime.now(),
                       );
-
-                      await ref.read(castMembersProvider.notifier).save(member);
-
-                      // Also save to Supabase if signed in. If the cloud
-                      // insert fails, the join link we're about to share
-                      // points at an invitation that doesn't exist — don't
-                      // share it silently.
-                      var cloudInviteOk = true;
-                      final supa = SupabaseService.instance;
-                      if (supa.isSignedIn) {
-                        try {
-                          await supa.createCastInvitation(
-                            productionId: production.id,
-                            characterName: characterName,
-                            displayName: name,
-                            contactInfo: contact.isNotEmpty ? contact : null,
-                            role: role.toSupabaseString(),
-                            // Reuse the local id so cloud + local stay in sync.
-                            id: member.id,
-                          );
-                        } catch (error, stack) {
-                          cloudInviteOk = false;
-                          DebugLogService.instance.logError(
-                            LogCategory.network,
-                            'Cloud cast invitation failed',
-                            error,
-                            stack,
-                          );
-                        }
-                      }
+                      final sent = await _saveInvitation(
+                        member,
+                        shared: shared,
+                      );
 
                       if (dialogContext.mounted) {
                         Navigator.pop(dialogContext);
                         // Dismiss keyboard before sharing
                         FocusScope.of(context).unfocus();
                       }
-
-                      if (!cloudInviteOk) {
-                        if (mounted) {
-                          ScaffoldMessenger.of(context).showAutoToast(
-                            const SnackBar(
-                              content: Text(
-                                "Couldn't create the cloud invitation — "
-                                'check your connection and tap the share '
-                                'icon to invite once you\'re back online.',
-                              ),
-                              duration: Duration(seconds: 6),
-                            ),
-                          );
-                        }
+                      if (!mounted) return;
+                      if (sent != true) {
+                        ScaffoldMessenger.of(context).showAutoToast(
+                          SnackBar(
+                            content: Text(switch (sent) {
+                              null => 'Couldn\'t save $name. Please try again.',
+                              _ when !shared =>
+                                '$name is down for $characterName. Share this '
+                                    'production to invite them.',
+                              _ =>
+                                '$name is down for $characterName. The invite '
+                                    'will be sent when you\'re back online. '
+                                    'Send them the link after that.',
+                            }),
+                            duration: const Duration(seconds: 6),
+                          ),
+                        );
                         return;
                       }
 
@@ -938,7 +1046,7 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
 
                       // Open share sheet with the invite
                       if (mounted) {
-                        _inviteActor(characterName);
+                        _inviteActor(characterName, actorName: name);
                       }
                     },
               child: isSubmitting
@@ -955,15 +1063,189 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
     );
   }
 
-  Future<void> _unassignRole(CastMemberModel member) async {
+  /// Save an assignment. Returns true when its invitation is on the server,
+  /// false when it is saved here and still has to get there, and null when it
+  /// could not be saved at all.
+  ///
+  /// The invitation goes through the durable queue, like bulk setup: a failed
+  /// one is retried by itself instead of being forgotten.
+  Future<bool?> _saveInvitation(
+    CastMemberModel member, {
+    required bool shared,
+  }) async {
+    final cast = ref.read(castMembersProvider.notifier);
+    try {
+      if (!shared) {
+        await cast.save(member);
+        return false;
+      }
+      await cast.savePendingInvitations([member]);
+      return await ref
+          .read(pendingCastInvitationProvider.notifier)
+          .retry(member.id);
+    } catch (error, stack) {
+      DebugLogService.instance.logError(
+        LogCategory.error,
+        'Saving a cast assignment failed',
+        error,
+        stack,
+      );
+      return null;
+    }
+  }
+
+  /// The organizer is often in the show too.
+  Future<void> _takePartMyself(
+    Production production,
+    String characterName,
+  ) async {
+    final supa = SupabaseService.instance;
+    final userId = supa.currentUser?.id;
+    final joinCode = production.joinCode;
+    if (userId == null || joinCode == null) return;
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      final cast = ref.read(castMembersProvider);
+      final myName = cast
+          .where((m) => m.userId == userId && m.displayName.isNotEmpty)
+          .map((m) => m.displayName)
+          .firstOrNull;
+      await supa.selfJoinProduction(
+        productionId: production.id,
+        characterName: characterName,
+        displayName: myName ?? 'Me',
+        joinCode: joinCode,
+      );
+      if (!mounted) return;
+      await _syncCastFromCloud(production.id, cloudBacked: true);
+      if (!mounted) return;
+      // A server from before one person could hold several parts answers with
+      // the organizer's existing row and quietly drops the part.
+      final got = partsHeldBy(
+        userId,
+        ref.read(castMembersProvider),
+      ).contains(characterName);
+      messenger.showAutoToast(
+        SnackBar(
+          content: Text(
+            got
+                ? 'You\'re playing $characterName.'
+                : 'Your part couldn\'t be saved to the cast yet. You can still '
+                      'rehearse as $characterName: choose it in the '
+                      'production.',
+          ),
+          duration: const Duration(seconds: 5),
+        ),
+      );
+    } catch (error, stack) {
+      DebugLogService.instance.logError(
+        LogCategory.network,
+        'Organizer taking a part failed',
+        error,
+        stack,
+      );
+      messenger.showAutoToast(
+        SnackBar(
+          content: Text(
+            'Couldn\'t give you $characterName. Check your connection and try '
+            'again.',
+          ),
+          duration: const Duration(seconds: 5),
+        ),
+      );
+    }
+  }
+
+  Future<void> _confirmUnassign(CastMemberModel member) async {
+    if (!member.hasJoined) {
+      // Nothing is lost by withdrawing an invitation, so do it and offer Undo.
+      final production = ref.read(currentProductionProvider);
+      final shared = production != null && !isOnThisDeviceOnly(production);
+      if (!await _unassignRole(member) || !mounted) return;
+      ScaffoldMessenger.of(context).showAutoToast(
+        SnackBar(
+          content: Text(
+            '${_nameOf(member)} is no longer invited to play '
+            '${member.characterName}.',
+          ),
+          duration: const Duration(seconds: 6),
+          action: SnackBarAction(
+            label: 'Undo',
+            onPressed: () => _saveInvitation(member, shared: shared),
+          ),
+        ),
+      );
+      return;
+    }
+
+    final production = ref.read(currentProductionProvider);
+    final title = production?.title ?? 'this production';
+    final isMe = member.userId == SupabaseService.instance.currentUser?.id;
+    final keepsOthers = ref
+        .read(castMembersProvider)
+        .any((m) => m.id != member.id && m.userId == member.userId);
+    final who = _nameOf(member);
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text(
+          isMe
+              ? 'Stop playing ${member.characterName}?'
+              : 'Remove $who from $title?',
+        ),
+        content: Text(
+          isMe
+              ? 'Someone else can then take the part.'
+              : keepsOthers
+              ? 'They\'ll no longer play ${member.characterName}. They keep '
+                    'their other parts.'
+              : 'They\'ll lose access to this production.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Remove'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == true && mounted) await _unassignRole(member);
+  }
+
+  /// Returns whether [member] was removed.
+  Future<bool> _unassignRole(CastMemberModel member) async {
     final who = member.displayName.isNotEmpty ? member.displayName : 'Actor';
     final supa = SupabaseService.instance;
+    final production = ref.read(currentProductionProvider);
+    final cast = ref.read(castMembersProvider.notifier);
+    final invitations = ref.read(pendingCastInvitationProvider.notifier);
+    bool queued() => ref
+        .read(pendingCastInvitationProvider)
+        .any((row) => row.localMemberId == member.id);
+
+    // An invitation still waiting to be sent would come back once it is. Send
+    // it now, so there is a row to delete, or else take it off the queue.
+    if (queued() && !await invitations.retry(member.id)) {
+      if (!mounted) return false;
+      if (queued()) {
+        await cast.reconcileInvitation(member.id, member);
+        await invitations.reload();
+      }
+      await cast.remove(member.id);
+      return true;
+    }
+    if (!mounted) return false;
 
     // Delete the cloud row FIRST: _syncCastFromCloud re-saves every cloud row
     // locally, so a local-only removal boomerangs back on the next open — and
     // the invite link would still work in the meantime.
-    if (supa.isSignedIn) {
+    if (production != null && !isOnThisDeviceOnly(production)) {
       try {
+        if (!supa.isSignedIn) throw StateError('Not signed in');
         await supa.removeCastMember(member.id);
       } catch (error, stack) {
         DebugLogService.instance.logError(
@@ -972,7 +1254,7 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
           error,
           stack,
         );
-        if (!mounted) return;
+        if (!mounted) return false;
         ScaffoldMessenger.of(context).showAutoToast(
           SnackBar(
             content: Text(
@@ -983,145 +1265,28 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
             duration: const Duration(seconds: 6),
           ),
         );
-        return;
+        return false;
       }
     }
 
-    await ref.read(castMembersProvider.notifier).remove(member.id);
+    await cast.remove(member.id);
+    return true;
   }
 
-  /// Build a smart invite link and share it directly.
-  void _inviteActor(String characterName) {
+  /// Send the invitation for one part through the system share sheet.
+  void _inviteActor(String characterName, {String? actorName}) {
     final production = ref.read(currentProductionProvider);
-    final productionTitle = production?.title ?? 'a production';
     final joinCode = production?.joinCode;
-
-    final deepLink = joinCode != null
-        ? PendingJoin.buildUri(code: joinCode, characterName: characterName)
-        : null;
-
-    final shareText = joinCode != null
-        ? 'You\'re invited to play $characterName in "$productionTitle" '
-              'on CastCircle!\n\n'
-              'Tap to join: $deepLink\n\n'
-              'Or open CastCircle and enter code: $joinCode'
-        : 'You\'ve been invited to join "$productionTitle" as $characterName '
-              'on CastCircle! Download the app to get started.';
-
-    // Get position for iPad share popover
-    final box = context.findRenderObject() as RenderBox?;
-    final origin = box != null
-        ? Rect.fromCenter(
-            center: box.localToGlobal(box.size.center(Offset.zero)),
-            width: 100,
-            height: 50,
-          )
-        : null;
-
-    Share.share(
-      shareText,
-      subject: 'CastCircle Invitation',
-      sharePositionOrigin: origin,
-    );
-  }
-
-  // pi-review 2026-08-13: UNREACHABLE — no caller wires this sheet (or the
-  // invite-card flow behind it) into the UI; _inviteActor shares plain text
-  // directly. Kept as the intended richer invite flow; wire or delete.
-  // ignore: unused_element
-  void _showInviteOptions({
-    required String productionTitle,
-    required String characterName,
-    required String joinCode,
-    required Uri deepLink,
-  }) {
-    showModalBottomSheet(
-      context: context,
-      builder: (ctx) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const SizedBox(height: 8),
-            Container(
-              width: 40,
-              height: 4,
-              decoration: BoxDecoration(
-                color: Colors.grey[600],
-                borderRadius: BorderRadius.circular(2),
-              ),
-            ),
-            const SizedBox(height: 16),
-            Text(
-              'Invite to $characterName',
-              style: Theme.of(context).textTheme.titleMedium,
-            ),
-            const SizedBox(height: 16),
-            ListTile(
-              leading: const Icon(Icons.message),
-              title: const Text('Send text invite'),
-              subtitle: const Text('Share via Messages, WhatsApp, etc.'),
-              onTap: () async {
-                Navigator.pop(ctx);
-                await Future.delayed(const Duration(milliseconds: 400));
-                if (!mounted) return;
-                _shareTextInvite(
-                  productionTitle: productionTitle,
-                  characterName: characterName,
-                  joinCode: joinCode,
-                  deepLink: deepLink,
-                );
-              },
-            ),
-            ListTile(
-              leading: const Icon(Icons.image),
-              title: const Text('Send invite card'),
-              subtitle: const Text('Visual card with QR code'),
-              onTap: () async {
-                Navigator.pop(ctx);
-                await Future.delayed(const Duration(milliseconds: 400));
-                if (!mounted) return;
-                _shareInviteCard(
-                  productionTitle: productionTitle,
-                  characterName: characterName,
-                  joinCode: joinCode,
-                  deepLink: deepLink,
-                );
-              },
-            ),
-            ListTile(
-              leading: const Icon(Icons.copy),
-              title: const Text('Copy join code'),
-              onTap: () {
-                Navigator.pop(ctx);
-                Clipboard.setData(ClipboardData(text: joinCode));
-                ScaffoldMessenger.of(context).showAutoToast(
-                  const SnackBar(
-                    content: Text('Join code copied'),
-                    duration: Duration(seconds: 1),
-                  ),
-                );
-              },
-            ),
-            const SizedBox(height: 8),
-          ],
-        ),
+    if (production == null || joinCode == null) return;
+    _shareWithOrigin(
+      inviteText(
+        productionTitle: production.title,
+        joinCode: joinCode,
+        characterName: characterName,
+        actorName: actorName,
       ),
+      'CastCircle Invitation',
     );
-  }
-
-  void _shareTextInvite({
-    required String productionTitle,
-    required String characterName,
-    required String joinCode,
-    required Uri deepLink,
-  }) {
-    final shareText =
-        'You\'ve been invited to play $characterName in "$productionTitle" '
-        'on CastCircle!\n\n'
-        'Tap to join: $deepLink\n\n'
-        'Or open CastCircle and enter code: $joinCode';
-
-    _shareWithOrigin(shareText, 'CastCircle Invitation');
   }
 
   /// Share text with a position origin (required for iOS share sheet).
@@ -1137,115 +1302,39 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
     Share.share(text, subject: subject, sharePositionOrigin: origin);
   }
 
-  Future<void> _shareInviteCard({
-    required String productionTitle,
-    required String characterName,
-    required String joinCode,
-    required Uri deepLink,
-  }) async {
-    // Build the invite card widget off-screen and capture as image
-    final key = GlobalKey();
-    final overlay = Overlay.of(context);
-
-    final entry = OverlayEntry(
-      builder: (_) => Positioned(
-        left: -1000,
-        top: -1000,
-        child: RepaintBoundary(
-          key: key,
-          child: _InviteCardWidget(
-            productionTitle: productionTitle,
-            characterName: characterName,
-            joinCode: joinCode,
-          ),
-        ),
-      ),
-    );
-
-    overlay.insert(entry);
-    await Future.delayed(const Duration(milliseconds: 100));
-
-    try {
-      final boundary =
-          key.currentContext!.findRenderObject() as RenderRepaintBoundary;
-      final image = await boundary.toImage(pixelRatio: 3.0);
-      final byteData = await image.toByteData(format: ui.ImageByteFormat.png);
-      entry.remove();
-
-      if (byteData == null) return;
-
-      final tempDir = await getTemporaryDirectory();
-      final file = File('${tempDir.path}/castcircle_invite.png');
-      await file.writeAsBytes(byteData.buffer.asUint8List());
-
-      await Share.shareXFiles(
-        [XFile(file.path)],
-        text:
-            'Join "$productionTitle" as $characterName on CastCircle!\n'
-            'Tap to join: $deepLink\n'
-            'Or enter code: $joinCode',
-        subject: 'CastCircle Invitation',
-      );
-    } catch (error, stack) {
-      entry.remove();
-      DebugLogService.instance.logError(
-        LogCategory.general,
-        'Invite card share failed type=${error.runtimeType}',
-        null,
-        stack,
-      );
-      // Fallback to text
-      _shareTextInvite(
-        productionTitle: productionTitle,
-        characterName: characterName,
-        joinCode: joinCode,
-        deepLink: deepLink,
-      );
-    }
-  }
-
   void _shareJoinCode(String code) {
     final production = ref.read(currentProductionProvider);
-    final title = production?.title ?? 'a production';
-
-    final deepLink = PendingJoin.buildUri(code: code);
-
     _shareWithOrigin(
-      'Join "$title" on CastCircle!\n\n'
-          'Tap to join: $deepLink\n\n'
-          'Or open CastCircle and enter code: $code',
+      inviteText(
+        productionTitle: production?.title ?? 'a production',
+        joinCode: code,
+      ),
       'CastCircle Join Code',
     );
   }
 
   void _nudge(CastMemberModel member) {
     final production = ref.read(currentProductionProvider);
-    final title = production?.title ?? 'the production';
-    final code = production?.joinCode ?? '';
-
-    // An empty code yields castcircle://join?code=, which the join screen
-    // rejects — the reminder link would be dead. Match _inviteActor: fall
-    // back to text without the link.
-    final deepLink = code.isNotEmpty
-        ? PendingJoin.buildUri(code: code, characterName: member.characterName)
-        : null;
-
-    final text = deepLink != null
-        ? 'Reminder: You\'re invited to play ${member.characterName} in '
-              '"$title" on CastCircle.\n\nTap to join: $deepLink\n\n'
-              'Or enter code: $code'
-        : 'Reminder: You\'re invited to play ${member.characterName} in '
-              '"$title" on CastCircle. Download the app to get started.';
-
-    _shareWithOrigin(text, 'CastCircle Reminder');
+    final joinCode = production?.joinCode;
+    if (production == null || joinCode == null) return;
+    _shareWithOrigin(
+      inviteText(
+        productionTitle: production.title,
+        joinCode: joinCode,
+        characterName: member.characterName,
+        actorName: member.displayName.isEmpty ? null : member.displayName,
+        reminder: true,
+      ),
+      'CastCircle Reminder',
+    );
   }
 
   void _shareCastList(ParsedScript script, List<CastMemberModel> members) {
     final production = ref.read(currentProductionProvider);
     final buffer = StringBuffer();
     buffer.writeln('Cast List: ${production?.title ?? script.title}');
-    if (production?.joinCode != null) {
-      buffer.writeln('Join Code: ${production!.joinCode}');
+    if (production?.joinCode != null && !isOnThisDeviceOnly(production!)) {
+      buffer.writeln('Join Code: ${production.joinCode}');
     }
     buffer.writeln('=' * 30);
     buffer.writeln();
@@ -1474,135 +1563,6 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
             ],
           ),
         ),
-      ),
-    );
-  }
-}
-
-/// Visual invite card rendered off-screen and captured as an image.
-class _InviteCardWidget extends StatelessWidget {
-  final String productionTitle;
-  final String characterName;
-  final String joinCode;
-
-  const _InviteCardWidget({
-    required this.productionTitle,
-    required this.characterName,
-    required this.joinCode,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      width: 400,
-      padding: const EdgeInsets.all(32),
-      decoration: BoxDecoration(
-        gradient: const LinearGradient(
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-          colors: [Color(0xFF1a1a2e), Color(0xFF16213e)],
-        ),
-        borderRadius: BorderRadius.circular(20),
-      ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          // App branding
-          Row(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              Icon(Icons.theater_comedy, color: Colors.amber[300], size: 28),
-              const SizedBox(width: 8),
-              Text(
-                'CastCircle',
-                style: TextStyle(
-                  color: Colors.amber[300],
-                  fontSize: 20,
-                  fontWeight: FontWeight.bold,
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 24),
-          // "You're invited"
-          const Text(
-            'YOU\'RE INVITED',
-            style: TextStyle(
-              color: Colors.white70,
-              fontSize: 12,
-              letterSpacing: 3,
-              fontWeight: FontWeight.w500,
-            ),
-          ),
-          const SizedBox(height: 12),
-          // Production title
-          Text(
-            productionTitle,
-            textAlign: TextAlign.center,
-            style: const TextStyle(
-              color: Colors.white,
-              fontSize: 28,
-              fontWeight: FontWeight.bold,
-            ),
-          ),
-          const SizedBox(height: 16),
-          // Character
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 10),
-            decoration: BoxDecoration(
-              color: Colors.amber.withValues(alpha: 0.15),
-              borderRadius: BorderRadius.circular(30),
-              border: Border.all(color: Colors.amber.withValues(alpha: 0.3)),
-            ),
-            child: Text(
-              'as $characterName',
-              style: TextStyle(
-                color: Colors.amber[200],
-                fontSize: 18,
-                fontWeight: FontWeight.w600,
-              ),
-            ),
-          ),
-          const SizedBox(height: 28),
-          // Join code
-          const Text(
-            'JOIN CODE',
-            style: TextStyle(
-              color: Colors.white54,
-              fontSize: 11,
-              letterSpacing: 2,
-            ),
-          ),
-          const SizedBox(height: 8),
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 12),
-            decoration: BoxDecoration(
-              color: Colors.white.withValues(alpha: 0.1),
-              borderRadius: BorderRadius.circular(12),
-              border: Border.all(color: Colors.white.withValues(alpha: 0.2)),
-            ),
-            child: Text(
-              joinCode,
-              style: const TextStyle(
-                color: Colors.white,
-                fontSize: 36,
-                fontWeight: FontWeight.bold,
-                letterSpacing: 8,
-                fontFamily: 'monospace',
-              ),
-            ),
-          ),
-          const SizedBox(height: 24),
-          // Instructions
-          Text(
-            'Download CastCircle and enter the code above',
-            textAlign: TextAlign.center,
-            style: TextStyle(
-              color: Colors.white.withValues(alpha: 0.5),
-              fontSize: 12,
-            ),
-          ),
-        ],
       ),
     );
   }

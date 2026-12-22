@@ -12,7 +12,9 @@ import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
 
 import '../../core/theme/app_theme.dart';
+import '../../data/models/production_models.dart';
 import '../../data/models/script_models.dart';
+import '../../data/services/debug_log_service.dart';
 import '../../data/services/model_manager.dart';
 import '../../data/services/model_download_service.dart';
 import '../../data/services/script_export.dart';
@@ -21,9 +23,14 @@ import '../../data/services/tts_service.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../providers/production_providers.dart';
+import '../cast_manager/cloud_cast.dart';
+import '../cast_manager/share_production.dart';
+import '../home/home_screen.dart' show isOwnProduction;
+import '../rehearsal/rehearsal_labels.dart';
 import '../script_editor/cloud_sync_dialog.dart';
 import '../settings/settings_screen.dart';
 import '../../core/toast.dart';
+import 'cloud_script.dart';
 
 class ProductionHubScreen extends ConsumerStatefulWidget {
   const ProductionHubScreen({super.key});
@@ -82,10 +89,25 @@ class _ProductionHubScreenState extends ConsumerState<ProductionHubScreen> {
       );
     } else if (error != null && !_modelDownloadErrorShown) {
       _modelDownloadErrorShown = true;
-      ScaffoldMessenger.of(context).showAutoToast(
-        SnackBar(content: Text('AI model download failed: $error')),
-      );
+      _showDownloadFailed(error);
     }
+  }
+
+  void _showDownloadFailed(Object error) {
+    DebugLogService.instance.logError(
+      LogCategory.ai,
+      'Voice download from the hub failed',
+      error,
+    );
+    ScaffoldMessenger.of(context).showAutoToast(
+      const SnackBar(
+        content: Text(
+          'The voices couldn\'t be downloaded. Check your connection, then tap '
+          'the banner to try again.',
+        ),
+        duration: Duration(seconds: 6),
+      ),
+    );
   }
 
   Future<void> _startModelDownloads() async {
@@ -129,9 +151,7 @@ class _ProductionHubScreenState extends ConsumerState<ProductionHubScreen> {
     } catch (error) {
       if (!mounted) return;
       _modelDownloadErrorShown = true;
-      ScaffoldMessenger.of(context).showAutoToast(
-        SnackBar(content: Text('AI model download failed: $error')),
-      );
+      _showDownloadFailed(error);
     }
   }
 
@@ -149,25 +169,27 @@ class _ProductionHubScreenState extends ConsumerState<ProductionHubScreen> {
     }
 
     // Fallback: auto-select from cast membership
-    if (mounted) {
-      final castMembers = ref.read(castMembersProvider);
-      final supa = SupabaseService.instance;
-      final userId = supa.currentUser?.id;
-      if (userId != null) {
-        final myMembership = castMembers.where(
-          (m) => m.userId == userId && m.characterName.isNotEmpty,
-        );
-        if (myMembership.isNotEmpty) {
-          final charName = myMembership.first.characterName;
-          final script = ref.read(currentScriptProvider);
-          if (script != null &&
-              script.characters.any((c) => c.name == charName)) {
-            ref.read(rehearsalCharacterProvider.notifier).state = charName;
-            _saveCharacterChoice(charName);
-          }
-        }
-      }
-    }
+    if (!mounted) return;
+    final script = ref.read(currentScriptProvider);
+    final part = script == null ? null : _myParts(script).firstOrNull;
+    if (part != null) _chooseCharacter(part);
+  }
+
+  /// The parts this person holds in [script], in script order.
+  List<String> _myParts(ParsedScript script) {
+    final held = partsHeldBy(
+      SupabaseService.instance.currentUser?.id,
+      ref.read(castMembersProvider),
+    );
+    return [
+      for (final character in script.characters)
+        if (held.contains(character.name)) character.name,
+    ];
+  }
+
+  void _chooseCharacter(String? character) {
+    ref.read(rehearsalCharacterProvider.notifier).state = character;
+    _saveCharacterChoice(character);
   }
 
   Future<void> _saveCharacterChoice(String? character) async {
@@ -202,7 +224,8 @@ class _ProductionHubScreenState extends ConsumerState<ProductionHubScreen> {
       });
 
       if (!ready) {
-        if (!Platform.isMacOS) {
+        // Ask once. After "Later" the banner is reminder enough.
+        if (!Platform.isMacOS && prefs.getBool(_promptedForModelsKey) != true) {
           Future.delayed(const Duration(milliseconds: 500), () {
             if (mounted && !_modelsReady) _showModelPrompt();
           });
@@ -211,14 +234,18 @@ class _ProductionHubScreenState extends ConsumerState<ProductionHubScreen> {
     }
   }
 
-  void _showModelPrompt() {
-    showDialog(
+  static const _promptedForModelsKey = 'hub_model_prompt_answered';
+
+  Future<void> _showModelPrompt() async {
+    await showDialog<void>(
       context: context,
       builder: (context) => ModelDownloadPrompt(
         isAndroid: Platform.isAndroid,
         onDownload: () => unawaited(_startModelDownloads()),
       ),
     );
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_promptedForModelsKey, true);
   }
 
   @override
@@ -238,11 +265,26 @@ class _ProductionHubScreenState extends ConsumerState<ProductionHubScreen> {
     }
 
     final hasScript = script != null && script.lines.isNotEmpty;
+    // The script or the cast list can arrive after this screen opened.
+    ref.listen(currentScriptProvider, (previous, next) {
+      if (previous == null && next != null) _loadSavedCharacter();
+    });
+    ref.listen(castMembersProvider, (previous, next) {
+      if (ref.read(rehearsalCharacterProvider) == null) _loadSavedCharacter();
+    });
+    final canShare =
+        SupabaseService.instance.isSignedIn && canShareWithCast(production);
 
     return ResponsiveScaffold(
       appBar: AppBar(
         title: Text(production.title),
         actions: [
+          if (canShare)
+            IconButton(
+              icon: const Icon(Icons.group_add_outlined),
+              tooltip: 'Share with a cast',
+              onPressed: () => offerToShareWithCast(context, ref, production),
+            ),
           IconButton(
             icon: const Icon(Icons.close),
             tooltip: 'Back to productions',
@@ -253,22 +295,78 @@ class _ProductionHubScreenState extends ConsumerState<ProductionHubScreen> {
       drawer: _buildDrawer(context, hasScript),
       body: hasScript
           ? _buildMergedHub(context, script, myCharacter)
-          : _buildNoScriptView(context),
+          : _buildNoScriptView(context, production),
     );
   }
 
   // ── Merged hub: character + mode + scenes ─────────────
 
+  /// The controls stay put above the scene list where there is room. In
+  /// landscape, on a small screen or with large text they would leave the
+  /// list no space, so there everything scrolls together.
   Widget _buildMergedHub(
     BuildContext context,
     ParsedScript script,
     String? myCharacter,
   ) {
+    final sceneList = _buildSceneList(context, script, myCharacter);
+    final largeText = MediaQuery.textScalerOf(context).scale(14) > 14 * 1.3;
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final header = _buildHeader(
+          context,
+          script,
+          myCharacter,
+          roomForIcons: constraints.maxWidth >= 360 && !largeText,
+          stackModes: largeText && constraints.maxWidth < 480,
+        );
+        if (constraints.maxHeight < 520 || largeText) {
+          return CustomScrollView(
+            slivers: [
+              SliverToBoxAdapter(child: header),
+              SliverPadding(
+                padding: const EdgeInsets.all(16),
+                sliver: sceneList,
+              ),
+            ],
+          );
+        }
+        return Column(
+          children: [
+            header,
+            Expanded(
+              child: CustomScrollView(
+                slivers: [
+                  SliverPadding(
+                    padding: const EdgeInsets.all(16),
+                    sliver: sceneList,
+                  ),
+                ],
+              ),
+            ),
+          ],
+        );
+      },
+    );
+  }
+
+  /// Model banner, part, mode and act filter.
+  Widget _buildHeader(
+    BuildContext context,
+    ParsedScript script,
+    String? myCharacter, {
+    required bool roomForIcons,
+    required bool stackModes,
+  }) {
     final theme = Theme.of(context);
     final mode = ref.watch(rehearsalModeProvider);
     final hideLines = ref.watch(hideMyLinesProvider);
+    ref.watch(castMembersProvider);
+    final myParts = _myParts(script);
 
     return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         // ── Model download banner ──
         if (_checkedModels && !_modelsReady)
@@ -294,8 +392,8 @@ class _ProductionHubScreenState extends ConsumerState<ProductionHubScreen> {
                     Expanded(
                       child: Text(
                         _modelDownloadStarted
-                            ? 'AI model download started — tap for progress'
-                            : 'AI models not downloaded — tap to download',
+                            ? 'Voices are downloading. Tap to see progress'
+                            : 'Character voices aren\'t downloaded yet. Tap to get them',
                         style: theme.textTheme.bodySmall?.copyWith(
                           color: theme.colorScheme.onTertiaryContainer,
                         ),
@@ -312,129 +410,162 @@ class _ProductionHubScreenState extends ConsumerState<ProductionHubScreen> {
           ),
 
         // ── Pinned controls ──
-        Container(
+        Material(
           color: theme.colorScheme.surfaceContainerHighest,
-          padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              // Character dropdown (hidden in listen mode)
-              if (mode != RehearsalMode.readthrough)
-                DropdownButtonFormField<String>(
-                  value: script.characters.any((c) => c.name == myCharacter)
-                      ? myCharacter
-                      : null,
-                  decoration: const InputDecoration(
-                    border: OutlineInputBorder(),
-                    contentPadding: EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 8,
-                    ),
-                    hintText: 'Select your character',
-                    labelText: 'I am rehearsing as',
-                    isDense: true,
-                  ),
-                  items: script.characters.map((char) {
-                    final color = AppTheme.colorForCharacter(char.colorIndex);
-                    return DropdownMenuItem(
-                      value: char.name,
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          CircleAvatar(backgroundColor: color, radius: 8),
-                          const SizedBox(width: 8),
-                          Flexible(
-                            child: Text(
-                              char.name,
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                          ),
-                          const SizedBox(width: 8),
-                          Text(
-                            '${char.lineCount} lines',
-                            style: theme.textTheme.bodySmall,
-                          ),
-                        ],
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                // Character dropdown (hidden in listen mode)
+                if (mode != RehearsalMode.readthrough)
+                  DropdownButtonFormField<String>(
+                    // Rebuild when the part is chosen elsewhere (chips, picker).
+                    key: ValueKey(myCharacter),
+                    value: script.characters.any((c) => c.name == myCharacter)
+                        ? myCharacter
+                        : null,
+                    isExpanded: true,
+                    decoration: const InputDecoration(
+                      border: OutlineInputBorder(),
+                      contentPadding: EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 12,
                       ),
-                    );
-                  }).toList(),
-                  onChanged: (value) {
-                    ref.read(rehearsalCharacterProvider.notifier).state = value;
-                    _saveCharacterChoice(value);
-                  },
-                ),
-              const SizedBox(height: 12),
-              // Mode toggle + fast mode
-              Row(
-                children: [
-                  Expanded(
-                    child: SegmentedButton<RehearsalMode>(
-                      segments: const [
-                        ButtonSegment(
-                          value: RehearsalMode.readthrough,
-                          label: Text('Listen', style: TextStyle(fontSize: 12)),
-                          icon: Icon(Icons.play_circle_outline, size: 18),
-                        ),
-                        ButtonSegment(
-                          value: RehearsalMode.sceneReadthrough,
-                          label: Text('Read', style: TextStyle(fontSize: 12)),
-                          icon: Icon(Icons.playlist_play, size: 18),
-                        ),
-                        ButtonSegment(
-                          value: RehearsalMode.cuePractice,
-                          label: Text('Cue', style: TextStyle(fontSize: 12)),
-                          icon: Icon(Icons.skip_next, size: 18),
-                        ),
-                      ],
-                      selected: {mode},
-                      onSelectionChanged: (selected) {
-                        ref.read(rehearsalModeProvider.notifier).state =
-                            selected.first;
-                      },
+                      hintText: 'Select your character',
+                      labelText: 'I am rehearsing as',
+                      isDense: true,
                     ),
+                    items: script.characters.map((char) {
+                      final color = AppTheme.colorForCharacter(char.colorIndex);
+                      return DropdownMenuItem(
+                        value: char.name,
+                        child: Row(
+                          children: [
+                            CircleAvatar(backgroundColor: color, radius: 8),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                char.name,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Text(
+                              '${char.lineCount} lines',
+                              style: theme.textTheme.bodySmall,
+                            ),
+                          ],
+                        ),
+                      );
+                    }).toList(),
+                    onChanged: _chooseCharacter,
                   ),
-                  const SizedBox(width: 8),
-                  // Fast mode toggle (lightning bolt)
-                  IconButton(
-                    icon: Icon(
-                      Icons.bolt,
-                      color: ref.watch(fastModeEnabledProvider)
-                          ? Colors.amber
-                          : theme.colorScheme.onSurface.withValues(alpha: 0.3),
-                    ),
-                    tooltip: ref.watch(fastModeEnabledProvider)
-                        ? 'Fast mode ON'
-                        : 'Fast mode OFF',
-                    onPressed: () {
-                      ref.read(fastModeEnabledProvider.notifier).state = !ref
-                          .read(fastModeEnabledProvider);
-                    },
+                // Someone who doubles switches between their parts here.
+                if (mode != RehearsalMode.readthrough &&
+                    myParts.length > 1) ...[
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      Text('Your parts:', style: theme.textTheme.bodySmall),
+                      for (final part in myParts)
+                        ChoiceChip(
+                          label: Text(part),
+                          selected: part == myCharacter,
+                          onSelected: (_) => _chooseCharacter(part),
+                        ),
+                    ],
                   ),
                 ],
-              ),
-              // Hide my lines switch
-              SwitchListTile(
-                dense: true,
-                contentPadding: EdgeInsets.zero,
-                title: const Text('Hide my lines (blind rehearsal)'),
-                value: hideLines,
-                onChanged: (v) =>
-                    ref.read(hideMyLinesProvider.notifier).state = v,
-              ),
-            ],
+                const SizedBox(height: 12),
+                // Mode toggle + fast mode
+                Row(
+                  children: [
+                    Expanded(
+                      child: SegmentedButton<RehearsalMode>(
+                        direction: stackModes ? Axis.vertical : Axis.horizontal,
+                        segments: [
+                          for (final (value, icon) in const [
+                            (
+                              RehearsalMode.readthrough,
+                              Icons.play_circle_outline,
+                            ),
+                            (
+                              RehearsalMode.sceneReadthrough,
+                              Icons.playlist_play,
+                            ),
+                            (RehearsalMode.cuePractice, Icons.skip_next),
+                          ])
+                            ButtonSegment(
+                              value: value,
+                              label: Text(
+                                rehearsalModeLabel(value),
+                                style: const TextStyle(fontSize: 12),
+                              ),
+                              icon: roomForIcons ? Icon(icon, size: 18) : null,
+                            ),
+                        ],
+                        showSelectedIcon: roomForIcons,
+                        selected: {mode},
+                        onSelectionChanged: (selected) {
+                          ref.read(rehearsalModeProvider.notifier).state =
+                              selected.first;
+                        },
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    // Fast mode toggle (lightning bolt)
+                    IconButton(
+                      icon: Icon(
+                        Icons.bolt,
+                        color: ref.watch(fastModeEnabledProvider)
+                            ? Colors.amber
+                            : theme.colorScheme.onSurfaceVariant,
+                      ),
+                      tooltip: ref.watch(fastModeEnabledProvider)
+                          ? 'Fast mode ON'
+                          : 'Fast mode OFF',
+                      onPressed: () {
+                        ref.read(fastModeEnabledProvider.notifier).state = !ref
+                            .read(fastModeEnabledProvider);
+                      },
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  _modeDescription(mode),
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: theme.colorScheme.onSurfaceVariant,
+                  ),
+                ),
+                // Hide my lines switch
+                SwitchListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Hide my lines'),
+                  value: hideLines,
+                  onChanged: (v) =>
+                      ref.read(hideMyLinesProvider.notifier).state = v,
+                ),
+              ],
+            ),
           ),
         ),
 
         // ── Act filter chips ──
         if (script.acts.length > 1)
-          SizedBox(
-            height: 48,
-            child: ListView(
-              scrollDirection: Axis.horizontal,
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+          // Not a fixed height: the chips grow with the text size.
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+            child: Row(
               children: [
                 FilterChip(
                   label: const Text('All Acts'),
+                  labelStyle: _chipLabelStyle(theme, _filterAct == null),
                   selected: _filterAct == null,
                   onSelected: (_) => setState(() => _filterAct = null),
                 ),
@@ -444,6 +575,7 @@ class _ProductionHubScreenState extends ConsumerState<ProductionHubScreen> {
                     padding: const EdgeInsets.only(right: 8),
                     child: FilterChip(
                       label: Text(act),
+                      labelStyle: _chipLabelStyle(theme, _filterAct == act),
                       selected: _filterAct == act,
                       onSelected: (_) => setState(
                         () => _filterAct = _filterAct == act ? null : act,
@@ -454,9 +586,6 @@ class _ProductionHubScreenState extends ConsumerState<ProductionHubScreen> {
               ],
             ),
           ),
-
-        // ── Scene cards (scrollable) ──
-        Expanded(child: _buildSceneList(context, script, myCharacter)),
       ],
     );
   }
@@ -502,7 +631,9 @@ class _ProductionHubScreenState extends ConsumerState<ProductionHubScreen> {
     }
 
     if (scenes.isEmpty) {
-      return const Center(child: Text('No scenes detected'));
+      return const SliverToBoxAdapter(
+        child: Center(child: Text('No scenes detected')),
+      );
     }
 
     // Hoisted out of itemBuilder: an indexWhere over the cast per character
@@ -517,8 +648,7 @@ class _ProductionHubScreenState extends ConsumerState<ProductionHubScreen> {
     // list rebuild (mode toggles, filters) — O(sceneSize) allocation per row.
     final sceneCounts = _memoSceneCounts(script, myCharacter);
 
-    return ListView.builder(
-      padding: const EdgeInsets.all(16),
+    return SliverList.builder(
       itemCount: scenes.length,
       itemBuilder: (context, index) {
         final scene = scenes[index];
@@ -530,10 +660,7 @@ class _ProductionHubScreenState extends ConsumerState<ProductionHubScreen> {
           margin: const EdgeInsets.only(bottom: 12),
           clipBehavior: Clip.antiAlias,
           child: InkWell(
-            onTap: () {
-              ref.read(selectedSceneProvider.notifier).state = scene;
-              context.push('/rehearsal');
-            },
+            onTap: () => _startScene(script, scene),
             child: Container(
               padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
               decoration: BoxDecoration(
@@ -588,14 +715,18 @@ class _ProductionHubScreenState extends ConsumerState<ProductionHubScreen> {
                           ).colorScheme.onSurface.withValues(alpha: 0.5),
                         ),
                         const SizedBox(width: 4),
-                        Text(
-                          scene.location,
-                          style: Theme.of(context).textTheme.bodySmall
-                              ?.copyWith(
-                                color: Theme.of(
-                                  context,
-                                ).colorScheme.onSurface.withValues(alpha: 0.6),
-                              ),
+                        Expanded(
+                          child: Text(
+                            scene.location,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: Theme.of(context).textTheme.bodySmall
+                                ?.copyWith(
+                                  color: Theme.of(
+                                    context,
+                                  ).colorScheme.onSurfaceVariant,
+                                ),
+                          ),
                         ),
                       ],
                     ),
@@ -642,9 +773,7 @@ class _ProductionHubScreenState extends ConsumerState<ProductionHubScreen> {
                   Text(
                     '$totalDialogue lines total',
                     style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                      color: Theme.of(
-                        context,
-                      ).colorScheme.onSurface.withValues(alpha: 0.4),
+                      color: Theme.of(context).colorScheme.onSurfaceVariant,
                     ),
                   ),
                 ],
@@ -656,129 +785,237 @@ class _ProductionHubScreenState extends ConsumerState<ProductionHubScreen> {
     );
   }
 
+  static String _modeDescription(RehearsalMode mode) => switch (mode) {
+    RehearsalMode.readthrough => 'Hear the whole scene, your lines included.',
+    RehearsalMode.sceneReadthrough =>
+      'Hear everyone else, and say your lines when they come up.',
+    RehearsalMode.cuePractice => 'Only your lines and the one before each.',
+  };
+
+  /// The Material default leaves an unselected chip too faint to read.
+  static TextStyle _chipLabelStyle(ThemeData theme, bool selected) => TextStyle(
+    color: selected
+        ? theme.colorScheme.onSecondaryContainer
+        : theme.colorScheme.onSurface,
+  );
+
+  Future<void> _startScene(ParsedScript script, ScriptScene scene) async {
+    final character = ref.read(rehearsalCharacterProvider);
+    final hasPart = script.characters.any((c) => c.name == character);
+    // Without a part the scene would play straight past the actor's lines.
+    if (!hasPart &&
+        ref.read(rehearsalModeProvider) != RehearsalMode.readthrough) {
+      final choice = await _askWhoIsPlaying(script, scene);
+      if (choice == null || !mounted) return;
+      if (choice.isEmpty) {
+        ref.read(rehearsalModeProvider.notifier).state =
+            RehearsalMode.readthrough;
+      } else {
+        _chooseCharacter(choice);
+      }
+    }
+    ref.read(selectedSceneProvider.notifier).state = scene;
+    context.push('/rehearsal');
+  }
+
+  /// A character name, '' for "Just listen", or null if dismissed.
+  Future<String?> _askWhoIsPlaying(ParsedScript script, ScriptScene scene) {
+    final myParts = _myParts(script);
+    final others = script.characters
+        .map((c) => c.name)
+        .where((name) => !myParts.contains(name));
+    final names = [
+      ...myParts,
+      ...others.where(scene.characters.contains),
+      ...others.where((name) => !scene.characters.contains(name)),
+    ];
+    return showModalBottomSheet<String>(
+      context: context,
+      showDragHandle: true,
+      isScrollControlled: true,
+      constraints: BoxConstraints(
+        maxWidth: 560,
+        maxHeight: MediaQuery.sizeOf(context).height * 0.8,
+      ),
+      builder: (sheet) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              'Who are you playing?',
+              style: Theme.of(sheet).textTheme.titleLarge,
+            ),
+            const SizedBox(height: 8),
+            ListTile(
+              leading: const Icon(Icons.play_circle_outline),
+              title: const Text('Just listen'),
+              subtitle: const Text('Play the whole scene to me'),
+              onTap: () => Navigator.pop(sheet, ''),
+            ),
+            const Divider(height: 1),
+            Flexible(
+              child: ListView(
+                shrinkWrap: true,
+                children: [
+                  for (final name in names)
+                    ListTile(
+                      leading: Icon(
+                        myParts.contains(name) ? Icons.star : Icons.person,
+                      ),
+                      title: Text(name),
+                      subtitle: myParts.contains(name)
+                          ? const Text('Your part')
+                          : scene.characters.contains(name)
+                          ? null
+                          : const Text('Not in this scene'),
+                      onTap: () => Navigator.pop(sheet, name),
+                    ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   // ── Drawer (hamburger menu) ────────────────────────────
+
+  /// On a phone the drawer is open and has to close first. On a wide screen it
+  /// is a fixed sidebar: there is nothing to close, and popping would remove
+  /// the hub itself.
+  void _closeDrawerIfOpen(BuildContext drawerContext) {
+    final scaffold = Scaffold.maybeOf(drawerContext);
+    if (scaffold != null && scaffold.isDrawerOpen) scaffold.closeDrawer();
+  }
 
   Widget _buildDrawer(BuildContext context, bool hasScript) {
     final production = ref.read(currentProductionProvider)!;
     final isSignedIn = SupabaseService.instance.isSignedIn;
+    final mine = isOwnProduction(production);
+    final cloudBacked = !isOnThisDeviceOnly(production);
+    final colors = Theme.of(context).colorScheme;
 
     return Drawer(
       child: ListView(
         padding: EdgeInsets.zero,
         children: [
           DrawerHeader(
-            decoration: BoxDecoration(
-              color: Theme.of(context).colorScheme.primaryContainer,
-            ),
+            decoration: BoxDecoration(color: colors.primaryContainer),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               mainAxisAlignment: MainAxisAlignment.end,
               children: [
-                Text(
-                  production.title,
-                  style: Theme.of(context).textTheme.titleLarge?.copyWith(
-                    color: Theme.of(context).colorScheme.onPrimaryContainer,
+                Flexible(
+                  child: Text(
+                    production.title,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: Theme.of(context).textTheme.titleLarge?.copyWith(
+                      color: colors.onPrimaryContainer,
+                    ),
                   ),
                 ),
                 const SizedBox(height: 4),
                 Text(
-                  production.status.name.toUpperCase(),
+                  mine ? 'Created by you' : 'You joined this production',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
                   style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                    color: Theme.of(
-                      context,
-                    ).colorScheme.onPrimaryContainer.withValues(alpha: 0.7),
+                    color: colors.onPrimaryContainer,
                   ),
                 ),
               ],
             ),
           ),
           // ── Script Setup ──
-          _drawerSection('Script'),
-          if (!hasScript)
-            _drawerItem(Icons.upload_file, 'Import Script', () {
-              Navigator.pop(context);
-              context.push('/import');
-            })
-          else ...[
-            _drawerItem(Icons.edit_note, 'Edit Script', () {
-              Navigator.pop(context);
-              context.push('/editor');
-            }),
-            _drawerItem(Icons.person_search, 'Characters', () {
-              Navigator.pop(context);
-              context.push('/characters');
-            }),
-            _drawerItem(Icons.auto_awesome_mosaic, 'Scenes', () {
-              Navigator.pop(context);
-              context.push('/scenes');
-            }),
+          if (hasScript || mine) _drawerSection('Script'),
+          if (!hasScript) ...[
+            // Only the director adds the script. A joined actor who imported
+            // one would get a private copy that matches nobody's recordings.
+            if (mine)
+              _drawerPage(Icons.upload_file, 'Import Script', '/import'),
+          ] else ...[
+            _drawerPage(Icons.edit_note, 'Edit Script', '/editor'),
+            _drawerPage(Icons.person_search, 'Characters', '/characters'),
+            _drawerPage(Icons.auto_awesome_mosaic, 'Scenes', '/scenes'),
           ],
-          const Divider(),
+          if (hasScript || mine) const Divider(),
           // ── Cast & Recording ──
           _drawerSection('Cast & Recording'),
-          _drawerItem(Icons.people_outline, 'Manage Cast', () {
-            Navigator.pop(context);
-            context.push('/cast');
-          }),
-          if (hasScript)
-            _drawerItem(Icons.mic, 'Record Lines', () {
-              Navigator.pop(context);
-              context.push('/record');
-            }),
-          if (hasScript)
-            _drawerItem(Icons.library_music, 'Browse Recordings', () {
-              Navigator.pop(context);
-              context.push('/recordings');
-            }),
+          _drawerPage(
+            Icons.people_outline,
+            mine ? 'Manage Cast' : 'Cast',
+            '/cast',
+          ),
+          if (hasScript) ...[
+            _drawerPage(Icons.mic, 'Record Lines', '/record'),
+            _drawerPage(
+              Icons.library_music,
+              'Browse Recordings',
+              '/recordings',
+            ),
+          ],
           const Divider(),
           // ── Cloud Sync ──
-          if (isSignedIn) ...[
+          if (isSignedIn && canShareWithCast(production)) ...[
             _drawerSection('Cloud'),
-            _drawerItem(Icons.cloud_upload, 'Push Script to Cloud', () {
-              Navigator.pop(context);
-              _pushToCloud(context);
-            }),
-            _drawerItem(Icons.cloud_download, 'Pull from Cloud', () {
-              Navigator.pop(context);
-              _syncFromCloud(context);
-            }),
+            _drawerItem(
+              Icons.group_add_outlined,
+              'Share with a cast',
+              () => offerToShareWithCast(context, ref, production),
+            ),
+            const Divider(),
+          ],
+          if (isSignedIn && cloudBacked) ...[
+            _drawerSection('Cloud'),
+            if (mine)
+              _drawerItem(
+                Icons.cloud_upload,
+                'Push Script to Cloud',
+                () => _pushToCloud(context),
+              ),
+            _drawerItem(
+              Icons.cloud_download,
+              'Pull from Cloud',
+              () => _syncFromCloud(context),
+            ),
             const Divider(),
           ],
           // ── Export ──
           if (hasScript) ...[
             _drawerSection('Export'),
-            _drawerItem(Icons.text_snippet, 'Export as Text', () {
-              Navigator.pop(context);
-              _export(context, 'plain');
-            }),
-            _drawerItem(Icons.article, 'Export as Markdown', () {
-              Navigator.pop(context);
-              _export(context, 'markdown');
-            }),
+            _drawerItem(
+              Icons.text_snippet,
+              'Export as Text',
+              () => _export(context, 'plain'),
+            ),
+            _drawerItem(
+              Icons.article,
+              'Export as Markdown',
+              () => _export(context, 'markdown'),
+            ),
             const Divider(),
           ],
           // ── Voices & History ──
-          _drawerItem(Icons.record_voice_over, 'Voice Preset & Config', () {
-            Navigator.pop(context);
-            context.push('/voice-config');
-          }),
-          _drawerItem(Icons.history, 'Rehearsal History', () {
-            Navigator.pop(context);
-            context.push('/history');
-          }),
+          _drawerPage(
+            Icons.record_voice_over,
+            'Voice Preset & Config',
+            '/voice-config',
+          ),
+          _drawerPage(Icons.history, 'Rehearsal History', '/history'),
           _drawerItem(Icons.smart_toy, 'AI Models', () async {
-            Navigator.pop(context);
             await context.push('/ai-models');
-            _checkModels();
+            if (mounted) _checkModels();
           }),
-          _drawerItem(Icons.settings, 'Settings', () {
-            Navigator.pop(context);
-            context.push('/settings');
-          }),
+          _drawerPage(Icons.settings, 'Settings', '/settings'),
         ],
       ),
     );
   }
+
+  Widget _drawerPage(IconData icon, String label, String route) =>
+      _drawerItem(icon, label, () => context.push(route));
 
   Widget _drawerSection(String title) {
     return Padding(
@@ -794,19 +1031,45 @@ class _ProductionHubScreenState extends ConsumerState<ProductionHubScreen> {
   }
 
   Widget _drawerItem(IconData icon, String label, VoidCallback onTap) {
-    return ListTile(
-      leading: Icon(icon),
-      title: Text(label),
-      dense: true,
-      onTap: onTap,
+    return Builder(
+      builder: (drawerContext) => ListTile(
+        leading: Icon(icon),
+        title: Text(label),
+        dense: true,
+        onTap: () {
+          _closeDrawerIfOpen(drawerContext);
+          onTap();
+        },
+      ),
     );
   }
 
   // ── No script state ────────────────────────────────────
 
-  Widget _buildNoScriptView(BuildContext context) {
+  Widget _buildNoScriptView(BuildContext context, Production production) {
+    final mine = isOwnProduction(production);
+    final state = ref.watch(cloudScriptStateProvider(production.id));
+    final checking = state == CloudScriptState.checking;
+    final (title, detail) = mine
+        ? ('No script imported yet', 'Import a script to start rehearsing.')
+        : switch (state) {
+            CloudScriptState.checking => (
+              'Getting the script…',
+              'It will open here as soon as it arrives.',
+            ),
+            CloudScriptState.none => (
+              'No script yet',
+              'Your director hasn\'t added the script yet. It will appear '
+                  'here once they do.',
+            ),
+            _ => (
+              'Couldn\'t load the script',
+              'Check your connection and try again.',
+            ),
+          };
+    final theme = Theme.of(context);
     return Center(
-      child: Padding(
+      child: SingleChildScrollView(
         padding: const EdgeInsets.all(32),
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -814,30 +1077,45 @@ class _ProductionHubScreenState extends ConsumerState<ProductionHubScreen> {
             Icon(
               Icons.description_outlined,
               size: 80,
-              color: Theme.of(
-                context,
-              ).colorScheme.primary.withValues(alpha: 0.5),
+              color: theme.colorScheme.primary.withValues(alpha: 0.5),
             ),
             const SizedBox(height: 24),
             Text(
-              'No script imported yet',
-              style: Theme.of(context).textTheme.headlineSmall,
+              title,
+              textAlign: TextAlign.center,
+              style: theme.textTheme.headlineSmall,
             ),
             const SizedBox(height: 8),
             Text(
-              'Import a script to start rehearsing.',
-              style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                color: Theme.of(
-                  context,
-                ).colorScheme.onSurface.withValues(alpha: 0.6),
+              detail,
+              textAlign: TextAlign.center,
+              style: theme.textTheme.bodyMedium?.copyWith(
+                color: theme.colorScheme.onSurfaceVariant,
               ),
             ),
             const SizedBox(height: 24),
-            FilledButton.icon(
-              onPressed: () => context.push('/import'),
-              icon: const Icon(Icons.upload_file),
-              label: const Text('Import Script'),
-            ),
+            if (mine)
+              FilledButton.icon(
+                onPressed: () => context.push('/import'),
+                icon: const Icon(Icons.upload_file),
+                label: const Text('Import Script'),
+              )
+            else
+              FilledButton.icon(
+                onPressed: checking
+                    ? null
+                    : () => pullCloudScript(ref, production),
+                icon: checking
+                    ? const SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.refresh),
+                label: Text(
+                  state == CloudScriptState.none ? 'Check again' : 'Try again',
+                ),
+              ),
           ],
         ),
       ),
@@ -857,11 +1135,22 @@ class _ProductionHubScreenState extends ConsumerState<ProductionHubScreen> {
           ),
         );
       }
-    } catch (e) {
+    } catch (e, stack) {
+      DebugLogService.instance.logError(
+        LogCategory.network,
+        'Manual script push failed',
+        e,
+        stack,
+      );
       if (context.mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showAutoToast(SnackBar(content: Text('Push failed: $e')));
+        ScaffoldMessenger.of(context).showAutoToast(
+          const SnackBar(
+            content: Text(
+              'Couldn\'t send the script to your cast. It is saved on this '
+              'device. Check your connection and try again.',
+            ),
+          ),
+        );
       }
     }
   }
@@ -871,12 +1160,12 @@ class _ProductionHubScreenState extends ConsumerState<ProductionHubScreen> {
     if (production == null) return;
 
     try {
-      final cloudLines = await fetchCloudScriptLines(production.id);
-      if (cloudLines == null || cloudLines.isEmpty) {
+      final cloudLines = await readSharedScript(production.id);
+      if (cloudLines.isEmpty) {
         if (context.mounted) {
-          ScaffoldMessenger.of(
-            context,
-          ).showAutoToast(const SnackBar(content: Text('No script in cloud')));
+          ScaffoldMessenger.of(context).showAutoToast(
+            const SnackBar(content: Text('No script has been shared yet')),
+          );
         }
         return;
       }
@@ -895,7 +1184,7 @@ class _ProductionHubScreenState extends ConsumerState<ProductionHubScreen> {
           ).every((diff) => diff.type == DiffType.unchanged)) {
         if (context.mounted) {
           ScaffoldMessenger.of(context).showAutoToast(
-            const SnackBar(content: Text('Local script is already up to date')),
+            const SnackBar(content: Text('You already have the latest script')),
           );
         }
         return;
@@ -913,13 +1202,14 @@ class _ProductionHubScreenState extends ConsumerState<ProductionHubScreen> {
 
       if (!shouldReplaceLocal) {
         if (context.mounted) {
-          ScaffoldMessenger.of(
-            context,
-          ).showAutoToast(const SnackBar(content: Text('Kept local script')));
+          ScaffoldMessenger.of(context).showAutoToast(
+            const SnackBar(content: Text('Kept the script on this device')),
+          );
         }
         return;
       }
 
+      if (ref.read(currentProductionProvider)?.id != production.id) return;
       ref.read(currentScriptProvider.notifier).state = cloudScript;
       // Local-only: this script just came FROM the cloud — persistScript
       // would push it straight back (an unnecessary delete+reinsert window
@@ -928,16 +1218,25 @@ class _ProductionHubScreenState extends ConsumerState<ProductionHubScreen> {
 
       if (context.mounted) {
         ScaffoldMessenger.of(context).showAutoToast(
-          SnackBar(
-            content: Text('Loaded ${cloudLines.length} lines from cloud'),
-          ),
+          SnackBar(content: Text('Loaded ${cloudLines.length} shared lines')),
         );
       }
-    } catch (e) {
+    } catch (e, stack) {
+      DebugLogService.instance.logError(
+        LogCategory.network,
+        'Manual script pull failed',
+        e,
+        stack,
+      );
       if (context.mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showAutoToast(SnackBar(content: Text('Sync failed: $e')));
+        ScaffoldMessenger.of(context).showAutoToast(
+          const SnackBar(
+            content: Text(
+              'Couldn\'t load the shared script. Nothing here was changed. '
+              'Check your connection and try again.',
+            ),
+          ),
+        );
       }
     }
   }
@@ -982,11 +1281,19 @@ class _ProductionHubScreenState extends ConsumerState<ProductionHubScreen> {
             ? box.localToGlobal(Offset.zero) & box.size
             : Rect.zero,
       );
-    } catch (e) {
+    } catch (e, stack) {
+      DebugLogService.instance.logError(
+        LogCategory.general,
+        'Script export failed',
+        e,
+        stack,
+      );
       if (!context.mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showAutoToast(SnackBar(content: Text('Export failed: $e')));
+      ScaffoldMessenger.of(context).showAutoToast(
+        const SnackBar(
+          content: Text('Couldn\'t export the script. Please try again.'),
+        ),
+      );
     }
   }
 }
