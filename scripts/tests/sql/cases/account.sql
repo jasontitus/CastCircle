@@ -14,6 +14,9 @@ select join_production('33333333-3333-4333-8333-333333333333', 'ANNANN', 'THREE'
 select t.record('33333333-3333-4333-8333-333333333333', 1, 'raj-in-anns', '2026-12-01');
 select t.record(t.p1(), 6, 'raj', '2026-12-01');
 select t.admin();
+-- A stray row that still names one of her files.
+insert into recordings(production_id, line_id, user_id, audio_url, object_name)
+  values (t.p1(), t.line(t.p1(), 4)::text, t.b(), 'u', t.object(t.p1(), 1, 'ann1'));
 insert into cast_members_duplicate_archive select cm.*, cm.id, now() from cast_members cm where user_id = t.a();
 
 select t.sign_in(t.d());
@@ -25,6 +28,9 @@ select t.sign_in(t.a());
 select t.eq('own production only', account_deletion_impact(),
   '[{"production_id":"33333333-3333-4333-8333-333333333333","title":"Ann''s play","cast_count":1}]'::jsonb);
 
+select t.admin();
+insert into recording_object_cleanup(production_id, requested_by, object_name) values (t.p1(), t.a(), t.object(t.p1(), 6, 'raj'));
+select t.sign_in(t.a());
 select t.eq('refuses before preparation', delete_account(), false);
 select prepare_account_deletion() as files \gset
 select t.eq('her files and those in her production', jsonb_array_length(:'files'::jsonb), 4);
@@ -47,8 +53,22 @@ select t.eq('no trace', (select count(*) from cast_members where user_id = t.a()
   + (select count(*) from cast_members_duplicate_archive) + (select count(*) from recording_object_cleanup)
   + (select count(*) from storage.objects where owner_id = t.a()::text), 0::bigint);
 select t.eq('other people keep theirs', (select array_agg(title order by title) from productions), array['Hamlet', 'Macbeth']);
-select t.eq('other takes stay', (select array_agg(substring(object_name from '[^/]+$')) from recordings), array['raj.m4a']);
+select t.eq('other takes stay', (select array_agg(substring(object_name from '[^/]+$') order by line_id desc) from recordings where user_id = t.b()),
+  array['raj.m4a', 'ann1.m4a']);
 select t.eq('other accounts stay', (select count(*) from auth.users), 3::bigint);
+
+-- The last step waits for the file, and then for its acknowledgement.
+select t.sign_in(t.x());
+select join_production(t.p1()::text, 'ABCDEF', '', 'Sam');
+select t.upload(t.object(t.p1(), 2, 'sam'));
+delete from cast_members where user_id = t.x();
+select t.eq('a file nobody listed', delete_account(), false);
+select prepare_account_deletion()->0->>'id' as job \gset
+select t.storage_remove(t.object(t.p1(), 2, 'sam'));
+select t.eq('not acknowledged', delete_account(), false);
+select t.eq('acknowledged', complete_recording_cleanup(:'job'), true);
+select t.eq('gone', delete_account(), true);
+select t.admin();
 
 -- A new table that points at auth.users without a cascade would make account
 -- deletion fail. Handle it in prepare_account_deletion, then list it here.

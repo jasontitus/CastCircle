@@ -108,10 +108,11 @@ select t.eq('production counts', (select array[script_line_count, script_scene_c
 select t.sign_in(t.d());
 select t.fails('lines of another production by id', $$select replace_script(t.p2(),
   jsonb_build_array(t.edit(t.p1(), 2, jsonb_build_object('production_id', t.p2(), 'order_index', 0))), '[]')$$,
-  'P0001', '%owned by another production%');
+  'CC004', '%owned by another production%') as taken \gset
+select t.eq('names the ids', :'taken'::jsonb, jsonb_build_array(t.line(t.p1(), 2)));
 select t.fails('the same through changes', $$select save_script_changes(t.p2(), t.revision(t.p2()),
   jsonb_build_array(t.edit(t.p1(), 2, jsonb_build_object('production_id', t.p2(), 'order_index', 6))), '{}', t.scenes(t.p2(), 6), 7)$$,
-  'P0001', '%owned by another production%');
+  'CC004', '%owned by another production%');
 select t.fails('duplicate order', $$select replace_script(t.p2(), t.lines(t.p2(), 2) || t.edit(t.p2(), 3, '{"order_index":0}'), '[]')$$, 'P0001', '%duplicate%');
 select t.fails('null lines', $$select replace_script(t.p2(), null, '[]')$$, 'P0001', '%arrays%');
 select t.fails('null scenes', $$select save_script_changes(t.p2(), t.revision(t.p2()), '[]', '{}', null, 6)$$, 'P0001', '%arrays%');

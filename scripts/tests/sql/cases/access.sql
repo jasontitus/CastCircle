@@ -19,6 +19,12 @@ select t.eq('every definer function pins its search_path',
   (select array_agg(proname::text) from pg_proc where pronamespace = 'public'::regnamespace and prosecdef
      and proname <> 'handle_new_user' and not coalesce(proconfig::text, '') like '%search_path=public%'), null);
 
+-- Something to find: a take with its audio, in a production Raj is also in.
+select t.sign_in(t.a());
+select t.record(t.p1(), 3, 'private', '2026-12-01');
+select t.sign_in(t.b());
+select t.eq('a castmate sees the take and its audio', (select count(*) from recordings) + (select count(*) from storage.objects), 2::bigint);
+
 -- Signed out.
 select t.sign_out();
 select t.fails('anon: ' || call, 'select ' || call, '42501') from unnest(array[
@@ -27,7 +33,9 @@ select t.fails('anon: ' || call, 'select ' || call, '42501') from unnest(array[
   $$join_production(t.p1()::text, 'ABCDEF')$$, $$claim_cast_invitation('cccccccc-0000-4000-8000-000000000002', 'ABCDEF')$$,
   $$create_cast_invitation(null, t.p1(), 'X', '', null, 'actor')$$, $$create_production(null, 'x', 'x')$$]) call;
 select t.eq('anon reads nothing', (select count(*) from productions) + (select count(*) from script_lines)
-  + (select count(*) from cast_members) + (select count(*) from recordings), 0::bigint);
+  + (select count(*) from script_scenes) + (select count(*) from cast_members) + (select count(*) from recordings)
+  + (select count(*) from storage.objects), 0::bigint);
+select t.fails('anon upload', $$select t.upload(t.object(t.p1(), 1, 'anon'))$$, '42501');
 
 -- A member who is not the organizer, then a stranger.
 select t.admin();
@@ -45,6 +53,16 @@ begin
   perform t.fails('helper', $q$select release_recorded_lines(t.p1(), '{}', '{}', auth.uid())$q$, '42501');
   perform t.fails('helper', $q$select write_script_lines(t.p1(), '[]')$q$, '42501');
   perform t.fails('direct line insert', $q$insert into script_lines(production_id, order_index) values (t.p1(), 99)$q$, '42501');
+  perform t.fails('direct take', $q$insert into recordings(production_id, line_id, user_id, audio_url)
+    values (t.p1(), t.line(t.p1(), 2)::text, auth.uid(), 'u')$q$, '42501');
+  -- Without a policy these find no rows, and report no error.
+  update script_lines set line_text = 'hacked';
+  delete from script_lines;
+  update recordings set audio_url = 'hacked';
+  delete from recordings;
+  update productions set locale = 'hacked';
+  delete from productions;
+  perform t.eq('cannot remove a castmate''s audio', t.storage_remove(t.object(t.p1(), 3, 'private')), 0);
 end $$;
 select t.admin();
 select t.script(t.p1()) as before \gset
@@ -53,11 +71,14 @@ select t.not_organizer();
 select t.sign_in(t.x());
 select t.not_organizer();
 select t.eq('a stranger reads nothing', (select count(*) from productions) + (select count(*) from script_lines)
-  + (select count(*) from cast_members) + (select count(*) from recordings) + (select count(*) from storage.objects), 0::bigint);
+  + (select count(*) from script_scenes) + (select count(*) from cast_members) + (select count(*) from recordings)
+  + (select count(*) from storage.objects), 0::bigint);
 select t.eq('a stranger has nothing to delete', prepare_account_deletion(), '[]'::jsonb);
 select t.eq('a stranger deletes only their own account', delete_account(), true);
 select t.admin();
 select t.eq('script untouched', t.script(t.p1()), :'before');
+select t.eq('productions untouched', (select count(*) from productions where locale = 'en-US'), 2::bigint);
+select t.eq('take untouched', (select count(*) from recordings where audio_url <> 'hacked'), 1::bigint);
 select t.eq('everyone else is still here', (select count(*) from auth.users), 3::bigint);
 
 -- Someone else's cleanup work.
@@ -70,3 +91,25 @@ select t.eq('cannot claim', claim_recording_cleanup(t.p1(), t.b())::text, '[]');
 select t.eq('cannot acknowledge', complete_recording_cleanup(:'job'), false);
 select t.eq('cannot delete the file', t.storage_remove(t.object(t.p1(), 1, 'one')), 0);
 select t.fails('cannot read the queue', 'select * from recording_object_cleanup', '42501');
+
+-- What clients write to productions directly. Everything else goes through an RPC.
+select t.sign_in(t.d());
+update productions set voice_preset = 'victorian_english' where id = t.p1() returning t.eq('build 168: voice', id, t.p1());
+update productions set locale = 'en-GB' where id = t.p1() returning t.eq('build 168: dialect', id, t.p1());
+select t.eq('both are saved', (select array[voice_preset, locale] from productions where id = t.p1()), array['victorian_english', 'en-GB']);
+select t.fails('choosing a code', $$insert into productions(title, organizer_id, join_code) values ('x', t.d(), 'NEWNEW')$$, '42501');
+select t.fails('changing a code', $$update productions set join_code = 'NEWNEW' where id = t.p1()$$, '42501');
+select t.fails('changing the revision', $$update productions set script_revision = null where id = t.p1()$$, '42501');
+select t.fails('for someone else', $$insert into productions(title, organizer_id, status) values ('x', t.a(), 'draft')$$, '42501');
+-- New productions and code lookups share one limit; retrying an existing one is free.
+select t.sign_in(t.b());
+select create_production(t.scene(t.p1(), n), 'Play ' || n, 'RAJ' || n) from generate_series(1, 20) n;
+select t.fails('too many', $$select create_production(null, 'One more', 'RAJ21')$$, 'P0001', 'Too many join-code attempts%');
+select t.eq('a retry still answers', create_production(t.scene(t.p1(), 1), 'Play 1', 'RAJ1')->>'title', 'Play 1');
+-- Acknowledging someone else's cleanup, once the file is gone.
+select t.sign_in(t.b());
+select t.storage_remove(t.object(t.p1(), 1, 'one'));
+select t.sign_in(t.a());
+select t.eq('still not theirs to acknowledge', complete_recording_cleanup(:'job'), false);
+select t.sign_in(t.b());
+select t.eq('but Raj''s', complete_recording_cleanup(:'job'), true);

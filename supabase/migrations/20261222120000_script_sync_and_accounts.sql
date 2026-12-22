@@ -9,6 +9,7 @@
 --   CC001  the script changed since p_base_revision   (detail: current revision)
 --   CC002  recorded lines would be removed            (detail: JSON list)
 --   CC003  the change list does not produce the expected script
+--   CC004  another production has these ids           (detail: JSON list)
 
 begin;
 
@@ -164,7 +165,8 @@ begin
 end;
 $$;
 
--- Call with the script lock held.
+-- Ids are unique across productions. Call before writing and again afterwards:
+-- another production may add a row with the same id in between.
 create or replace function public.check_script_ownership(
   p_production_id uuid,
   p_lines jsonb,
@@ -174,19 +176,24 @@ returns void
 language plpgsql
 set search_path = public
 as $$
+declare
+  taken jsonb;
 begin
-  if exists (
-    select 1 from public.script_lines sl
+  select jsonb_agg(id order by id) into taken
+  from (
+    select sl.id from public.script_lines sl
     join jsonb_array_elements(p_lines) payload
       on (payload->>'id')::uuid = sl.id
     where sl.production_id <> p_production_id
-  ) or exists (
-    select 1 from public.script_scenes ss
+    union all
+    select ss.id from public.script_scenes ss
     join jsonb_array_elements(p_scenes) payload
       on (payload->>'id')::uuid = ss.id
     where ss.production_id <> p_production_id
-  ) then
-    raise exception 'Script payload contains ids owned by another production';
+  ) elsewhere;
+  if taken is not null then
+    raise exception 'Script payload contains ids owned by another production'
+      using errcode = 'CC004', detail = taken::text;
   end if;
 end;
 $$;
@@ -454,6 +461,7 @@ begin
 
   perform public.write_script_lines(p_production_id, p_lines);
   perform public.write_script_scenes(p_production_id, p_scenes);
+  perform public.check_script_ownership(p_production_id, p_lines, p_scenes);
 
   update public.productions
   set script_revision = revision,
@@ -566,6 +574,7 @@ begin
   end if;
 
   perform public.write_script_scenes(p_production_id, p_scenes);
+  perform public.check_script_ownership(p_production_id, p_upserts, p_scenes);
 
   update public.productions
   set script_revision = revision,
@@ -867,6 +876,12 @@ begin
   if nullif(btrim(p_title), '') is null or nullif(btrim(p_join_code), '') is null then
     raise exception 'Production title and join code are required';
   end if;
+  -- Shares its limit with join-code lookups. A retry of one that exists is free.
+  if not exists (
+    select 1 from public.productions p where p.id = production_uuid
+  ) then
+    perform public.check_join_rate_limit();
+  end if;
 
   insert into public.productions
     (id, title, organizer_id, status, join_code)
@@ -912,6 +927,70 @@ begin
   );
 end;
 $$;
+
+-- ── Every organizer is in the cast ──────────────────────────
+-- Productions made directly, as the web page did until build 168, had no cast
+-- row for their organizer, who then could not read the script back.
+create or replace function public.add_production_organizer()
+returns trigger
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  insert into public.cast_members (production_id, user_id, role, joined_at)
+  values (new.id, new.organizer_id, 'organizer', now())
+  on conflict do nothing;
+  return null;
+end;
+$$;
+
+drop trigger if exists add_production_organizer on public.productions;
+create trigger add_production_organizer
+after insert on public.productions
+for each row execute function public.add_production_organizer();
+
+insert into public.cast_members (production_id, user_id, role, joined_at)
+select p.id, p.organizer_id, 'organizer', p.created_at
+from public.productions p
+where not exists (
+  select 1 from public.cast_members cm
+  where cm.production_id = p.id
+    and cm.user_id = p.organizer_id
+    and cm.role = 'organizer'
+)
+on conflict (production_id, user_id, (coalesce(character_name, '')))
+  where user_id is not null
+do update set role = 'organizer';
+
+drop policy if exists "Members read script lines" on public.script_lines;
+create policy "Members read script lines"
+  on public.script_lines for select
+  to authenticated
+  using (
+    public.is_production_member(production_id, auth.uid())
+    or public.is_production_organizer(production_id, auth.uid())
+  );
+
+drop policy if exists "Cast members can read script scenes" on public.script_scenes;
+create policy "Cast members can read script scenes"
+  on public.script_scenes for select
+  to authenticated
+  using (
+    public.is_production_member(production_id, auth.uid())
+    or public.is_production_organizer(production_id, auth.uid())
+  );
+
+-- ── What clients may write directly ─────────────────────────
+-- productions: a new one by title (web page until build 168), and the two
+-- settings the app changes. Everything else goes through an RPC.
+revoke insert, update on public.productions from anon, authenticated;
+grant insert (title, organizer_id, status) on public.productions
+  to authenticated;
+grant update (voice_preset, locale) on public.productions to authenticated;
+
+-- recordings: RPC only.
+drop policy if exists "Members insert own recordings" on public.recordings;
 
 -- ── Recording saves keep the newest take ────────────────────
 -- A clock far in the future must not block every later take.
@@ -1103,8 +1182,8 @@ end;
 $$;
 
 -- ── Production deletion takes the script lock ───────────────
--- Unchanged apart from the lock, which keeps it from deadlocking with a script
--- save now that saves no longer lock whole tables.
+-- The lock keeps it from deadlocking with a script save now that saves no
+-- longer lock whole tables.
 create or replace function public.delete_production(p_production_id uuid)
 returns json
 language plpgsql
@@ -1139,17 +1218,14 @@ begin
     lock table storage.objects in share row exclusive mode;
     insert into public.recording_object_cleanup
       (production_id, line_id, requested_by, object_name)
-    select
-      p_production_id,
-      (
-        select min(r.line_id)
-        from public.recordings r
-        where r.production_id = p_production_id
-          and r.object_name = object.name
-      ),
-      caller,
-      object.name
+    select p_production_id, take.line_id, caller, object.name
     from storage.objects object
+    left join (
+      select r.object_name, min(r.line_id) as line_id
+      from public.recordings r
+      where r.production_id = p_production_id
+      group by r.object_name
+    ) take on take.object_name = object.name
     where object.bucket_id = 'recordings'
       and public.recording_object_production(object.name) = p_production_id
     on conflict (requested_by, object_name) do update set
@@ -1165,7 +1241,9 @@ begin
     where cleanup.production_id = p_production_id
       and cleanup.requested_by = caller
   ) into recovering;
-  return json_build_object('deleted', owner_id = caller or recovering);
+  -- False when it is already gone; owner_id is NULL then.
+  return json_build_object(
+    'deleted', coalesce(owner_id = caller, false) or recovering);
 end;
 $$;
 
@@ -1251,12 +1329,19 @@ begin
     and object.owner_id::text = caller::text
   on conflict (requested_by, object_name) do nothing;
 
-  -- An entry for a file that a current take uses must never be handed out.
+  -- Somebody else's file that a current take uses must never be handed out.
+  -- Their own files go, whatever refers to them.
   delete from public.recording_object_cleanup cleanup
   where cleanup.requested_by = caller
     and exists (
       select 1 from public.recordings r
       where r.object_name = cleanup.object_name
+    )
+    and not exists (
+      select 1 from storage.objects object
+      where object.bucket_id = 'recordings'
+        and object.name = cleanup.object_name
+        and object.owner_id::text = caller::text
     );
 
   with claimed as (
@@ -1336,6 +1421,7 @@ begin
         'write_script_lines',
         'write_script_scenes',
         'enforce_recording_line_reference',
+        'add_production_organizer',
         'replace_script',
         'save_script_changes',
         'join_production',
