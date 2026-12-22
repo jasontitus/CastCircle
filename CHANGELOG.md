@@ -43,6 +43,10 @@ Apply migration `20261222120000` before shipping; see `docs/RELEASING.md`.
   import brings the old script back, and an unsaved edit is still there after
   opening another production.
 - Uploading no longer gets stuck when the phone's storage is full.
+- When many takes cannot be sent, one message says how many. New recordings and
+  deletions no longer wait for a long first sync.
+- A take that was replaced by a newer one from another device is labelled so and
+  no longer counts as "not shared yet".
 - Script text no longer ends up in the support log when saving fails.
 
 ### Rehearsal
@@ -66,11 +70,25 @@ Apply migration `20261222120000` before shipping; see `docs/RELEASING.md`.
   Before, the red dot kept running while nothing was recorded.
 - Studio: tapping Record or Next while a take is still loading works, and the
   Stop button no longer goes missing.
+- Studio: recording right after listening to a take no longer picks up the old
+  take. A microphone that cannot be opened is reported.
+- Android: when the app's own voices are not loaded, it now prefers voices that
+  work on the phone over those that need the internet.
 - A take that could not be written is reported instead of silently missing, and
   large leftover files on iPhone are removed.
 
 ### Productions, cast and accounts
 - Invites survive signing in, signing up and confirming the email.
+- An invite link opens once and leaves open work alone. On iPhone, a link that
+  starts the app is no longer lost.
+- When the server ends a session, for example after a password reset, the app
+  says so and asks you to sign in. A rehearsal, recording or edit that is open
+  stays open until you leave it, and nothing on the device is lost.
+- People who joined without a part are listed and can be given one.
+- Setting up the whole cast twice no longer creates people twice.
+- A script shared with you is read only. Only the director can change it.
+- A line being edited is kept when its panel closes, and the panel stays open
+  while the line cannot be saved.
 - One person can play several parts. A production made while signed out can be
   shared with a cast.
 - Password reset, account deletion, confirmation before signing out or removing
@@ -91,6 +109,14 @@ Apply migration `20261222120000` before shipping; see `docs/RELEASING.md`.
 ### Web editor
 - Saving, creating, inviting and joining work again, on a phone and with the
   keyboard too. Unsaved text is kept when switching productions.
+- Finished lines are saved while you type the next one, and the page recognises
+  its own save when the answer was lost.
+- "Edit line" always changes the line it was opened for.
+- Renaming or merging a character also changes the part in the cast.
+- Importing a script again keeps scene names and notes, also with new acts, and
+  a long, very different script no longer freezes the page.
+- A sign-in link for another account asks before it changes who is signed in.
+- The page loads one fixed version of its outside script and refuses any other.
 
 ### Project
 - CI compiles iOS and Android and runs the Flutter, Python, database and web
@@ -106,6 +132,9 @@ Apply migration `20261222120000` before shipping; see `docs/RELEASING.md`.
 - `docs/RELEASING.md` now covers the server steps from the start, with a backup
   before the migration, which cannot be undone.
 - The licensed script PDF is no longer in the tree. It is still in history.
+- The privacy policy, support page and store texts say what is really processed
+  on the device, what the cast can see, and what the phone's own speech services
+  may receive.
 
 ## 0.1.1+167 — 2026-09-07
 
