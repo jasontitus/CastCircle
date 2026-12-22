@@ -216,4 +216,4 @@ fi
 ( export CASTCIRCLE_VERIFIED_AAB="$PWD/$AAB" CASTCIRCLE_VERIFIED_SHA256="$VERIFIED_SHA256"
   cd fastlane && fastlane android "$LANE" $LANE_ARGS )
 echo "✓ shipped to Play ($LANE)"
-echo "  Commit pubspec.yaml and the release notes, if you have not yet."
+echo "  Commit pubspec.yaml and the release notes, if you have not yet, and push."

@@ -122,4 +122,4 @@ else
 fi
 
 echo "✓ build $GOT shipped to TestFlight"
-if (( BUMP )); then echo "  Commit pubspec.yaml, so the build number is on record."; fi
+if (( BUMP )); then echo "  Commit pubspec.yaml and push, so the build number is on record."; fi
