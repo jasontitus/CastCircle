@@ -11,6 +11,7 @@ import '../models/script_sync_models.dart';
 import '../services/debug_log_service.dart';
 import '../services/recording_paths.dart';
 import 'script_backup.dart';
+import 'script_files.dart';
 
 const guestAccountNamespace = '__guest__';
 
@@ -99,6 +100,15 @@ class ProductionRepository {
       DebugLogService.instance.logError(
         LogCategory.error,
         'Production deletion committed, but its script backup remains',
+        error,
+      );
+    }
+    try {
+      if (gone) await deleteScriptFiles(id);
+    } catch (error) {
+      DebugLogService.instance.logError(
+        LogCategory.error,
+        'Production deletion committed, but its script files remain',
         error,
       );
     }

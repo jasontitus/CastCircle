@@ -937,7 +937,11 @@ class _ProductionHubScreenState extends ConsumerState<ProductionHubScreen> {
             if (mine)
               _drawerPage(Icons.upload_file, 'Import Script', '/import'),
           ] else ...[
-            _drawerPage(Icons.edit_note, 'Edit Script', '/editor'),
+            _drawerPage(
+              Icons.edit_note,
+              mine ? 'Edit Script' : 'Read Script',
+              '/editor',
+            ),
             _drawerPage(Icons.person_search, 'Characters', '/characters'),
             _drawerPage(Icons.auto_awesome_mosaic, 'Scenes', '/scenes'),
           ],

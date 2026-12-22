@@ -12,6 +12,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../core/constants.dart';
 import '../../core/responsive.dart';
+import '../../core/share_origin.dart';
 import '../../core/toast.dart';
 import '../../data/services/debug_log_service.dart';
 import '../../data/services/supabase_service.dart';
@@ -326,7 +327,11 @@ class SettingsScreen extends ConsumerWidget {
                     'Edit your CastCircle script on the web:\n'
                     'https://castcircle-app.web.app'
                     '${email.isNotEmpty ? '\n\nSign in with: $email' : ''}';
-                Share.share(text, subject: 'CastCircle Web Editor');
+                Share.share(
+                  text,
+                  subject: 'CastCircle Web Editor',
+                  sharePositionOrigin: shareOrigin(context),
+                );
               },
             ),
             _sectionHeader(context, 'Account'),

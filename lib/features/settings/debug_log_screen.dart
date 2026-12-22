@@ -8,6 +8,7 @@ import 'package:share_plus/share_plus.dart';
 
 import '../../data/services/debug_log_service.dart';
 import '../../data/services/supabase_service.dart';
+import '../../core/share_origin.dart';
 import '../../core/toast.dart';
 
 class DebugLogScreen extends StatefulWidget {
@@ -108,7 +109,11 @@ class _DebugLogScreenState extends State<DebugLogScreen> {
               final label = _filter != null
                   ? '${_filter!.tag} log'
                   : 'full log';
-              Share.share(text, subject: 'CastCircle $label');
+              Share.share(
+                text,
+                subject: 'CastCircle $label',
+                sharePositionOrigin: shareOrigin(context),
+              );
             },
           ),
           IconButton(

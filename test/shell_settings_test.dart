@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:castcircle/app.dart';
 import 'package:castcircle/data/services/supabase_service.dart';
@@ -97,6 +98,14 @@ void main() {
       await app.close();
     });
 
+    testWidgets('the web editor link can be shared on an iPad', (tester) async {
+      final app = await open(tester);
+      await _tap(app, find.text('Edit on the Web'));
+      expect(sharedTexts, hasLength(1));
+      expect(sharedWithOrigin, isTrue);
+      await app.close();
+    });
+
     testWidgets('timing and debug items are under Advanced', (tester) async {
       final app = await open(tester);
       const advanced = ['Words that must match', 'Voice test', 'Debug log'];
@@ -189,6 +198,11 @@ void main() {
           return finish.future;
         },
       );
+      final pdf = File('$documentsPath/scripts/p2.pdf');
+      final export = File('$documentsPath/exports/hamlet.txt');
+      for (final file in [pdf, export]) {
+        file.createSync(recursive: true);
+      }
       expect(find.text('Hamlet'), findsOneWidget);
       expect(find.text('4 other people will lose it'), findsOneWidget);
       expect(find.text('Only Here'), findsOneWidget);
@@ -217,6 +231,8 @@ void main() {
             .getAllProductions(FakeBackend.userId),
       );
       expect(left, isEmpty);
+      expect(pdf.existsSync(), isFalse);
+      expect(export.existsSync(), isFalse);
       await app.close();
     });
 

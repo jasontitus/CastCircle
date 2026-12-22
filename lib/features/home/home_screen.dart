@@ -9,6 +9,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:uuid/uuid.dart';
 
 import '../../core/responsive.dart';
+import '../../core/share_origin.dart';
 import '../../data/services/analytics_service.dart';
 import '../../data/services/debug_log_service.dart';
 import '../../data/services/recording_sync_service.dart';
@@ -312,11 +313,16 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     );
   }
 
+  /// The production being opened, so that a second tap does not open it twice.
+  String? _openingId;
+
   Future<void> _openProduction(
     BuildContext context,
     WidgetRef ref,
     Production production,
   ) async {
+    if (_openingId == production.id) return;
+    _openingId = production.id;
     _makeCurrent(ref, production);
     ref.read(rehearsalCharacterProvider.notifier).state = null;
     ref.read(selectedSceneProvider.notifier).state = null;
@@ -324,7 +330,12 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     // Recording sync (upload local + download others' + realtime) is started by
     // the production hub's init, so it covers opening AND joining a production.
 
-    final script = await loadSavedScript(ref, production);
+    final ParsedScript? script;
+    try {
+      script = await loadSavedScript(ref, production);
+    } finally {
+      if (_openingId == production.id) _openingId = null;
+    }
     // Another production may have been opened during the load.
     if (ref.read(currentProductionProvider)?.id != production.id) return;
 
@@ -530,7 +541,12 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
             'Edit "$prodTitle" on the web:\n'
             '$url'
             '${email.isNotEmpty ? '\n\nSign in with: $email' : ''}';
-        Share.share(text, subject: 'CastCircle: Edit $prodTitle');
+        Share.share(
+          text,
+          subject: 'CastCircle: Edit $prodTitle',
+          // The list item's own context is not a box.
+          sharePositionOrigin: shareOrigin(this.context),
+        );
     }
   }
 
@@ -1061,11 +1077,11 @@ class _ProductionCard extends StatelessWidget {
                   }
                 },
                 itemBuilder: (context) => [
-                  const PopupMenuItem(
+                  PopupMenuItem(
                     value: 'editor',
                     child: ListTile(
-                      leading: Icon(Icons.edit_note),
-                      title: Text('Edit Script'),
+                      leading: const Icon(Icons.edit_note),
+                      title: Text(mine ? 'Edit Script' : 'Read Script'),
                       dense: true,
                       contentPadding: EdgeInsets.zero,
                     ),
@@ -1138,15 +1154,16 @@ class _ProductionCard extends StatelessWidget {
                       contentPadding: EdgeInsets.zero,
                     ),
                   ),
-                  const PopupMenuItem(
-                    value: 'web-editor',
-                    child: ListTile(
-                      leading: Icon(Icons.language),
-                      title: Text('Edit on Web'),
-                      dense: true,
-                      contentPadding: EdgeInsets.zero,
+                  if (mine)
+                    const PopupMenuItem(
+                      value: 'web-editor',
+                      child: ListTile(
+                        leading: Icon(Icons.language),
+                        title: Text('Edit on Web'),
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                      ),
                     ),
-                  ),
                   const PopupMenuDivider(),
                   PopupMenuItem(
                     value: 'delete',

@@ -141,4 +141,39 @@ void main() {
     await app.expectStack('/');
     await app.close();
   });
+
+  testWidgets('a double tap opens a production once', (tester) async {
+    final app = await pumpShell(tester);
+    await addProductions(app, ['My Play']);
+    await tester.runAsync(
+      () => app.container
+          .read(productionRepositoryProvider)
+          .saveScriptLines('My Play', demoScript().lines),
+    );
+    await tester.tap(find.text('My Play'));
+    await tester.tap(find.text('My Play'));
+    await app.expectStack('/ > /production');
+    await app.settle();
+    expect(app.stack, '/ > /production');
+
+    // And again after coming back.
+    app.router.pop();
+    await app.settle();
+    await app.tap(find.text('My Play'));
+    await app.expectStack('/ > /production');
+    await app.close();
+  });
+
+  testWidgets('the web editor link can be shared on an iPad', (tester) async {
+    for (final size in [phone, tablet]) {
+      final app = await pumpShell(tester, size: size);
+      await addProductions(app, ['My Play']);
+      await app.tap(find.byTooltip('More for My Play'));
+      await app.tap(find.text('Edit on Web'));
+      expect(app.errors, isEmpty);
+      expect(sharedTexts, hasLength(1));
+      expect(sharedWithOrigin, isTrue);
+      await app.close();
+    }
+  });
 }
