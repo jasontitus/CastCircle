@@ -7,6 +7,9 @@
 #   ./scripts/ship-testflight.sh            # bump build number, build, export, upload
 #   ./scripts/ship-testflight.sh --no-bump  # reuse the current build number (rare)
 #
+# It first refuses uncommitted changes and runs scripts/check.sh. In an
+# emergency, --allow-dirty and --skip-checks turn those off.
+#
 # Traps that cost real time, settled here once (2026-06-13):
 #   - API key is 7C7256MDM6 (NOT 9FY5W363V5). Same issuer for both. The team is
 #     A6G8H8NGAM, shared with the open-testimony app — its scripts/ship-testflight.sh
@@ -33,6 +36,16 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."                  # -> repo root
 
+BUMP=1
+GATE_FLAGS=""
+for arg in "$@"; do
+  case "$arg" in
+    --no-bump) BUMP=0 ;;
+    --allow-dirty|--skip-checks) GATE_FLAGS="$GATE_FLAGS $arg" ;;
+    *) echo "✗ unknown option: $arg" >&2; exit 2 ;;
+  esac
+done
+
 # ASC key/issuer ids come from the environment or ~/.appstoreconnect/ids.env
 # (git-ignored) — credential identifiers don't belong in committed code,
 # even though the actual secret (the .p8) already lives outside the repo.
@@ -54,11 +67,16 @@ IPA=build/ios/ipa/castcircle.ipa
 
 [[ -f "$KEYPATH" ]] || { echo "✗ missing ASC API key at $KEYPATH" >&2; exit 1; }
 
+# Before the bump, so a refusal leaves the tree as it was.
+# shellcheck disable=SC2086
+./scripts/release-gate.sh $GATE_FLAGS
+
 # 1. Bump the build number (+N -> +N+1). App Store Connect rejects a reused one.
-if [[ "${1:-}" != "--no-bump" ]]; then
+if (( BUMP )); then
   CUR=$(grep -E '^version:' pubspec.yaml | sed 's/version: *//')   # e.g. 0.1.1+70
   BASE=${CUR%+*}; NUM=${CUR##*+}; NEW=$((NUM + 1))
-  sed -i '' -E "s/^version: .*/version: ${BASE}+${NEW}/" pubspec.yaml
+  sed -i.bak -E "s/^version: .*/version: ${BASE}+${NEW}/" pubspec.yaml
+  rm pubspec.yaml.bak
   echo "▶ bumped build to ${BASE}+${NEW}"
 fi
 WANT=$(grep -E '^version:' pubspec.yaml | sed -E 's/.*\+//')       # expected CFBundleVersion
@@ -104,3 +122,4 @@ else
 fi
 
 echo "✓ build $GOT shipped to TestFlight"
+if (( BUMP )); then echo "  Commit pubspec.yaml, so the build number is on record."; fi
