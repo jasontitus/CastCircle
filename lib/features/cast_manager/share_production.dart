@@ -2,7 +2,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/toast.dart';
-import '../../data/models/cast_member_model.dart';
 import '../../data/models/production_models.dart';
 import '../../data/services/debug_log_service.dart';
 import '../../data/services/demo_production_service.dart';
@@ -17,8 +16,8 @@ bool isOnThisDeviceOnly(Production production) =>
 bool canShareWithCast(Production production) =>
     isOnThisDeviceOnly(production) && !DemoProductionService.isDemo(production);
 
-/// Ask, then turn a device-only [production] into a shared one. Returns
-/// whether it is now shared. Scripts can be licensed, so nothing is uploaded
+/// Ask, then turn a device-only [production] into a shared one, with its cast
+/// invitations. Returns whether it is now shared. Scripts can be licensed, so nothing is uploaded
 /// before the organizer has read what goes and agreed.
 Future<bool> offerToShareWithCast(
   BuildContext context,
@@ -56,26 +55,6 @@ Future<bool> offerToShareWithCast(
   final messenger = ScaffoldMessenger.of(context);
   try {
     final shared = await share(ref, production);
-    if (!context.mounted) return true;
-    if (ref.read(currentProductionProvider)?.id == shared.id) {
-      setCurrentProduction(
-        ref,
-        shared,
-        script: ref.read(currentScriptProvider),
-      );
-    }
-    // Parts assigned before sharing exist only on this device. The queue
-    // creates them on the server; sending the same id twice is harmless.
-    final invitations = [
-      for (final member in ref.read(castMembersProvider))
-        if (member.productionId == shared.id &&
-            !member.hasJoined &&
-            member.role != CastRole.organizer)
-          member,
-    ];
-    await ref
-        .read(castMembersProvider.notifier)
-        .savePendingInvitations(invitations);
     messenger.showAutoToast(
       SnackBar(
         content: Text(

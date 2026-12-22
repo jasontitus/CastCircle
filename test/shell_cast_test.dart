@@ -400,7 +400,10 @@ void main() {
       final uploaded = <String>[];
       Future<Production> share(WidgetRef ref, Production production) async {
         uploaded.add(production.id);
-        return testProduction(
+        // The real one updates the open production too.
+        return ref
+            .read(currentProductionProvider.notifier)
+            .state = testProduction(
           id: production.id,
           organizerId: FakeBackend.userId,
           joinCode: 'NEW234',
