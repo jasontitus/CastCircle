@@ -11,7 +11,7 @@ import 'package:castcircle/data/services/stt_adaptation_service.dart';
 import 'package:castcircle/data/services/sync_queue.dart';
 import 'package:castcircle/features/recording_studio/studio_take.dart';
 import 'package:castcircle/main.dart'
-    show databaseProvider, sharedPreferencesProvider;
+    show databaseProvider, rootScaffoldMessengerKey, sharedPreferencesProvider;
 import 'package:castcircle/providers/production_providers.dart';
 import 'package:castcircle/providers/script_saver.dart';
 import 'package:connectivity_plus/connectivity_plus.dart';
@@ -23,6 +23,17 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'support/documents_directory.dart';
 import 'support/fake_script_server.dart';
+
+SyncJob _job(String take) => SyncJob(
+  id: take,
+  productionId: 'p',
+  characterName: 'HAMLET',
+  lineId: 'l1',
+  recordingId: take,
+  localPath: '/nowhere/$take.m4a',
+  durationMs: 1,
+  createdAt: DateTime(2026),
+);
 
 class _Uploads implements RecordingUploader {
   @override
@@ -384,6 +395,74 @@ void main() {
       await signOut(ref);
       expect(await takesOf('ben'), ['bens']);
     });
+  });
+
+  testWidgets('upload problems are told once, with their number, until an '
+      'upload succeeds', (tester) async {
+    final ref = await launch(
+      tester,
+      home: MaterialApp(
+        scaffoldMessengerKey: rootScaffoldMessengerKey,
+        home: const Scaffold(),
+      ),
+    );
+    await real(tester, () => signIn(ref, 'anna'));
+    final queue = ref.read(syncQueueProvider);
+
+    /// The messages shown until there are no more.
+    Future<List<String>> messages() async {
+      final shown = <SnackBar>{};
+      for (var i = 0; i < 6; i++) {
+        await tester.pump(const Duration(seconds: 1));
+        shown.addAll(tester.widgetList(find.byType(SnackBar)));
+        await tester.pump(const Duration(seconds: 8));
+      }
+      return [for (final bar in shown) (bar.content as Text).data!];
+    }
+
+    Future<void> run(Future<void> Function() body) => real(tester, () async {
+      await body();
+      queue.onRunEnded?.call();
+    });
+    Future<void> supersede(int count) => run(() async {
+      for (var i = 0; i < count; i++) {
+        await queue.onSuperseded!(_job('take$i'));
+      }
+    });
+
+    final recordings = ref.read(recordingsProvider.notifier);
+    await real(tester, () async {
+      final production = _production('p', organizer: 'anna');
+      await ref.read(productionsProvider.notifier).add(production);
+      await recordings.loadForProduction('p');
+      await recordings.add(_take('take0'));
+    });
+    await supersede(150);
+    expect(await messages(), [contains('for 150 lines')]);
+    expect(ref.read(recordingsProvider)['l1']!.superseded, isTrue);
+    await supersede(1);
+    expect(await messages(), isEmpty);
+    await run(() async => queue.onFileMissing!(_job('gone')));
+    expect(await messages(), [contains('A HAMLET recording is missing')]);
+
+    for (var i = 0; i < 3; i++) {
+      queue.enqueue(
+        productionId: 'p',
+        characterName: 'HAMLET',
+        lineId: 'line$i',
+        localPath: '/nowhere/$i.m4a',
+        durationMs: 1,
+      );
+    }
+    for (final job in queue.pending) {
+      queue.onGaveUp!(job, 'offline');
+    }
+    expect(await messages(), [contains('3 recordings could not be sent')]);
+
+    // An upload succeeds, so the superseded take kept quiet above is told.
+    await run(() => queue.onUploaded!(_job('take'), 'https://x/a.m4a'));
+    expect(await messages(), [contains('a newer HAMLET recording')]);
+    queue.stop();
   });
 
   testWidgets('removing a production ends its uploads and waiting edits', (

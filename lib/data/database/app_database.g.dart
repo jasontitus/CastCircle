@@ -2119,6 +2119,21 @@ class $RecordingsTable extends Recordings
     type: DriftSqlType.string,
     requiredDuringInsert: false,
   );
+  static const VerificationMeta _supersededMeta = const VerificationMeta(
+    'superseded',
+  );
+  @override
+  late final GeneratedColumn<bool> superseded = GeneratedColumn<bool>(
+    'superseded',
+    aliasedName,
+    false,
+    type: DriftSqlType.bool,
+    requiredDuringInsert: false,
+    defaultConstraints: GeneratedColumn.constraintIsAlways(
+      'CHECK ("superseded" IN (0, 1))',
+    ),
+    defaultValue: const Constant(false),
+  );
   @override
   List<GeneratedColumn> get $columns => [
     id,
@@ -2130,6 +2145,7 @@ class $RecordingsTable extends Recordings
     durationMs,
     recordedAt,
     owner,
+    superseded,
   ];
   @override
   String get aliasedName => _alias ?? actualTableName;
@@ -2212,6 +2228,12 @@ class $RecordingsTable extends Recordings
         owner.isAcceptableOrUnknown(data['owner']!, _ownerMeta),
       );
     }
+    if (data.containsKey('superseded')) {
+      context.handle(
+        _supersededMeta,
+        superseded.isAcceptableOrUnknown(data['superseded']!, _supersededMeta),
+      );
+    }
     return context;
   }
 
@@ -2257,6 +2279,10 @@ class $RecordingsTable extends Recordings
         DriftSqlType.string,
         data['${effectivePrefix}owner'],
       ),
+      superseded: attachedDatabase.typeMapping.read(
+        DriftSqlType.bool,
+        data['${effectivePrefix}superseded'],
+      )!,
     );
   }
 
@@ -2280,6 +2306,10 @@ class Recording extends DataClass implements Insertable<Recording> {
   /// production, each with a take of the same line. Null for takes made while
   /// signed out; like the production, they go to the account that signs in.
   final String? owner;
+
+  /// The cloud did not take this one, because it has a later take by the same
+  /// person from another device.
+  final bool superseded;
   const Recording({
     required this.id,
     required this.productionId,
@@ -2290,6 +2320,7 @@ class Recording extends DataClass implements Insertable<Recording> {
     required this.durationMs,
     required this.recordedAt,
     this.owner,
+    required this.superseded,
   });
   @override
   Map<String, Expression> toColumns(bool nullToAbsent) {
@@ -2307,6 +2338,7 @@ class Recording extends DataClass implements Insertable<Recording> {
     if (!nullToAbsent || owner != null) {
       map['owner'] = Variable<String>(owner);
     }
+    map['superseded'] = Variable<bool>(superseded);
     return map;
   }
 
@@ -2325,6 +2357,7 @@ class Recording extends DataClass implements Insertable<Recording> {
       owner: owner == null && nullToAbsent
           ? const Value.absent()
           : Value(owner),
+      superseded: Value(superseded),
     );
   }
 
@@ -2343,6 +2376,7 @@ class Recording extends DataClass implements Insertable<Recording> {
       durationMs: serializer.fromJson<int>(json['durationMs']),
       recordedAt: serializer.fromJson<DateTime>(json['recordedAt']),
       owner: serializer.fromJson<String?>(json['owner']),
+      superseded: serializer.fromJson<bool>(json['superseded']),
     );
   }
   @override
@@ -2358,6 +2392,7 @@ class Recording extends DataClass implements Insertable<Recording> {
       'durationMs': serializer.toJson<int>(durationMs),
       'recordedAt': serializer.toJson<DateTime>(recordedAt),
       'owner': serializer.toJson<String?>(owner),
+      'superseded': serializer.toJson<bool>(superseded),
     };
   }
 
@@ -2371,6 +2406,7 @@ class Recording extends DataClass implements Insertable<Recording> {
     int? durationMs,
     DateTime? recordedAt,
     Value<String?> owner = const Value.absent(),
+    bool? superseded,
   }) => Recording(
     id: id ?? this.id,
     productionId: productionId ?? this.productionId,
@@ -2381,6 +2417,7 @@ class Recording extends DataClass implements Insertable<Recording> {
     durationMs: durationMs ?? this.durationMs,
     recordedAt: recordedAt ?? this.recordedAt,
     owner: owner.present ? owner.value : this.owner,
+    superseded: superseded ?? this.superseded,
   );
   Recording copyWithCompanion(RecordingsCompanion data) {
     return Recording(
@@ -2401,6 +2438,9 @@ class Recording extends DataClass implements Insertable<Recording> {
           ? data.recordedAt.value
           : this.recordedAt,
       owner: data.owner.present ? data.owner.value : this.owner,
+      superseded: data.superseded.present
+          ? data.superseded.value
+          : this.superseded,
     );
   }
 
@@ -2415,7 +2455,8 @@ class Recording extends DataClass implements Insertable<Recording> {
           ..write('remoteUrl: $remoteUrl, ')
           ..write('durationMs: $durationMs, ')
           ..write('recordedAt: $recordedAt, ')
-          ..write('owner: $owner')
+          ..write('owner: $owner, ')
+          ..write('superseded: $superseded')
           ..write(')'))
         .toString();
   }
@@ -2431,6 +2472,7 @@ class Recording extends DataClass implements Insertable<Recording> {
     durationMs,
     recordedAt,
     owner,
+    superseded,
   );
   @override
   bool operator ==(Object other) =>
@@ -2444,7 +2486,8 @@ class Recording extends DataClass implements Insertable<Recording> {
           other.remoteUrl == this.remoteUrl &&
           other.durationMs == this.durationMs &&
           other.recordedAt == this.recordedAt &&
-          other.owner == this.owner);
+          other.owner == this.owner &&
+          other.superseded == this.superseded);
 }
 
 class RecordingsCompanion extends UpdateCompanion<Recording> {
@@ -2457,6 +2500,7 @@ class RecordingsCompanion extends UpdateCompanion<Recording> {
   final Value<int> durationMs;
   final Value<DateTime> recordedAt;
   final Value<String?> owner;
+  final Value<bool> superseded;
   final Value<int> rowid;
   const RecordingsCompanion({
     this.id = const Value.absent(),
@@ -2468,6 +2512,7 @@ class RecordingsCompanion extends UpdateCompanion<Recording> {
     this.durationMs = const Value.absent(),
     this.recordedAt = const Value.absent(),
     this.owner = const Value.absent(),
+    this.superseded = const Value.absent(),
     this.rowid = const Value.absent(),
   });
   RecordingsCompanion.insert({
@@ -2480,6 +2525,7 @@ class RecordingsCompanion extends UpdateCompanion<Recording> {
     required int durationMs,
     this.recordedAt = const Value.absent(),
     this.owner = const Value.absent(),
+    this.superseded = const Value.absent(),
     this.rowid = const Value.absent(),
   }) : id = Value(id),
        productionId = Value(productionId),
@@ -2497,6 +2543,7 @@ class RecordingsCompanion extends UpdateCompanion<Recording> {
     Expression<int>? durationMs,
     Expression<DateTime>? recordedAt,
     Expression<String>? owner,
+    Expression<bool>? superseded,
     Expression<int>? rowid,
   }) {
     return RawValuesInsertable({
@@ -2509,6 +2556,7 @@ class RecordingsCompanion extends UpdateCompanion<Recording> {
       if (durationMs != null) 'duration_ms': durationMs,
       if (recordedAt != null) 'recorded_at': recordedAt,
       if (owner != null) 'owner': owner,
+      if (superseded != null) 'superseded': superseded,
       if (rowid != null) 'rowid': rowid,
     });
   }
@@ -2523,6 +2571,7 @@ class RecordingsCompanion extends UpdateCompanion<Recording> {
     Value<int>? durationMs,
     Value<DateTime>? recordedAt,
     Value<String?>? owner,
+    Value<bool>? superseded,
     Value<int>? rowid,
   }) {
     return RecordingsCompanion(
@@ -2535,6 +2584,7 @@ class RecordingsCompanion extends UpdateCompanion<Recording> {
       durationMs: durationMs ?? this.durationMs,
       recordedAt: recordedAt ?? this.recordedAt,
       owner: owner ?? this.owner,
+      superseded: superseded ?? this.superseded,
       rowid: rowid ?? this.rowid,
     );
   }
@@ -2569,6 +2619,9 @@ class RecordingsCompanion extends UpdateCompanion<Recording> {
     if (owner.present) {
       map['owner'] = Variable<String>(owner.value);
     }
+    if (superseded.present) {
+      map['superseded'] = Variable<bool>(superseded.value);
+    }
     if (rowid.present) {
       map['rowid'] = Variable<int>(rowid.value);
     }
@@ -2587,6 +2640,7 @@ class RecordingsCompanion extends UpdateCompanion<Recording> {
           ..write('durationMs: $durationMs, ')
           ..write('recordedAt: $recordedAt, ')
           ..write('owner: $owner, ')
+          ..write('superseded: $superseded, ')
           ..write('rowid: $rowid')
           ..write(')'))
         .toString();
@@ -4862,6 +4916,7 @@ typedef $$RecordingsTableCreateCompanionBuilder =
       required int durationMs,
       Value<DateTime> recordedAt,
       Value<String?> owner,
+      Value<bool> superseded,
       Value<int> rowid,
     });
 typedef $$RecordingsTableUpdateCompanionBuilder =
@@ -4875,6 +4930,7 @@ typedef $$RecordingsTableUpdateCompanionBuilder =
       Value<int> durationMs,
       Value<DateTime> recordedAt,
       Value<String?> owner,
+      Value<bool> superseded,
       Value<int> rowid,
     });
 
@@ -4959,6 +5015,11 @@ class $$RecordingsTableFilterComposer
 
   ColumnFilters<String> get owner => $composableBuilder(
     column: $table.owner,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<bool> get superseded => $composableBuilder(
+    column: $table.superseded,
     builder: (column) => ColumnFilters(column),
   );
 
@@ -5053,6 +5114,11 @@ class $$RecordingsTableOrderingComposer
     builder: (column) => ColumnOrderings(column),
   );
 
+  ColumnOrderings<bool> get superseded => $composableBuilder(
+    column: $table.superseded,
+    builder: (column) => ColumnOrderings(column),
+  );
+
   $$ProductionsTableOrderingComposer get productionId {
     final $$ProductionsTableOrderingComposer composer = $composerBuilder(
       composer: this,
@@ -5133,6 +5199,11 @@ class $$RecordingsTableAnnotationComposer
 
   GeneratedColumn<String> get owner =>
       $composableBuilder(column: $table.owner, builder: (column) => column);
+
+  GeneratedColumn<bool> get superseded => $composableBuilder(
+    column: $table.superseded,
+    builder: (column) => column,
+  );
 
   $$ProductionsTableAnnotationComposer get productionId {
     final $$ProductionsTableAnnotationComposer composer = $composerBuilder(
@@ -5218,6 +5289,7 @@ class $$RecordingsTableTableManager
                 Value<int> durationMs = const Value.absent(),
                 Value<DateTime> recordedAt = const Value.absent(),
                 Value<String?> owner = const Value.absent(),
+                Value<bool> superseded = const Value.absent(),
                 Value<int> rowid = const Value.absent(),
               }) => RecordingsCompanion(
                 id: id,
@@ -5229,6 +5301,7 @@ class $$RecordingsTableTableManager
                 durationMs: durationMs,
                 recordedAt: recordedAt,
                 owner: owner,
+                superseded: superseded,
                 rowid: rowid,
               ),
           createCompanionCallback:
@@ -5242,6 +5315,7 @@ class $$RecordingsTableTableManager
                 required int durationMs,
                 Value<DateTime> recordedAt = const Value.absent(),
                 Value<String?> owner = const Value.absent(),
+                Value<bool> superseded = const Value.absent(),
                 Value<int> rowid = const Value.absent(),
               }) => RecordingsCompanion.insert(
                 id: id,
@@ -5253,6 +5327,7 @@ class $$RecordingsTableTableManager
                 durationMs: durationMs,
                 recordedAt: recordedAt,
                 owner: owner,
+                superseded: superseded,
                 rowid: rowid,
               ),
           withReferenceMapper: (p0) => p0

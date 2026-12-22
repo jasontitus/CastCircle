@@ -267,6 +267,10 @@ class Recording {
   final int durationMs;
   final DateTime recordedAt;
 
+  /// Not shared, because the cast has a later take of the actor's own that was
+  /// made on another device.
+  final bool superseded;
+
   const Recording({
     required this.id,
     required this.scriptLineId,
@@ -275,6 +279,7 @@ class Recording {
     this.remoteUrl,
     required this.durationMs,
     required this.recordedAt,
+    this.superseded = false,
   });
 
   Recording copyWith({
@@ -285,6 +290,7 @@ class Recording {
     String? remoteUrl,
     int? durationMs,
     DateTime? recordedAt,
+    bool? superseded,
   }) {
     return Recording(
       id: id ?? this.id,
@@ -294,6 +300,7 @@ class Recording {
       remoteUrl: remoteUrl ?? this.remoteUrl,
       durationMs: durationMs ?? this.durationMs,
       recordedAt: recordedAt ?? this.recordedAt,
+      superseded: superseded ?? this.superseded,
     );
   }
 }

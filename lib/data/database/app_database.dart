@@ -97,6 +97,10 @@ class Recordings extends Table {
   /// signed out; like the production, they go to the account that signs in.
   TextColumn get owner => text().nullable()();
 
+  /// The cloud did not take this one, because it has a later take by the same
+  /// person from another device.
+  BoolColumn get superseded => boolean().withDefault(const Constant(false))();
+
   @override
   Set<Column> get primaryKey => {id};
 }
@@ -689,6 +693,11 @@ class AppDatabase extends _$AppDatabase {
           'owner',
           () => migrator.addColumn(recordings, recordings.owner),
         );
+        await _ensureColumn(
+          'recordings',
+          'superseded',
+          () => migrator.addColumn(recordings, recordings.superseded),
+        );
         // Until now a production's takes were those of its account.
         await customStatement("""
           UPDATE recordings SET owner = (
@@ -1063,7 +1072,17 @@ class AppDatabase extends _$AppDatabase {
                     ? r.recordedAt.equals(expectedRecordedAt)
                     : const Constant(true)),
           ))
-          .write(RecordingsCompanion(remoteUrl: Value(remoteUrl)));
+          .write(
+            RecordingsCompanion(
+              remoteUrl: Value(remoteUrl),
+              superseded: const Value(false),
+            ),
+          );
+
+  Future<int> markRecordingSuperseded(String id) =>
+      (update(recordings)..where((r) => r.id.equals(id))).write(
+        const RecordingsCompanion(superseded: Value(true)),
+      );
 
   Future<int> setRecordedAt(String id, DateTime recordedAt) =>
       (update(recordings)..where((r) => r.id.equals(id))).write(

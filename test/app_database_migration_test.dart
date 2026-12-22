@@ -133,6 +133,7 @@ void main() {
       await db.customStatement('DROP TABLE $table');
     }
     await db.customStatement('ALTER TABLE recordings DROP COLUMN owner');
+    await db.customStatement('ALTER TABLE recordings DROP COLUMN superseded');
     await db.customStatement('PRAGMA user_version = 12');
     await db.close();
 

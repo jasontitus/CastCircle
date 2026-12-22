@@ -475,6 +475,13 @@ class _RecordingsBrowserScreenState
                           ],
                         ),
                       ],
+                      if (shared && recording.superseded) ...[
+                        const SizedBox(height: 4),
+                        Text(
+                          'Newer take on another device',
+                          style: Theme.of(context).textTheme.bodySmall,
+                        ),
+                      ],
                     ],
                   ),
                 ),
@@ -551,6 +558,7 @@ class _RecordingsBrowserScreenState
   /// A take of the actor's own that has not reached the cast.
   static bool _isUnsharedTake(Recording recording) =>
       !recording.id.startsWith('cache_') &&
+      !recording.superseded &&
       (recording.remoteUrl == null || recording.remoteUrl!.isEmpty);
 
   Widget _buildUnsharedBanner(BuildContext context, int count) {

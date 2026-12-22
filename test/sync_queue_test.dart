@@ -408,6 +408,7 @@ void main() {
       expect(abandoned, isNotNull);
       expect(abandoned!.lineId, 'line-1');
       expect(abandoned!.retryCount, 5);
+      expect(queue.unsentCount, 1);
     });
 
     test('re-recording while the old take is uploading keeps the new job '
@@ -1228,9 +1229,10 @@ void main() {
           cloud.recordedAt['line-1'] = DateTime.now().subtract(
             const Duration(hours: 1),
           );
+          queue.onRunEnded = () => problems.add('that is all');
           await found(await record('take', at: DateTime(2026)));
           await queue.processQueue();
-          expect(problems, ['take']);
+          expect(problems, ['take', 'that is all']);
           expect(shared, isEmpty);
           expect(queue.pendingCount, 0);
         });

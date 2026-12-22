@@ -25,6 +25,7 @@ import '../data/services/voice_config_service.dart';
 import '../data/services/analytics_service.dart';
 import '../data/services/perf_service.dart';
 import '../data/services/supabase_service.dart';
+import '../data/services/sync_queue.dart' show SyncJob;
 import '../data/services/recording_sync_service.dart';
 import '../main.dart';
 import '../core/toast.dart';
@@ -636,8 +637,24 @@ class RecordingsNotifier extends StateNotifier<Map<String, Recording>> {
         : expectedRecordedAt == null ||
               existing?.recordedAt == expectedRecordedAt;
     if (existing != null && _productionId == productionId && identityMatches) {
-      state = {...state, scriptLineId: existing.copyWith(remoteUrl: remoteUrl)};
+      state = {
+        ...state,
+        scriptLineId: existing.copyWith(
+          remoteUrl: remoteUrl,
+          superseded: false,
+        ),
+      };
     }
+  }
+
+  /// The cast has a later take than this one, from another device.
+  Future<void> markSuperseded(String scriptLineId, String recordingId) async {
+    await _repo.markRecordingSuperseded(recordingId);
+    if (!mounted) return;
+    _changes++;
+    final existing = state[scriptLineId];
+    if (existing?.id != recordingId) return;
+    state = {...state, scriptLineId: existing!.copyWith(superseded: true)};
   }
 
   void clear() {
@@ -1138,10 +1155,13 @@ int activateRecordingProduction(String? productionId) => productionId == null
     : RecordingSyncService.instance.activateProduction(productionId);
 
 void _reportUploads(WidgetRef ref) {
-  ref.read(syncQueueProvider)
+  final queue = ref.read(syncQueueProvider);
+  final problems = ref.read(_uploadProblemsProvider);
+  queue
     // Persist remote URLs locally when queued uploads complete so recordings
     // aren't re-uploaded and sync status stays accurate.
     ..onUploaded = (job, url) {
+      problems.uploaded();
       return ref
           .read(recordingsProvider.notifier)
           .markUploaded(
@@ -1153,31 +1173,81 @@ void _reportUploads(WidgetRef ref) {
           );
     }
     // A recording that keeps failing must be loud, not just a debug-log line.
-    ..onGaveUp = (job, error) {
-      _toastUploadProblem(
-        'A ${job.characterName} recording could not be sent to your cast yet. '
-        "It is saved on this device and we'll keep trying.",
-      );
+    ..onGaveUp = ((job, _) => problems.gaveUp(job, queue.unsentCount))
+    ..onSuperseded = (job) async {
+      if (job.recordingId case final take?) {
+        await ref
+            .read(recordingsProvider.notifier)
+            .markSuperseded(job.lineId, take);
+      }
+      problems.superseded.add(job);
     }
-    ..onSuperseded = (job) {
-      _toastUploadProblem(
-        'Your cast has a newer ${job.characterName} recording of yours, made '
-        'on another device, so the one on this device was not shared. To use '
-        'this one, record the line again.',
-      );
-    }
-    ..onFileMissing = (job) {
-      _toastUploadProblem(
-        'A ${job.characterName} recording is missing from this device and '
-        'could not be sent to your cast. Please record that line again.',
-      );
-    };
+    ..onFileMissing = problems.missing.add
+    ..onRunEnded = problems.report;
 }
 
-void _toastUploadProblem(String message) {
-  rootScaffoldMessengerKey.currentState?.showAutoToast(
-    SnackBar(content: Text(message), duration: const Duration(seconds: 8)),
+final _uploadProblemsProvider = Provider((ref) {
+  ref.watch(activeAccountNamespaceProvider); // each account starts anew
+  return _UploadProblems();
+});
+
+/// Tells the actor about uploads that went wrong: one message with their
+/// number, and none like it again until an upload has succeeded.
+class _UploadProblems {
+  final List<SyncJob> superseded = [];
+  final List<SyncJob> missing = [];
+  final Set<String> _told = {};
+
+  void uploaded() => _told.clear();
+
+  void gaveUp(SyncJob job, int unsent) => _tell(
+    'gave up',
+    unsent > 1
+        ? '$unsent recordings could not be sent to your cast yet. They are '
+              "saved on this device and we'll keep trying."
+        : 'A ${job.characterName} recording could not be sent to your cast '
+              "yet. It is saved on this device and we'll keep trying.",
   );
+
+  void report() {
+    if (superseded.isNotEmpty) {
+      final told = _tell(
+        'superseded',
+        superseded.length > 1
+            ? 'Your cast has newer recordings of yours for '
+                  '${superseded.length} lines, made on another device, so the '
+                  'ones on this device were not shared. To use one of these, '
+                  'record the line again.'
+            : 'Your cast has a newer ${superseded.single.characterName} '
+                  'recording of yours, made on another device, so the one on '
+                  'this device was not shared. To use this one, record the '
+                  'line again.',
+      );
+      if (told) superseded.clear();
+    }
+    if (missing.isNotEmpty) {
+      final told = _tell(
+        'missing',
+        missing.length > 1
+            ? '${missing.length} recordings are missing from this device and '
+                  'could not be sent to your cast. Please record those lines '
+                  'again.'
+            : 'A ${missing.single.characterName} recording is missing from '
+                  'this device and could not be sent to your cast. Please '
+                  'record that line again.',
+      );
+      if (told) missing.clear();
+    }
+  }
+
+  bool _tell(String kind, String message) {
+    final messenger = rootScaffoldMessengerKey.currentState;
+    if (messenger == null || !_told.add(kind)) return false;
+    messenger.showAutoToast(
+      SnackBar(content: Text(message), duration: const Duration(seconds: 8)),
+    );
+    return true;
+  }
 }
 
 void launchRecordingSync(WidgetRef ref, String productionId, int runToken) {
