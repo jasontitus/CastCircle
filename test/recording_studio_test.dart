@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:castcircle/data/models/script_models.dart';
@@ -5,6 +6,7 @@ import 'package:castcircle/data/services/recording_paths.dart';
 import 'package:castcircle/data/services/sync_queue.dart';
 import 'package:castcircle/features/recording_studio/recording_sharing.dart';
 import 'package:castcircle/features/recording_studio/studio_recorder.dart';
+import 'package:castcircle/main.dart' show databaseProvider;
 import 'package:castcircle/providers/production_providers.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -174,6 +176,62 @@ void main() {
     expect(filesIn(app), ['a.m4a']);
     expect(queue.pending, isEmpty);
     expect(find.byTooltip('Record again'), findsOneWidget);
+    await app.close();
+  });
+
+  /// Makes every database write wait until the returned function is called.
+  void Function() holdWrites(AppHarness app) {
+    final hold = Completer<void>();
+    final database = app.container.read(databaseProvider);
+    unawaited(database.transaction(() => hold.future));
+    return hold.complete;
+  }
+
+  testWidgets('nothing can be recorded until Keep old is finished', (t) async {
+    final app = await openStudio(t, recorded: ['a'], openOn: 'a');
+    final old = takes(app)['a']!;
+    await tapTip(app, 'Record again');
+    await tapTip(app, 'Stop recording');
+    final fresh = takes(app)['a']!;
+
+    final release = holdWrites(app);
+    await t.tap(find.text('Keep old'));
+    await app.settle();
+    expect(takes(app)['a'], same(fresh));
+    expect(File(fresh.localPath).existsSync(), isTrue);
+    for (final button in t.widgetList<IconButton>(find.byType(IconButton))) {
+      if (button.tooltip == 'Close') continue;
+      expect(button.onPressed, isNull, reason: button.tooltip);
+    }
+    // A second tap, or leaving, waits for the first choice.
+    await t.tap(find.text('Keep new'), warnIfMissed: false);
+    await tapTip(app, 'Close');
+    expect(find.text('First line'), findsOneWidget);
+    release();
+    await app.settle();
+
+    expect(takes(app)['a'], same(old));
+    expect(filesIn(app), ['a.m4a']);
+    expect(queue.pending, isEmpty);
+    expect(app.location, isNot(contains('/recording-studio')));
+    await app.close();
+  });
+
+  testWidgets('leaving abruptly does not undo Keep old', (t) async {
+    final app = await openStudio(t, recorded: ['a'], openOn: 'a');
+    final old = takes(app)['a']!;
+    await tapTip(app, 'Record again');
+    await tapTip(app, 'Stop recording');
+    final release = holdWrites(app);
+    await t.tap(find.text('Keep old'));
+    await t.pump();
+    app.router.go('/');
+    await app.settle();
+    release();
+    await app.settle();
+    expect(takes(app)['a'], same(old));
+    expect(filesIn(app), ['a.m4a']);
+    expect(queue.pending, isEmpty);
     await app.close();
   });
 

@@ -83,6 +83,10 @@ class _RecordingStudioScreenState extends ConsumerState<RecordingStudioScreen> {
   /// The running stop-and-save, shared by everything that asks for one.
   Future<bool>? _saving;
 
+  /// The running "keep new / keep old". Until it is done the line may still
+  /// point at a take that is about to be deleted.
+  Future<bool>? _choosing;
+
   late final SttAdaptationService _sttAdaptation;
 
   /// Line to open on, from the recordings list. Null opens on the first line
@@ -158,7 +162,9 @@ class _RecordingStudioScreenState extends ConsumerState<RecordingStudioScreen> {
     }
     // Leaving without choosing keeps the new take.
     final undecided = _undecided;
-    if (undecided != null) unawaited(undecided.keepNew());
+    if (undecided != null && _choosing == null) {
+      unawaited(undecided.keepNew());
+    }
     _recordingDuration.dispose();
     _playerSub?.cancel();
     _player?.dispose();
@@ -516,7 +522,7 @@ class _RecordingStudioScreenState extends ConsumerState<RecordingStudioScreen> {
   Widget _buildRecordingControls(bool hasRecording, Color charColor) {
     final recording = _status == RecordingStatus.recording;
     final playing = _status == RecordingStatus.playing;
-    final busy = _starting || _saving != null || _moving;
+    final busy = _starting || _saving != null || _moving || _choosing != null;
     return Column(
       children: [
         if (recording) ...[
@@ -595,7 +601,7 @@ class _RecordingStudioScreenState extends ConsumerState<RecordingStudioScreen> {
   /// After a re-recording: the line has two takes until the actor picks one.
   Widget _buildTakeChoice(BuildContext context, Color charColor) {
     final choice = _undecided!;
-    final busy = _moving || _saving != null;
+    final busy = _moving || _saving != null || _choosing != null;
     final playing = _status == RecordingStatus.playing;
     final plain = TextButton.styleFrom(foregroundColor: Colors.white);
     return Column(
@@ -650,7 +656,7 @@ class _RecordingStudioScreenState extends ConsumerState<RecordingStudioScreen> {
   }
 
   Widget _buildNavigation(Color charColor) {
-    final busy = _starting || _moving;
+    final busy = _starting || _moving || _choosing != null;
     return Row(
       mainAxisAlignment: MainAxisAlignment.spaceBetween,
       children: [
@@ -888,26 +894,40 @@ class _RecordingStudioScreenState extends ConsumerState<RecordingStudioScreen> {
   }
 
   /// Settle a pending "keep new / keep old". True when nothing is pending.
-  Future<bool> _choose({required bool keepNew}) async {
+  /// The first answer counts; asking again waits for it to be carried out.
+  Future<bool> _choose({required bool keepNew}) {
+    final running = _choosing;
+    if (running != null) return running;
     final choice = _undecided;
-    if (choice == null) return true;
+    if (choice == null) return Future.value(true);
+    final choosing = _choosing = _carryOut(choice, keepNew: keepNew)
+        .whenComplete(() {
+          _choosing = null;
+          if (mounted) setState(() {});
+        });
+    setState(() {});
+    return choosing;
+  }
+
+  Future<bool> _carryOut(StudioTake choice, {required bool keepNew}) async {
     if (_status == RecordingStatus.playing) await _player?.stop();
-    final current = mounted
-        ? ref.read(recordingsProvider)[choice.line.id]
-        : null;
-    if (!identical(_undecided, choice)) return true; // settled meanwhile
-    _undecided = null;
     if (mounted) setState(() => _status = RecordingStatus.recorded);
     if (keepNew) {
       await choice.keepNew();
+      _undecided = null;
       return true;
     }
+    final current = mounted
+        ? ref.read(recordingsProvider)[choice.line.id]
+        : null;
     try {
       await choice.keepOld(current);
+      _undecided = null;
       return true;
     } on StudioTakeException catch (e) {
-      _undecided = mounted ? choice : null;
-      if (mounted) setState(() {});
+      // Still undecided. With the screen gone nobody can choose any more, so
+      // the new take stays, as when leaving without choosing.
+      if (!mounted) unawaited(choice.keepNew());
       _toast(e.message);
       return false;
     }
