@@ -103,7 +103,6 @@ flutter:
   uses-material-design: true
 
   assets:
-    - assets/
     - assets/demo/
     - assets/test_scripts/
     - assets/paddle_ocr/
