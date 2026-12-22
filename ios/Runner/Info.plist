@@ -48,15 +48,15 @@
 		</dict>
 	</dict>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>CastCircle needs microphone access to record your lines.</string>
+	<string>CastCircle uses the microphone to record your lines and to hear you when you rehearse.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
-	<string>CastCircle uses speech recognition to check your line accuracy during rehearsal.</string>
+	<string>CastCircle uses speech recognition to follow your lines while you rehearse.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
-	<string>CastCircle needs photo library access to import script images for OCR processing.</string>
+	<string>CastCircle can read a script from photos you choose.</string>
 	<key>NSCameraUsageDescription</key>
-	<string>CastCircle can use the camera to photograph script pages for OCR import.</string>
+	<string>CastCircle can read a script from photos you take of its pages.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
-	<string>CastCircle does not use your location. This key is required by a third-party library.</string>
+	<string>CastCircle does not need your location. You can choose Don't Allow.</string>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>audio</string>

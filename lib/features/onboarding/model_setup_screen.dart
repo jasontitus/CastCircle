@@ -64,6 +64,9 @@ class _ModelSetupScreenState extends State<ModelSetupScreen> {
         )
       : null;
 
+  static const _downloadFailed =
+      'The download didn\'t finish. Check your connection and try again.';
+
   bool _downloading = false;
   bool _statusChecked = false;
   final _dlog = DebugLogService.instance;
@@ -112,7 +115,7 @@ class _ModelSetupScreenState extends State<ModelSetupScreen> {
       total += m.sizeBytes;
       done +=
           (s.status == ModelStatus.downloaded ? 1.0 : s.progress) * m.sizeBytes;
-      error ??= s.errorMessage;
+      if (s.errorMessage != null) error = _downloadFailed;
     }
     setState(() {
       _voices.progress = total == 0 ? 0 : done / total;
@@ -165,8 +168,7 @@ class _ModelSetupScreenState extends State<ModelSetupScreen> {
           final deadline = DateTime.now().add(const Duration(minutes: 15));
           while (mounted && !_voices.ready && _voices.error == null) {
             if (DateTime.now().isAfter(deadline)) {
-              _voices.error =
-                  'Download timed out — check your connection and retry.';
+              _voices.error = _downloadFailed;
               break;
             }
             await Future.delayed(const Duration(milliseconds: 500));
@@ -174,7 +176,7 @@ class _ModelSetupScreenState extends State<ModelSetupScreen> {
         }
       } catch (e) {
         _dlog.logError(LogCategory.error, 'Model setup: voices failed', e);
-        if (mounted) setState(() => _voices.error = e.toString());
+        if (mounted) setState(() => _voices.error = _downloadFailed);
       }
     }
 
@@ -212,19 +214,13 @@ class _ModelSetupScreenState extends State<ModelSetupScreen> {
           setState(() {
             matching.ready = ok;
             if (!ok) {
-              matching.error =
-                  ModelDownloadService.availableModels
-                      .where((m) => m.subdir == 'live_asr')
-                      .map((m) => svc.getState(m.id).errorMessage)
-                      .whereType<String>()
-                      .firstOrNull ??
-                  'Download did not complete — try again';
+              matching.error = _downloadFailed;
             }
           });
         }
       } catch (e) {
         _dlog.logError(LogCategory.error, 'Model setup: matching failed', e);
-        if (mounted) setState(() => matching.error = e.toString());
+        if (mounted) setState(() => matching.error = _downloadFailed);
       }
     }
 

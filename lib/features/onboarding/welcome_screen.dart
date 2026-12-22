@@ -90,7 +90,7 @@ const _pages = <_Page>[
         'Cue waits for you: it listens for your line and moves on when '
         'you’ve said it.',
     detail:
-        'Turn on blind rehearsal to hide your own lines and find out '
+        'Turn on “Hide my lines” to find out '
         'what you actually know.',
   ),
   _Page(
@@ -141,9 +141,9 @@ class _WelcomeScreenState extends ConsumerState<WelcomeScreen> {
       if (!mounted) return;
       setState(() => _loadingDemo = false);
       ScaffoldMessenger.of(context).showAutoToast(
-        SnackBar(
-          content: Text("Couldn't open the demo: $e"),
-          duration: const Duration(seconds: 6),
+        const SnackBar(
+          content: Text("Couldn't open the demo. Please try again."),
+          duration: Duration(seconds: 6),
         ),
       );
     }
