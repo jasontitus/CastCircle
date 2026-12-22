@@ -59,6 +59,7 @@ class Server {
     this.writes = [];     // one entry per accepted write
     this.refused = [];    // writes the rules turned away
     this.emails = [];
+    this.sessions = [];   // one per open page, as { user }
     this.files = new Set();
     this.cleanup = [];
     this.productions = [
@@ -284,14 +285,25 @@ class Server {
   }
 
   auth({ op, args }, state) {
-    if (op === 'signUp') return { user: { id: randomUUID(), email: args.email }, session: null };
+    if (op === 'signUp') {
+      // An address that has an account looks the same, except for this list.
+      const known = [DIRECTOR, ACTOR].some(u => u.email === args.email);
+      return { user: { id: randomUUID(), email: args.email, identities: known ? [] : [{}] }, session: null };
+    }
+    if (op === 'getSession') return { session: state.user ? { user: state.user } : null };
     if (op === 'signInWithPassword') {
       const user = [DIRECTOR, ACTOR].find(u => u.email === args.email && args.password === 'correct horse battery');
+      if (args.email === 'unconfirmed@example.com') fail('Email not confirmed', 'email_not_confirmed');
       if (!user) fail('Invalid login credentials', 'invalid_credentials');
       state.user = user;
       return { user, session: { user } };
     }
-    if (op === 'signOut') { state.user = null; return null; }
+    if (op === 'signOut') {
+      const { scope = 'global' } = args ?? {}; // the default of supabase-js
+      const ended = scope === 'local' ? [state] : this.sessions.filter(s => s.user?.id === state.user?.id);
+      ended.forEach(s => { s.user = null; });
+      return null;
+    }
     if (op === 'updateUser') {
       if (!state.user) fail('Auth session missing!');
       state.password = args.password;
@@ -303,7 +315,8 @@ class Server {
 
   async handle(request, state) {
     if (this.delay) await new Promise(r => setTimeout(r, this.delay));
-    if (this.offline) return { data: null, error: { message: 'TypeError: Failed to fetch' } };
+    // supabase-js reads the session from the browser, without the network.
+    if (this.offline && request.op !== 'getSession') return { data: null, error: { message: 'TypeError: Failed to fetch' } };
     try {
       return { data: structuredClone(this[request.kind === 'rpc' ? 'callRpc' : request.kind](request, state.user, state)), error: null };
     } catch (error) {
@@ -317,7 +330,7 @@ const authOf = Server.prototype.auth;
 Server.prototype.auth = function (request, _user, state) { return authOf.call(this, request, state); };
 
 /// Takes the place of supabase-js. Every call goes to the Server above.
-function clientStub({ session, recovery }) {
+function clientStub({ recovery }) {
   const send = request => window.__backend(request);
   const query = table => {
     const q = { kind: 'query', table, op: 'select', filters: [], order: [], single: false };
@@ -336,15 +349,18 @@ function clientStub({ session, recovery }) {
     return builder;
   };
   const auth = (op, args) => send({ kind: 'auth', op, args });
+  let listener = () => {};
+  const announce = (event, user) => listener(event, user ? { user } : null);
+  // What supabase-js does when another tab of the same browser signs in or out.
+  window.__fromOtherTab = announce;
   window.Audio = class extends EventTarget {
-    constructor(url) { super(); window.__played = url; this.currentTime = 0; this.duration = 2; }
+    constructor(url) { super(); window.__audio = this; window.__played = url; this.currentTime = 0; this.duration = 2; }
     play() { return Promise.resolve(); }
     pause() {}
   };
   window.supabase = {
     createClient: (_url, _key, options) => {
       window.__clientOptions = options;
-      let listener = () => {};
       return {
         from: query,
         rpc: (name, args) => send({ kind: 'rpc', name, args }),
@@ -358,11 +374,19 @@ function clientStub({ session, recovery }) {
             if (recovery) setTimeout(() => listener('PASSWORD_RECOVERY', { user: recovery }), 0);
             return { error: null };
           },
-          getSession: async () => ({ data: { session: session ? { user: session } : null } }),
+          getSession: () => auth('getSession'),
           signUp: args => auth('signUp', args),
-          signInWithPassword: args => auth('signInWithPassword', args),
+          signInWithPassword: async args => {
+            const result = await auth('signInWithPassword', args);
+            if (result.data) announce('SIGNED_IN', result.data.user);
+            return result;
+          },
           updateUser: args => auth('updateUser', args),
-          signOut: () => auth('signOut'),
+          signOut: async args => {
+            const result = await auth('signOut', args);
+            announce('SIGNED_OUT', null);
+            return result;
+          },
           resend: args => auth('resend', [args.email]),
           resetPasswordForEmail: (email, { redirectTo }) => auth('resetPasswordForEmail', [email, redirectTo]),
         },
@@ -381,8 +405,10 @@ async function visit(server, { user = DIRECTOR, search = '', width = 1280, heigh
   const context = await browser.newContext({ viewport: { width, height }, hasTouch: width < 768 });
   open.push(context);
   const page = await context.newPage();
+  page.setDefaultTimeout(15000);
   const state = { user: recovery || user };
   page.state = state;
+  server.sessions.push(state);
   page.dialogs = [];
   page.on('dialog', dialog => {
     page.dialogs.push(dialog.message());
@@ -397,7 +423,7 @@ async function visit(server, { user = DIRECTOR, search = '', width = 1280, heigh
     if (url.includes('supabase-js')) {
       return route.fulfill({
         contentType: 'text/javascript',
-        body: `(${clientStub})(${JSON.stringify({ session: user, recovery })})`,
+        body: `(${clientStub})(${JSON.stringify({ recovery })})`,
       });
     }
     return route.abort();
@@ -557,6 +583,45 @@ test('a save whose answer was lost is not reported as a conflict', async () => {
   assert.equal(await page.isVisible('#choice-modal'), false);
 });
 
+testBoth('after "Replace it with mine" a recorded line only the newer version had can be put back', async server => {
+  const first = await visit(server);
+  const second = await visit(server);
+  await openPlay(first);
+  await openPlay(second);
+  await select(second, 12);
+  await second.click('#btn-add-line');
+  await second.fill('#edit-text', 'Written on the other laptop');
+  await second.click('#btn-edit-save');
+  await save(second);
+  const added = server.line(PLAY, 13);
+  assert.equal(added.line_text, 'Written on the other laptop');
+  server.record(ACTOR, 13);
+  server.recordings[0].line_id = added.id;
+
+  await retype(first, 0, 'From this laptop');
+  await first.keyboard.press('Control+s');
+  await first.click('text=Replace it with mine');
+  await first.waitForSelector('text=A line you removed has recordings');
+  assert.match(await first.textContent('#choice-items'), /Written on the other laptop/);
+  await first.click('text=Put the lines back');
+  await waitForSaved(first);
+  assert.equal(await first.isVisible('#choice-modal'), false);
+  const ids = server.lines(PLAY).map(l => l.id);
+  assert.equal(ids.length, 41);
+  assert.equal(ids[13], added.id);
+  assert.equal(server.line(PLAY, 0).line_text, 'From this laptop');
+  assert.equal(await first.evaluate(() => isDirty), false);
+
+  // Undo takes the line out again as an ordinary unsaved edit; redo returns it.
+  await first.click('#btn-undo');
+  assert.equal(await first.locator('.script-line').count(), 40);
+  assert.equal(await lineText(first, 0), 'From this laptop');
+  assert.equal(await first.locator('#save-indicator.saved').count(), 0);
+  await first.click('#btn-redo');
+  await save(first);
+  assert.deepEqual(server.lines(PLAY).map(l => l.id), ids);
+});
+
 testBoth('removing a recorded line asks first and can be taken back', async server => {
   server.addMember(ACTOR, 'HAMLET', 'Ann Actor');
   server.record(ACTOR, 3);
@@ -620,6 +685,94 @@ test('importing a file without dialogue leaves the script alone', async () => {
   assert.equal(await page.locator('.script-line').count(), 40);
 });
 
+/// Lines as a text file, the way the editor exports them.
+const asText = lines => lines.map(l => `${l.character}. ${l.line_text}`).join('\n\n');
+
+async function importText(page, text) {
+  await page.click('#btn-import-new');
+  await page.setInputFiles('#file-input', { name: 'script.txt', mimeType: 'text/plain', buffer: Buffer.from(text) });
+  await page.waitForSelector('#editor-screen', { state: 'visible' });
+}
+
+testBoth('importing the script again keeps the recordings', async server => {
+  for (const i of [8, 11, 14]) server.line(PLAY, i).line_text = 'Yes.';
+  for (const i of [3, 5, 11, 20]) server.record(ACTOR, i);
+  const before = structuredClone(server.lines(PLAY));
+  const page = await visit(server);
+  await openPlay(page);
+
+  // The first "Yes." is cut, line 3 has other punctuation, 20 a corrected
+  // word, and one line is new.
+  const after = before.filter((_, i) => i !== 8);
+  after[3] = { ...after[3], line_text: 'Line 3, spoken in FULL!' };
+  after[19] = { ...after[19], line_text: 'Line 20 spoken in fill' };
+  after.splice(30, 0, { character: 'OPHELIA', line_text: 'Completely new words' });
+  await importText(page, asText(after));
+  await save(page);
+  assert.equal(await page.isVisible('#choice-modal'), false);
+  const saved = server.lines(PLAY);
+  const newId = saved[30].id;
+  assert.deepEqual(saved.map(l => l.id), after.map((l, i) => i === 30 ? newId : l.id));
+  assert.equal(before.some(l => l.id === newId), false);
+  assert.equal(saved[3].line_text, 'Line 3, spoken in FULL!');
+  assert.deepEqual(saved[5].multi_characters, ['HAMLET', 'OPHELIA']);
+  assert.equal(server.recordings.length, 4);
+});
+
+test('importing the wrong file first does not lose the recorded lines', async () => {
+  const server = new Server();
+  server.record(ACTOR, 3);
+  const page = await visit(server);
+  await openPlay(page);
+  await importText(page, 'HAMLET. Another play altogether.\n\nHAMLET. Line 3 spoken in full');
+  await importText(page, asText(server.lines(PLAY)));
+  await save(page);
+  assert.deepEqual(server.lines(PLAY).map(l => l.id), Array.from({ length: 40 }, (_, i) => lineId(PLAY, i)));
+});
+
+test('importing a script without a recorded line asks about that line only', async () => {
+  const server = new Server();
+  server.record(ACTOR, 3);
+  server.record(ACTOR, 4);
+  const page = await visit(server);
+  await openPlay(page);
+  await importText(page, asText(server.lines(PLAY).filter((_, i) => i !== 3)));
+  await page.keyboard.press('Control+s');
+  await page.waitForSelector('text=A line you removed has recordings');
+  assert.equal(await page.locator('#choice-items li').count(), 1);
+  await page.click('text=Remove lines and recordings');
+  await waitForSaved(page);
+  assert.deepEqual(server.recordings.map(r => r.line_id), [lineId(PLAY, 4)]);
+});
+
+// The same cases as test/script_line_matching_test.dart, for the app.
+test('imported lines are matched the way the app does it', async () => {
+  const page = await visit(new Server());
+  const ids = (before, after) => page.evaluate(([b, a]) => {
+    const script = (prefix, lines) => lines.map(([character, text], i) => ({ id: prefix + i, character, text, lineType: 'dialogue' }));
+    const imported = script('n', a);
+    const idFor = matchLineIds(script('o', b), imported);
+    return imported.map(l => idFor.get(l.id) ?? l.id);
+  }, [before, after]);
+  const same = [['A', 'One'], ['B', 'Two'], ['A', 'Three']];
+  assert.deepEqual(await ids(same, same), ['o0', 'o1', 'o2']);
+  assert.deepEqual(await ids([['A', 'To be, or not to be']], [['A', 'To  be or NOT to be!']]), ['o0']);
+  assert.deepEqual(await ids([['A', 'Yes.']], [['B', 'Yes.']]), ['n0']);
+  const yes = [['A', 'Yes.'], ['B', 'Are you sure?'], ['A', 'Yes.'], ['B', 'Really?'], ['A', 'Yes.']];
+  assert.deepEqual(await ids(yes, yes.slice(2)), ['o2', 'o3', 'o4']);
+  assert.deepEqual(await ids(yes, [['B', 'Hello'], ...yes]), ['n0', 'o0', 'o1', 'o2', 'o3', 'o4']);
+  assert.deepEqual((await ids([['A', 'Yes.']], [['A', 'Yes.'], ['A', 'Yes.']])).sort(), ['n1', 'o0']);
+  const moved = [['A', 'First speech here'], ['B', 'Second speech here'], ['A', 'Third speech here']];
+  assert.deepEqual(await ids(moved, [moved[2], moved[0], moved[1]]), ['o2', 'o0', 'o1']);
+  const typo = text => [['A', 'Start'], ['B', text], ['A', 'End']];
+  assert.deepEqual(await ids(typo('The quick brwn fox jumps over it'), typo('The quick brown fox jumps over it')), ['o0', 'o1', 'o2']);
+  assert.deepEqual(await ids(typo('The quick brwn fox jumps over it'), typo('Something else entirely')), ['o0', 'n1', 'o2']);
+  const long = Array.from({ length: 4000 }, (_, i) => [`C${i % 9}`, i % 5 === 0 ? 'Yes.' : `Line ${i}`]);
+  const started = Date.now();
+  assert.ok((await ids(long, [...long.slice(0, 1000), ...long.slice(1010)])).every(id => id.startsWith('o')));
+  assert.ok(Date.now() - started < 5000);
+});
+
 test('inviting and removing a cast member', async () => {
   const server = new Server();
   const page = await visit(server);
@@ -651,7 +804,7 @@ test('joining with a code shows only free parts, and the script is read-only', a
 
   assert.equal(await page.isVisible('#btn-save-cloud'), false);
   await page.dblclick('.line-text[data-line-index="0"]');
-  assert.equal(await page.evaluate(() => isDirty || inlineEditingIndex >= 0), false);
+  assert.equal(await page.evaluate(() => isDirty || inlineEdit !== null), false);
   assert.match(await page.innerText('#toast'), /Only the director/);
 });
 
@@ -845,6 +998,19 @@ test('text still being typed is saved when leaving', async () => {
   assert.equal(server.line(PLAY, 0).line_text, 'Half a sentence');
 });
 
+test('signing out here leaves the other devices signed in', async () => {
+  const server = new Server();
+  const phone = await visit(server);
+  const laptop = await visit(server);
+  await openPlay(phone);
+  await laptop.click('#production-screen button:has-text("Sign Out")');
+  await laptop.waitForSelector('#auth-screen', { state: 'visible' });
+  assert.equal(laptop.state.user, null);
+  assert.deepEqual(phone.state.user, DIRECTOR);
+  await retype(phone, 0, 'Still signed in');
+  await save(phone);
+});
+
 test('when saving fails, leaving asks and staying keeps the edit', async () => {
   const server = new Server();
   const page = await visit(server, { answer: () => false });
@@ -859,6 +1025,95 @@ test('when saving fails, leaving asks and staying keeps the edit', async () => {
   server.offline = false;
   await save(page);
   assert.equal(server.line(PLAY, 0).line_text, 'Written on a train');
+});
+
+// The text of a line is typed in place, and whatever is pressed next redraws
+// the script. Nothing typed may get lost, and autosave has to go on.
+const typeInto = async (page, index, text) => {
+  await page.dblclick(`.line-text[data-line-index="${index}"]`);
+  await page.keyboard.type(text);
+};
+const leavingTheLine = {
+  'the delete button of a row above': async page => {
+    await page.hover('.script-line[data-index="1"]');
+    await page.click('.script-line[data-index="1"] [data-action=delete]');
+  },
+  'the edit button of the row itself': async page => {
+    await page.click('.script-line[data-index="4"] [data-action=edit]');
+    assert.equal(await page.inputValue('#edit-text'), 'Typed in place');
+    await page.click('#btn-edit-save');
+  },
+  '+ Line': async page => {
+    await page.click('#btn-add-line');
+    await page.click('#btn-edit-cancel');
+  },
+  'a character filter': page => page.click('.char-item >> nth=0'),
+  'the search box': async page => {
+    await page.click('#search-box');
+    await page.keyboard.type('spoken');
+  },
+};
+for (const [name, press] of Object.entries(leavingTheLine)) {
+  test(`typing in a line, then pressing ${name}, keeps the text`, async () => {
+    const server = new Server();
+    const page = await visit(server);
+    await openPlay(page);
+    await typeInto(page, 4, 'Typed in place');
+    await press(page);
+    await waitForSaved(page); // by itself
+    assert.equal(server.lines(PLAY).find(l => l.id === lineId(PLAY, 4)).line_text, 'Typed in place');
+    assert.equal(server.lines(PLAY).filter(l => l.line_text === 'Typed in place').length, 1);
+    // Later edits still save by themselves.
+    await page.fill('#search-box', '');
+    if (await page.locator('.char-item.active').count()) await page.click('#btn-show-all');
+    await typeInto(page, 0, 'And another');
+    await page.keyboard.press('Enter');
+    await waitForSaved(page);
+    assert.equal(server.line(PLAY, 0).line_text, 'And another');
+  });
+}
+
+test('a slow press on a row button works while a line is being typed', async () => {
+  const server = new Server();
+  const page = await visit(server);
+  await openPlay(page);
+  await typeInto(page, 4, 'Typed in place');
+  await page.hover('.script-line[data-index="1"]');
+  await page.hover('.script-line[data-index="1"] [data-action=delete]');
+  await page.mouse.down();
+  await page.waitForTimeout(300);
+  await page.mouse.up();
+  assert.equal(await page.locator('.script-line').count(), 39);
+  assert.equal(await lineText(page, 3), 'Typed in place');
+});
+
+test('undo and redo with a line being typed', async () => {
+  const page = await visit(new Server());
+  await openPlay(page);
+  await retype(page, 1, 'First edit');
+  await typeInto(page, 4, 'Typed in place');
+  await page.click('#btn-undo');
+  assert.equal(await lineText(page, 4), spoken(4));
+  assert.equal(await lineText(page, 1), 'First edit');
+  await page.click('#btn-redo');
+  assert.equal(await lineText(page, 4), 'Typed in place');
+});
+
+test('a recording that ends does not interrupt typing', async () => {
+  const server = new Server();
+  server.record(ACTOR, 3);
+  const page = await visit(server);
+  await openPlay(page);
+  await page.click('.play-recording-btn');
+  await page.waitForFunction(() => window.__played);
+  await typeInto(page, 4, 'Half a');
+  await page.evaluate(() => window.__audio.dispatchEvent(new Event('ended')));
+  assert.equal(await page.locator('.is-playing').count(), 0);
+  await page.keyboard.type(' sentence');
+  await page.keyboard.press('Enter');
+  assert.equal(await lineText(page, 4), 'Half a sentence');
+  await waitForSaved(page);
+  assert.equal(server.line(PLAY, 4).line_text, 'Half a sentence');
 });
 
 test('an edit made during a save is saved as well', async () => {
@@ -893,7 +1148,7 @@ test('"Forgot password?" sends a link to the reset page', async () => {
 });
 
 test('the emailed link leads to a form that sets the password', async () => {
-  const page = await visit(new Server(), { user: null, recovery: ACTOR, search: RESET });
+  const page = await visit(new Server(), { user: null, recovery: ACTOR, search: `${RESET}#access_token=x&type=recovery` });
   await page.waitForSelector('#reset-form', { state: 'visible' });
   await page.fill('#reset-password', 'too short');
   await page.click('#reset-submit');
@@ -921,6 +1176,112 @@ test('an expired link offers a new one and cannot change the password of who is 
     await page.waitForFunction(() => document.getElementById('reset-email-status').textContent.includes("we've sent"));
   }
   assert.equal(server.emails.length, 2);
+});
+
+test('a reset link opened in another tab leaves this one alone', async () => {
+  const server = new Server();
+  const page = await visit(server);
+  await openPlay(page);
+  await retype(page, 0, 'Not saved yet');
+  await page.evaluate(user => window.__fromOtherTab('PASSWORD_RECOVERY', user), DIRECTOR);
+  assert.equal(await page.isVisible('#editor-screen'), true);
+  assert.equal(await page.isVisible('#reset-screen'), false);
+  await save(page);
+  assert.equal(server.line(PLAY, 0).line_text, 'Not saved yet');
+  // An old reset page without a link of its own does not get a form either.
+  const expired = await visit(server, { search: RESET });
+  await expired.waitForSelector('#reset-expired', { state: 'visible' });
+  await expired.evaluate(user => window.__fromOtherTab('PASSWORD_RECOVERY', user), ACTOR);
+  assert.equal(await expired.isVisible('#reset-form'), false);
+});
+
+test('when another tab signs in as someone else, this script is kept but not saved', async () => {
+  const server = new Server();
+  const page = await visit(server);
+  await openPlay(page);
+  await retype(page, 0, 'By the director');
+  page.state.user = ACTOR; // one session per browser
+  await page.evaluate(user => window.__fromOtherTab('PASSWORD_RECOVERY', user), ACTOR);
+  await page.waitForSelector('#choice-modal.open');
+  assert.match(await page.textContent('#choice-message'), /actor@example\.com/);
+  await page.click('text=Stay on this page');
+  await page.waitForTimeout(5500); // longer than the autosave pause
+  assert.equal(await lineText(page, 0), 'By the director');
+  assert.deepEqual([server.writes, server.refused], [[], []]);
+  await page.keyboard.press('Control+s');
+  await page.waitForSelector('#choice-modal.open');
+  assert.deepEqual(server.writes, []);
+
+  // Back as the director, the edit saves by itself.
+  page.state.user = DIRECTOR;
+  await page.evaluate(user => window.__fromOtherTab('SIGNED_IN', user), DIRECTOR);
+  await waitForSaved(page);
+  assert.equal(await page.isVisible('#choice-modal'), false);
+  assert.equal(server.line(PLAY, 0).line_text, 'By the director');
+});
+
+test('a changed session is noticed before saving, also without an announcement', async () => {
+  const server = new Server();
+  const page = await visit(server);
+  await openPlay(page);
+  await retype(page, 0, 'By the director');
+  page.state.user = ACTOR;
+  await page.keyboard.press('Control+s');
+  await page.waitForSelector('#choice-modal.open');
+  assert.deepEqual(server.writes, []);
+  await page.click('text=Continue as actor@example.com');
+  await page.waitForSelector('#production-screen', { state: 'visible' });
+  assert.match(page.dialogs[0], /aren't saved/);
+  assert.equal(await page.textContent('#user-email-display'), 'actor@example.com');
+});
+
+test('signing out in another tab keeps the open script', async () => {
+  const server = new Server();
+  const page = await visit(server);
+  await openPlay(page);
+  await retype(page, 0, 'By the director');
+  page.state.user = null;
+  await page.evaluate(() => window.__fromOtherTab('SIGNED_OUT', null));
+  await page.waitForSelector('text=You were signed out');
+  await page.keyboard.press('Escape');
+  assert.equal(await lineText(page, 0), 'By the director');
+  assert.deepEqual(server.writes, []);
+});
+
+test('without an open script the page follows the other tab', async () => {
+  const page = await visit(new Server());
+  await page.waitForSelector('.production-item');
+  page.state.user = ACTOR;
+  await page.evaluate(user => window.__fromOtherTab('SIGNED_IN', user), ACTOR);
+  await page.waitForFunction(() => document.getElementById('user-email-display').textContent === 'actor@example.com');
+  page.state.user = null;
+  await page.evaluate(() => window.__fromOtherTab('SIGNED_OUT', null));
+  await page.waitForSelector('#auth-screen', { state: 'visible' });
+});
+
+test('the new password never goes to somebody who signed in meanwhile', async () => {
+  const page = await visit(new Server(), { user: null, recovery: ACTOR, search: `${RESET}#access_token=x&type=recovery` });
+  await page.fill('#reset-password', 'a new long password');
+  page.state.user = DIRECTOR;
+  await page.click('#reset-submit');
+  await page.waitForSelector('#reset-expired', { state: 'visible' });
+  assert.equal(page.state.password, undefined);
+});
+
+test('email links that end up on the front page say what happened', async () => {
+  const server = new Server();
+  for (const search of ['#error=access_denied&error_code=otp_expired', '?error=access_denied']) {
+    const page = await visit(server, { user: null, search });
+    await page.waitForSelector('#auth-screen', { state: 'visible' });
+    assert.match(await page.textContent('#auth-error'), /expired or was already used/);
+  }
+  const confirmed = await visit(server, { user: null, search: '?code=abc' });
+  await confirmed.waitForSelector('#auth-screen', { state: 'visible' });
+  assert.equal(await confirmed.textContent('#auth-error'), 'Email confirmed. Go back to the app and sign in.');
+  assert.equal(new URL(confirmed.url()).search, '');
+  const signedIn = await visit(server, { search: '#error=access_denied&error_code=otp_expired' });
+  await waitForToast(signedIn, 'expired or was already used');
+  assert.equal(await signedIn.isVisible('#production-screen'), true);
 });
 
 // ── U21–U23, F16 ───────────────────────────────────────
@@ -989,6 +1350,56 @@ test('signing up says to check the email', async () => {
   await page.click('#btn-resend-confirm');
   await page.waitForFunction(() => document.getElementById('confirm-status').textContent === 'Sent again.');
   assert.deepEqual(server.emails, [['resend', 'new@example.com']]);
+});
+
+test('signing up with an address that has an account leads to signing in', async () => {
+  const page = await visit(new Server(), { user: null });
+  await page.click('#auth-toggle-link');
+  await page.fill('#auth-email', DIRECTOR.email);
+  await page.fill('#auth-password', 'some other password');
+  await page.click('#auth-submit');
+  await page.waitForFunction(() => document.getElementById('auth-error').textContent);
+  assert.equal(await page.textContent('#auth-error'), 'You may already have an account. Sign in, or use Forgot password.');
+  assert.equal(await page.isVisible('#auth-confirm'), false);
+  assert.equal(await page.textContent('#auth-submit'), 'Sign In');
+  assert.equal(await page.inputValue('#auth-email'), DIRECTOR.email);
+  assert.equal(await page.isVisible('#btn-forgot-password'), true);
+});
+
+test('signing in before confirming the email offers to send the link again', async () => {
+  const server = new Server();
+  const page = await visit(server, { user: null });
+  await page.fill('#auth-email', 'unconfirmed@example.com');
+  await page.fill('#auth-password', 'a long password');
+  await page.click('#auth-submit');
+  await page.waitForSelector('#auth-confirm', { state: 'visible' });
+  await page.click('#btn-resend-confirm');
+  await page.waitForFunction(() => document.getElementById('confirm-status').textContent === 'Sent again.');
+  assert.deepEqual(server.emails, [['resend', 'unconfirmed@example.com']]);
+});
+
+test('passwords are sent exactly as typed', async () => {
+  const server = new Server();
+  const sent = [];
+  const auth = server.auth;
+  server.auth = function (request, ...rest) {
+    if (request.args?.password) sent.push(request.args.password);
+    return auth.call(this, request, ...rest);
+  };
+  const page = await visit(server, { user: null });
+  await page.fill('#auth-email', DIRECTOR.email);
+  await page.fill('#auth-password', '  spaces around it  ');
+  await page.click('#auth-submit');
+  await page.waitForFunction(() => document.getElementById('auth-error').textContent);
+  await page.click('#auth-toggle-link');
+  await page.fill('#auth-email', 'new@example.com');
+  await page.click('#auth-submit');
+  await page.waitForSelector('#auth-confirm', { state: 'visible' });
+  const reset = await visit(server, { user: null, recovery: ACTOR, search: `${RESET}#access_token=x&type=recovery` });
+  await reset.fill('#reset-password', '  spaces around it  ');
+  await reset.click('#reset-submit');
+  await reset.waitForSelector('#reset-done', { state: 'visible' });
+  assert.deepEqual(sent, Array(3).fill('  spaces around it  '));
 });
 
 test('selecting a line does not rebuild the script', async () => {
