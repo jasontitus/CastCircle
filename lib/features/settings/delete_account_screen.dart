@@ -1,11 +1,11 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
-import 'package:supabase_flutter/supabase_flutter.dart' show PostgrestException;
 
 import '../../core/responsive.dart';
 import '../../core/toast.dart';
 import '../../data/models/production_models.dart';
+import '../../data/models/script_sync_models.dart';
 import '../../data/services/debug_log_service.dart';
 import '../../data/services/demo_production_service.dart';
 import '../../data/services/supabase_service.dart';
@@ -74,9 +74,7 @@ class _DeleteAccountScreenState extends ConsumerState<DeleteAccountScreen> {
       );
 
   /// The server has not been given this feature yet.
-  static bool _notSupported(Object error) =>
-      error is UnimplementedError ||
-      (error is PostgrestException && error.code == 'PGRST202');
+  static bool _notSupported(Object error) => error is ServerTooOldException;
 
   static const _notSupportedMessage =
       'You can\'t delete your account in the app yet. Email $_supportEmail '

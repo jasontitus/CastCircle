@@ -998,20 +998,17 @@ class _CharacterManagerScreenState
         : initialScript;
     final updated = _scriptWithoutCharacter(baseScript, charName);
     try {
-      await repository.saveScriptLines(production.id, updated.lines);
-      await repository.saveScenes(production.id, updated.scenes);
+      final saved = await repository.saveEditedScript(
+        production.id,
+        updated.lines,
+        updated.scenes,
+        account: requiresCloud && supa.currentUser?.id == production.organizerId
+            ? production.organizerId
+            : null,
+      );
+      if (!saved) throw StateError('Another account has unsent script edits');
     } catch (e) {
       await restoreDependencies();
-      try {
-        await repository.saveScriptLines(production.id, baseScript.lines);
-        await repository.saveScenes(production.id, baseScript.scenes);
-      } catch (rollbackError) {
-        DebugLogService.instance.logError(
-          LogCategory.general,
-          'Script rollback failed after deleting "$charName"',
-          rollbackError,
-        );
-      }
       DebugLogService.instance.logError(
         LogCategory.general,
         'Script persistence failed while deleting "$charName"',

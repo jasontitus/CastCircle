@@ -23,6 +23,7 @@ import '../../data/services/tts_service.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../providers/production_providers.dart';
+import '../../providers/script_saver.dart';
 import '../cast_manager/cloud_cast.dart';
 import '../cast_manager/share_production.dart';
 import '../home/home_screen.dart' show isOwnProduction;
@@ -1142,12 +1143,15 @@ class _ProductionHubScreenState extends ConsumerState<ProductionHubScreen> {
         e,
         stack,
       );
-      if (context.mounted) {
+      // A conflict or a recorded line opens its own dialog.
+      if (context.mounted && !ScriptSaver.isDecision(e)) {
         ScaffoldMessenger.of(context).showAutoToast(
-          const SnackBar(
+          SnackBar(
             content: Text(
-              'Couldn\'t send the script to your cast. It is saved on this '
-              'device. Check your connection and try again.',
+              e is ScriptCloudException
+                  ? e.message
+                  : 'Couldn\'t send the script to your cast. It is saved on '
+                        'this device. Check your connection and try again.',
             ),
           ),
         );

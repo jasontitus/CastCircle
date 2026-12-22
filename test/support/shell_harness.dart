@@ -8,8 +8,10 @@ import 'package:castcircle/data/models/production_models.dart';
 import 'package:castcircle/data/models/script_models.dart';
 import 'package:castcircle/data/services/script_parser.dart';
 import 'package:castcircle/data/services/supabase_service.dart';
+import 'package:castcircle/data/services/sync_queue.dart';
 import 'package:castcircle/main.dart';
 import 'package:castcircle/providers/production_providers.dart';
+import 'package:castcircle/providers/script_saver.dart';
 import 'package:drift/drift.dart' show driftRuntimeOptions;
 import 'package:drift/native.dart';
 import 'package:flutter/material.dart';
@@ -453,6 +455,8 @@ Future<ShellApp> pumpShell(
       ),
       sharedPreferencesProvider.overrideWithValue(preferences),
       connectivityChangesProvider.overrideWithValue(const Stream.empty()),
+      // Signing in starts the real queue, which uses the real database.
+      syncQueueProvider.overrideWithValue(SyncQueue.forTesting(_NoUploads())),
     ],
   );
   container.read(authGatePassedProvider.notifier).state = passedAuthGate;
@@ -491,4 +495,12 @@ Future<ShellApp> pumpShell(
   );
   await app.settle();
   return app;
+}
+
+class _NoUploads implements RecordingUploader {
+  @override
+  bool get isReady => false;
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }

@@ -4,7 +4,6 @@ import 'package:flutter_riverpod/legacy.dart';
 import '../../data/models/production_models.dart';
 import '../../data/models/script_models.dart';
 import '../../data/services/debug_log_service.dart';
-import '../../data/services/supabase_service.dart';
 import '../../providers/production_providers.dart';
 
 /// What we know about the shared copy of a production's script.
@@ -42,17 +41,8 @@ Future<ParsedScript?> loadSavedScript(
 
 /// The shared script's lines, empty when nobody has added a script. Throws when
 /// that could not be found out.
-Future<List<ScriptLine>> readSharedScript(String productionId) async {
-  final lines = await fetchCloudScriptLines(productionId);
-  if (lines != null) return lines;
-  // Null covers both "none" and "the request failed". Only a direct read,
-  // which throws on failure, tells them apart.
-  final supa = SupabaseService.instance;
-  if (!supa.isSignedIn) throw StateError('Not signed in');
-  return (await supa.fetchScriptLines(productionId)).isEmpty
-      ? const []
-      : throw StateError('The shared script could not be read');
-}
+Future<List<ScriptLine>> readSharedScript(String productionId) async =>
+    (await fetchCloudScript(productionId))?.lines ?? const [];
 
 /// Download [production]'s shared script, save it on this device and show it
 /// if that production is still open. Never throws.

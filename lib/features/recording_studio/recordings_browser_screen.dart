@@ -15,7 +15,6 @@ import '../../data/models/script_models.dart';
 import '../../data/services/debug_log_service.dart';
 import '../../data/services/audio_level_service.dart';
 import '../../data/services/playback_session.dart';
-import '../../data/services/supabase_service.dart';
 import '../../data/services/sync_queue.dart';
 import '../../providers/production_providers.dart';
 import '../../core/toast.dart';
@@ -693,6 +692,7 @@ class _RecordingsBrowserScreenState
     // after the user navigates away mid-delete.
     final notifier = ref.read(recordingsProvider.notifier);
     final productionId = ref.read(currentProductionProvider)?.id;
+    final queue = ref.read(recordingUploadQueueProvider);
 
     // Cancel any upload before anything is removed, or one that finishes
     // later would put the take back in the cloud. Started now but awaited
@@ -700,7 +700,7 @@ class _RecordingsBrowserScreenState
     final cancelled = productionId == null
         ? Future<void>.value()
         : _cancelUpload(
-            ref.read(recordingUploadQueueProvider),
+            queue,
             productionId,
             recording.scriptLineId,
           );
@@ -746,12 +746,16 @@ class _RecordingsBrowserScreenState
       );
     }
 
-    final cloud = await _deleteCloudCopy(recording, productionId);
+    final cloudHandled = await _deleteCloudCopy(
+      queue,
+      recording,
+      productionId,
+    );
 
     if (!mounted) return;
     final problems = <String>[
       if (!localFileGone) 'the audio file is still on this device',
-      if (cloud == _CloudDelete.failed)
+      if (!cloudHandled)
         'the cloud copy could not be removed, so castmates may still hear it',
     ];
     ScaffoldMessenger.of(context).showAutoToast(
@@ -782,50 +786,37 @@ class _RecordingsBrowserScreenState
     }
   }
 
-  /// Delete this take's cloud metadata and storage object so it cannot be
-  /// re-synced and does not remain as an orphaned blob.
-  Future<_CloudDelete> _deleteCloudCopy(
+  /// Have this take removed from the cloud, now or as soon as we are online.
+  /// Returns false when even that could not be recorded.
+  Future<bool> _deleteCloudCopy(
+    SyncQueue queue,
     Recording recording,
     String? productionId,
   ) async {
-    final supa = SupabaseService.instance;
-    if (!supa.isInitialized || !supa.isSignedIn) return _CloudDelete.skipped;
-    final userId = supa.currentUser?.id;
-    if (productionId == null || userId == null) return _CloudDelete.skipped;
+    final audioUrl = recording.remoteUrl;
     // A castmate's take cached on this device is not ours to delete from the
     // cloud; removing it here just stops it playing locally.
-    if (recording.id.startsWith('cache_')) return _CloudDelete.skipped;
-
-    final wasUploaded =
-        recording.remoteUrl != null && recording.remoteUrl!.isNotEmpty;
+    if (productionId == null ||
+        audioUrl == null ||
+        audioUrl.isEmpty ||
+        recording.id.startsWith('cache_')) {
+      return true;
+    }
     try {
-      final removed = await supa.deleteRecording(
+      await queue.deleteFromCloud(
         productionId: productionId,
         lineId: recording.scriptLineId,
-        userId: userId,
-        audioUrl: recording.remoteUrl,
+        audioUrl: audioUrl,
       );
-      if (removed) {
-        DebugLogService.instance.log(
-          LogCategory.network,
-          'Delete: removed cloud recording metadata and audio',
-        );
-        return _CloudDelete.deleted;
-      }
-      if (!wasUploaded) return _CloudDelete.skipped;
-      DebugLogService.instance.log(
-        LogCategory.error,
-        'Delete: uploaded cloud recording was not removed',
-      );
-      return _CloudDelete.failed;
-    } catch (_, stack) {
+      return true;
+    } catch (e, stack) {
       DebugLogService.instance.logError(
         LogCategory.error,
-        'Delete: cloud recording removal failed',
-        null,
+        'Delete: could not note the cloud copy for removal',
+        e,
         stack,
       );
-      return _CloudDelete.failed;
+      return false;
     }
   }
 
@@ -1045,14 +1036,6 @@ class _RecordedLine {
   final Recording recording;
 
   const _RecordedLine({required this.line, required this.recording});
-}
-
-/// Outcome of removing a take's cloud row.
-enum _CloudDelete {
-  /// Nothing to delete (signed out, never uploaded, or not our recording).
-  skipped,
-  deleted,
-  failed,
 }
 
 enum _TakeAction { play, reRecord, delete }
