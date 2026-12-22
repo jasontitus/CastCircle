@@ -439,6 +439,7 @@ Future<ShellApp> pumpShell(
   ParsedScript? script,
   String? character,
   Map<String, Object> prefs = const {},
+  bool settle = true,
 }) async {
   await _loadFonts();
   _mockPlugins();
@@ -503,7 +504,7 @@ Future<ShellApp> pumpShell(
       child: const CastCircleApp(),
     ),
   );
-  await app.settle();
+  if (settle) await app.settle();
   return app;
 }
 

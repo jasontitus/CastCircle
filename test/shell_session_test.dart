@@ -1,5 +1,8 @@
+import 'dart:async';
+
 import 'package:castcircle/app.dart';
 import 'package:castcircle/data/services/deep_link_service.dart';
+import 'package:castcircle/features/settings/delete_account_screen.dart';
 import 'package:castcircle/providers/production_providers.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -133,4 +136,52 @@ void main() {
       await app.close();
     });
   }
+
+  testWidgets('a session refused during start-up is explained too', (
+    tester,
+  ) async {
+    await backend.signIn(tester);
+    final app = await pumpShell(tester, passedAuthGate: false, settle: false);
+    await backend.signOut(tester);
+    await app.expectStack('/auth');
+    await app.settle();
+    expect(_signedOut, findsOneWidget);
+    await app.close();
+  });
+
+  testWidgets('Delete account is only held open while it is deleting', (
+    tester,
+  ) async {
+    var app = await open(tester);
+    app.router.push('/delete-account');
+    await app.settle();
+    await backend.signOut(tester);
+    await app.settle(10);
+    await app.expectStack('/auth');
+    expect(_signedOut, findsOneWidget);
+    await app.close();
+
+    final answer = Completer<void>();
+    app = await open(tester);
+    app.router.routerDelegate.navigatorKey.currentState!.push(
+      MaterialPageRoute<void>(
+        builder: (_) => DeleteAccountScreen(
+          loadImpact: () async => const [],
+          deleteAccount: () => answer.future,
+        ),
+      ),
+    );
+    await app.settle();
+    await app.tap(find.text('Delete my account'));
+    await app.tap(find.text('Delete for good'));
+    await backend.signOut(tester);
+    await app.settle(20);
+    expect(find.text('Deleting your account…'), findsOneWidget);
+    answer.completeError(StateError('no route'));
+    await app.settle(12);
+    await app.expectStack('/auth');
+    expect(_signedOut, findsOneWidget);
+    expect(app.errors, isEmpty);
+    await app.close();
+  });
 }
