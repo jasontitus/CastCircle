@@ -319,6 +319,14 @@ class _BulkCastSetupScreenState extends ConsumerState<BulkCastSetupScreen> {
     // app-scoped pending-invitation notifier performs bounded cloud retries on
     // startup and connectivity, so this screen never races a second sender.
     await notifier.savePendingInvitations(localMembers);
+    // Saving has started sending them. Say "still sending" only when that did
+    // not work out.
+    if (!ref.read(productionCloudCreationProvider).containsKey(production.id)) {
+      await ref
+          .read(pendingCastInvitationProvider.notifier)
+          .retryAll()
+          .timeout(const Duration(seconds: 10), onTimeout: () {});
+    }
     final pending = await notifier.pendingInvitations();
     _failedCloudInvites.addAll(
       pending.map((invitation) => invitation.characterName),

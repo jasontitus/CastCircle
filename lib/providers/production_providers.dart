@@ -927,6 +927,9 @@ class PendingCastInvitationNotifier
     await reload();
   }
 
+  bool isPending(String localMemberId) =>
+      state.any((row) => row.localMemberId == localMemberId);
+
   Future<bool> retry(String localMemberId) async {
     final active = _retryFuture;
     if (active != null) {

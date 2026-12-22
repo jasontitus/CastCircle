@@ -290,9 +290,17 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
         understudyByChar[char.name]?.id,
       ],
     };
+    final cast = {
+      for (final m in castMembers)
+        if (m.characterName.isNotEmpty) ?m.userId,
+    };
     final others = [
       for (final m in castMembers)
-        if (m.role != CastRole.organizer && !shown.contains(m.id)) m,
+        if (m.role != CastRole.organizer &&
+            !shown.contains(m.id) &&
+            // The entry left from joining, before they got their part.
+            !(m.characterName.isEmpty && cast.contains(m.userId)))
+          m,
     ];
 
     // Check if any characters still need actors assigned
@@ -685,6 +693,8 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
       return;
     }
     final cast = ref.read(castMembersProvider.notifier);
+    final invitations = ref.read(pendingCastInvitationProvider.notifier);
+    final repository = ref.read(productionRepositoryProvider);
     final who = _nameOf(member);
     final part = await showDialog<String>(
       context: context,
@@ -702,13 +712,24 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
     );
     if (part == null) return;
     try {
+      var current = member;
       if (!isOnThisDeviceOnly(production)) {
+        if (invitations.isPending(member.id)) {
+          // The server does not know them yet.
+          await invitations.retry(member.id);
+          if (invitations.isPending(member.id)) {
+            throw StateError('The invitation could not be sent');
+          }
+          current = (await repository.getCastMembers(
+            production.id,
+          )).firstWhere((m) => m.id == member.id);
+        }
         await SupabaseService.instance.renameCastCharacter(
           castMemberId: member.id,
           characterName: part,
         );
       }
-      await cast.save(member.copyWith(characterName: part));
+      await cast.save(current.copyWith(characterName: part));
     } catch (error, stack) {
       DebugLogService.instance.logError(
         LogCategory.network,
@@ -1502,11 +1523,18 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
     final isMe =
         member.characterName.isNotEmpty &&
         member.userId == SupabaseService.instance.currentUser?.id;
-    final keepsOthers =
-        member.characterName.isNotEmpty &&
-        ref
-            .read(castMembersProvider)
-            .any((m) => m.id != member.id && m.userId == member.userId);
+    final otherEntries = ref
+        .read(castMembersProvider)
+        .where(
+          (m) =>
+              m.id != member.id &&
+              m.userId != null &&
+              m.userId == member.userId,
+        );
+    final keepsParts = otherEntries.any((m) => m.characterName.isNotEmpty);
+    final stops = member.characterName.isEmpty
+        ? ''
+        : 'They\'ll no longer play ${member.characterName}. ';
     final who = _nameOf(member);
     final confirmed = await showDialog<bool>(
       context: context,
@@ -1519,9 +1547,10 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
         content: Text(
           isMe
               ? 'Someone else can then take the part.'
-              : keepsOthers
-              ? 'They\'ll no longer play ${member.characterName}. They keep '
-                    'their other parts.'
+              : keepsParts
+              ? '${stops}They keep their other parts.'
+              : otherEntries.isNotEmpty
+              ? '${stops}They stay in the cast without a part.'
               : 'They\'ll lose access to this production.',
         ),
         actions: [

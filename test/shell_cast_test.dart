@@ -754,6 +754,25 @@ void main() {
       });
     }
 
+    testWidgets('says "still sending" only when it is', (tester) async {
+      await backend.signIn(tester);
+      serveInvitations();
+      final app = await openSetup(tester, FakeBackend.userId);
+      await save(app, 'Ann');
+      expect(roster, hasLength(1));
+      expect(find.textContaining('Still sending'), findsNothing);
+      expect(find.text('Send Invites'), findsOneWidget);
+      await tester.tapAt(const Offset(200, 60)); // beside the sheet
+      await app.settle();
+
+      backend.rpc['create_cast_invitation'] = (_) =>
+          throw http.ClientException('no route');
+      await save(app, 'Bob');
+      expect(find.textContaining('Still sending'), findsOneWidget);
+      await app.close();
+      await backend.signOut(tester);
+    });
+
     testWidgets('hands out no codes before the production is online', (
       tester,
     ) async {
@@ -827,6 +846,81 @@ void main() {
       expect(find.textContaining('lose access'), findsOneWidget);
       await app.tap(find.widgetWithText(FilledButton, 'Remove'));
       expect(members(app).map((m) => m.id), isNot(contains('m2')));
+      await app.close();
+      await backend.signOut(tester);
+    });
+
+    testWidgets('an empty entry is hidden from a person with a part', (
+      tester,
+    ) async {
+      await backend.signIn(tester);
+      final app = await open(
+        tester,
+        cast: [
+          _member('m1', '', name: 'Kim', joined: true),
+          _member('m2', 'BARNARDO', name: 'Kim', joined: true),
+        ],
+      );
+      expect(find.text('Other members'), findsNothing);
+      await app.tap(find.byTooltip('Remove Kim from role').first);
+      expect(find.textContaining('lose access'), findsNothing);
+      expect(
+        find.textContaining('stay in the cast without a part'),
+        findsOneWidget,
+      );
+      await app.close();
+      await backend.signOut(tester);
+    });
+
+    testWidgets('removing a part the script lost says what is kept', (
+      tester,
+    ) async {
+      await backend.signIn(tester);
+      final app = await open(
+        tester,
+        cast: [
+          _member('m1', '', name: 'Kim', joined: true),
+          _member('m2', '', name: 'Kim', joined: true),
+        ],
+      );
+      await app.tap(find.byTooltip('Remove Kim').first);
+      expect(find.textContaining('lose access'), findsNothing);
+      expect(find.textContaining('stay in the cast'), findsOneWidget);
+      await app.close();
+      await backend.signOut(tester);
+    });
+
+    testWidgets('an invitation not sent yet is sent before it gets a part', (
+      tester,
+    ) async {
+      await backend.signIn(tester);
+      final app = await open(tester);
+      backend.rpc['create_cast_invitation'] = (_) =>
+          throw http.ClientException('no route');
+      await tester.runAsync(
+        () => app.container
+            .read(castMembersProvider.notifier)
+            .savePendingInvitations([_member('m1', 'YORICK', name: 'Lee')]),
+      );
+      await app.settle();
+      await app.tap(find.text('Give a part'));
+      await app.tap(find.widgetWithText(SimpleDialogOption, 'HORATIO'));
+      expect(find.textContaining('Couldn\'t give Lee'), findsOneWidget);
+      expect(members(app).single.characterName, 'YORICK');
+
+      serveInvitations();
+      backend.tables['cast_members'] = (_) => [
+        for (final row in roster)
+          if (row['id'] == 'm1') {'id': 'm1'},
+      ];
+      await app.tap(find.text('Give a part'));
+      await app.tap(find.widgetWithText(SimpleDialogOption, 'HORATIO'));
+      expect(roster.single['id'], 'm1');
+      expect(members(app).single.characterName, 'HORATIO');
+      expect(
+        backend.calls.indexWhere((c) => c.startsWith('PATCH cast_members')),
+        greaterThan(backend.calls.lastIndexOf('rpc/create_cast_invitation')),
+      );
       await app.close();
       await backend.signOut(tester);
     });
