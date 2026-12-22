@@ -4,6 +4,7 @@
 import 'package:castcircle/features/rehearsal/rehearsal_screen.dart';
 import 'package:castcircle/providers/production_providers.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:go_router/go_router.dart';
 
 import 'support/rehearsal_harness.dart';
 
@@ -12,6 +13,7 @@ void main() {
 
   late RehearsalHarness app;
   setUp(() async => app = await RehearsalHarness.create());
+  tearDown(() => RehearsalScreen.debugRecordOnlyCapture = null);
 
   const first = 'first line of mine tonight';
   const second = 'second speech entirely different words';
@@ -164,5 +166,60 @@ void main() {
     );
     expect(rows!.keys, [ids[0]]);
     await app.close(tester);
+  });
+
+  testWidgets('a recording that cannot be finished is reported', (
+    tester,
+  ) async {
+    await app.open(tester, script, character: 'ELIZABETH');
+    app.speech.failsFinishing = true;
+    await app.speech.say(tester, first);
+    await app.settle(tester, const Duration(seconds: 1));
+    expect(app.lineIndex, 1);
+    expect(
+      find.text("Your last line couldn't be recorded. Go back to redo it."),
+      findsOneWidget,
+    );
+    app.speech.failsFinishing = false;
+    await app.speech.say(tester, second);
+    await app.settle(tester, const Duration(seconds: 3));
+    await tester.tap(find.text('Save 1 line'));
+    await app.settle(tester);
+    expect(app.savedWords(ids[1]), second);
+    await app.close(tester);
+  });
+
+  // `stop` ends an open recording on both phones. Unless it is discarded
+  // first, its file stays behind.
+  group('an unfinished recording leaves no file', () {
+    for (final recordOnly in [false, true]) {
+      final phone = recordOnly ? 'Android' : 'iPhone';
+      for (final how in ['Pause', 'Line?', 'Leave rehearsal', 'back']) {
+        testWidgets('$phone: $how', (tester) async {
+          RehearsalScreen.debugRecordOnlyCapture = recordOnly;
+          app.speech.stopClosesRecording = true;
+          await app.open(tester, script, character: 'ELIZABETH');
+          await app.settle(tester);
+          expect(app.speech.openPath, isNotNull);
+          await app.speech.say(tester, 'first');
+          if (how == 'back') {
+            // Without passing through the screen's own way out.
+            GoRouter.of(
+              tester.element(find.byType(RehearsalScreen)),
+            ).go('/hub');
+          } else {
+            await app.tap(tester, how);
+          }
+          // Closing takes a moment; "Line?" listens again once it is read out.
+          await app.settle(
+            tester,
+            Duration(milliseconds: how == 'back' ? 700 : 200),
+          );
+          expect(app.speech.openPath, isNull);
+          expect(app.filesIn('.'), isEmpty);
+          await app.close(tester);
+        });
+      }
+    }
   });
 }

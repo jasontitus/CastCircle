@@ -28,6 +28,8 @@ import io.flutter.embedding.engine.plugins.activity.ActivityAware
 import io.flutter.embedding.engine.plugins.activity.ActivityPluginBinding
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /**
  * Android implementation of the com.lineguide/apple_stt channel.
@@ -52,6 +54,7 @@ class AndroidSttPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
     private var audioRecord: AudioRecord? = null
     private var captureThread: Thread? = null
     private var capture: Capture? = null
+    private var lastCapture: Capture? = null
     private var recordingPath: String? = null
     private var recordingStartMs: Long = 0
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -66,6 +69,9 @@ class AndroidSttPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
      */
     private class Capture(val sessionId: Int?) {
         @Volatile var active = true
+
+        /** Zero once this capture has let go of the microphone. */
+        val micFree = CountDownLatch(1)
     }
 
     companion object {
@@ -79,6 +85,7 @@ class AndroidSttPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
         private const val AAC_BITRATE = 48000  // speech at 16 kHz mono
         private const val MAX_CONSECUTIVE_ZERO_READS = 5
         private const val ZERO_READ_BACKOFF_MS = 10L
+        private const val MIC_HANDOVER_MS = 500L
     }
 
     override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
@@ -318,6 +325,12 @@ class AndroidSttPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
         // A platform-recognizer session would fight over the mic — end it.
         destroyRecognizer()
         releaseRecorder()
+        // The previous line may still be finishing on its own thread, and
+        // before Android 10 only one recorder can have the microphone. This is
+        // the main thread, but it takes one chunk (100 ms) at most.
+        try {
+            lastCapture?.micFree?.await(MIC_HANDOVER_MS, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {}
 
         try {
             val minBuf = AudioRecord.getMinBufferSize(
@@ -359,6 +372,7 @@ class AndroidSttPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
             recordingStartMs = System.currentTimeMillis()
             val newCapture = Capture(call.argument<Int>("sessionId"))
             capture = newCapture
+            lastCapture = newCapture
             captureThread = Thread({ captureLoop(newCapture, record, encoder, muxer) },
                 "RehearsalCapture").also { it.start() }
             result.success(true)
@@ -476,6 +490,10 @@ class AndroidSttPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
                 drainEncoder(false)
             }
 
+            // Before the flush, which can take a second: the next line may be
+            // waiting for the microphone.
+            releaseMicrophone(capture, record)
+
             // Flush: signal end-of-stream and drain what's left.
             val inIndex = encoder.dequeueInputBuffer(10_000)
             if (inIndex >= 0) {
@@ -490,16 +508,25 @@ class AndroidSttPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
             if (shouldReport) {
                 mainHandler.post {
                     channel.invokeMethod("onError", "Capture failed: ${t.message}")
+                    channel.invokeMethod(
+                        "onRecordingLost", mapOf("sessionId" to capture.sessionId)
+                    )
                 }
             }
         } finally {
-            try { record.stop() } catch (_: Exception) {}
-            try { record.release() } catch (_: Exception) {}
+            releaseMicrophone(capture, record)
             try { encoder.stop() } catch (_: Exception) {}
             try { encoder.release() } catch (_: Exception) {}
             try { if (muxerStarted) muxer.stop() } catch (_: Exception) {}
             try { muxer.release() } catch (_: Exception) {}
         }
+    }
+
+    /** Harmless when called again. */
+    private fun releaseMicrophone(capture: Capture, record: AudioRecord) {
+        try { record.stop() } catch (_: Exception) {}
+        try { record.release() } catch (_: Exception) {}
+        capture.micFree.countDown()
     }
 
     private fun stopRecording(result: MethodChannel.Result) {

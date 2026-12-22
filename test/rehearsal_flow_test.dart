@@ -73,6 +73,46 @@ void main() {
       await app.close(tester);
     });
 
+    testWidgets('a refused microphone is no different', (tester) async {
+      app.speech.microphoneRefused = true;
+      await app.open(tester, script, character: 'FRANCISCO');
+      await app.settle(tester, const Duration(seconds: 7));
+      expect(app.lineIndex, 1);
+      expect(find.textContaining("Can't hear you."), findsOneWidget);
+      expect(app.speech.calls, isNot(contains('listen')));
+
+      app.speech.microphoneRefused = false;
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await app.settle(tester);
+      expect(app.state, RehearsalState.listeningForMe);
+      expect(app.speech.openPath, isNotNull, reason: 'and records');
+      await app.close(tester);
+    });
+
+    testWidgets('a recognizer that keeps failing is reported', (tester) async {
+      await app.open(tester, script, character: 'FRANCISCO');
+      await app.settle(tester, const Duration(seconds: 1));
+      expect(app.state, RehearsalState.listeningForMe);
+      for (var i = 0; i < 10 && app.speech.session != null; i++) {
+        await app.speech.fail(tester);
+        app.speech.session = null;
+        await app.settle(tester, const Duration(seconds: 1));
+      }
+      expect(app.lineIndex, 1);
+      expect(find.textContaining('Stopped listening.'), findsOneWidget);
+      expect('listen'.allMatches(app.speech.calls.join(' ')).length, 3);
+      expect(app.speech.openPath, isNull);
+
+      await app.tap(tester, 'Listen again');
+      await app.settle(tester);
+      expect(app.state, RehearsalState.listeningForMe);
+      await app.speech.say(tester, mine);
+      await app.settle(tester, const Duration(seconds: 1));
+      expect(app.lineIndex, greaterThan(1));
+      await app.close(tester);
+    });
+
     testWidgets('Android: a refused microphone also leaves Next line', (
       tester,
     ) async {
@@ -220,6 +260,54 @@ void main() {
     await app.settle(tester);
     expect(app.state, RehearsalState.listeningForMe);
     expect(app.lineIndex, 1);
+    await app.close(tester);
+  });
+
+  testWidgets('Android: a microphone that dies mid-line is reported', (
+    tester,
+  ) async {
+    RehearsalScreen.debugRecordOnlyCapture = true;
+    await app.open(tester, script, character: 'FRANCISCO');
+    await app.settle(tester, const Duration(seconds: 1));
+    expect(app.state, RehearsalState.listeningForMe);
+    await app.speech.loseRecording(tester);
+    expect(find.textContaining('Stopped listening.'), findsOneWidget);
+    expect(app.state, RehearsalState.ready);
+    await app.settle(tester, const Duration(seconds: 20));
+    expect(app.lineIndex, 1, reason: 'the actor decides');
+
+    await app.tap(tester, 'Listen again');
+    await app.settle(tester);
+    expect(app.state, RehearsalState.listeningForMe);
+    expect(app.speech.openPath, isNotNull);
+    await app.close(tester);
+  });
+
+  testWidgets('a recording that is over cannot end the next line', (
+    tester,
+  ) async {
+    final file = File('${app.root.path}/castmate.wav')
+      ..writeAsBytesSync(List.filled(64, 0));
+    app.container.read(recordingsProvider.notifier).loadFromMap({
+      script.lines[0].id: Recording(
+        id: 'r0',
+        scriptLineId: script.lines[0].id,
+        character: 'BERNARDO',
+        localPath: file.path,
+        durationMs: 1000,
+        recordedAt: DateTime(2026),
+      ),
+    });
+    app.voiceTakes = const Duration(seconds: 5);
+    await app.open(tester, script, mode: RehearsalMode.readthrough);
+    await app.settle(tester, const Duration(seconds: 1));
+    expect(app.spoken, [mine], reason: 'the computer voice has the next line');
+    expect(app.lineIndex, 1);
+    FakeAudioPlayer.interruptAll();
+    await app.settle(tester, const Duration(milliseconds: 500));
+    expect(app.lineIndex, 1);
+    await app.settle(tester, const Duration(seconds: 5));
+    expect(app.lineIndex, 2, reason: 'and still ends by itself');
     await app.close(tester);
   });
 

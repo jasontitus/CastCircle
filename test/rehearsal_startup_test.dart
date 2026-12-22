@@ -2,6 +2,8 @@
 // and one rehearsal screen replacing another.
 import 'dart:async';
 
+import 'package:castcircle/data/services/stt_channel.dart';
+import 'package:castcircle/data/services/stt_service.dart';
 import 'package:castcircle/data/services/tts_service.dart';
 import 'package:castcircle/features/rehearsal/rehearsal_screen.dart';
 import 'package:flutter/material.dart';
@@ -28,6 +30,8 @@ void main() {
     scriptLine(2, 'ANN', 'Goodbye now'),
     scriptLine(3, 'BOB', 'Farewell my friend'),
   ]);
+
+  final mineFirst = scriptOf([scriptLine(0, 'ANN', 'Good morning to you')]);
 
   /// Voices that were unloaded to free memory and take [loading] to come
   /// back, only to fail: the short first line is on the system voice.
@@ -153,6 +157,50 @@ void main() {
       await app.close(tester);
     });
   }
+
+  testWidgets('a first line waits for the answer about the microphone', (
+    tester,
+  ) async {
+    // As left by the start of the app, which asks for speech only.
+    await tester.runAsync(SttService.instance.init);
+    expect(SttService.instance.isAvailable, isTrue);
+    app.speech.microphoneRefused = true;
+    app.speech.calls.clear();
+    await app.open(tester, mineFirst, character: 'ANN');
+    await app.settle(tester);
+    expect(app.speech.calls, isNot(contains('listen')));
+    expect(find.textContaining("Can't hear you."), findsOneWidget);
+    await app.close(tester);
+  });
+
+  testWidgets('a rehearsal sliding away does not deafen the next one', (
+    tester,
+  ) async {
+    RehearsalScreen.debugRecordOnlyCapture = true;
+    addTearDown(() => SttChannel.instance.onPcm = null);
+    await app.open(tester, mineFirst, character: 'ANN');
+    expect(app.state, RehearsalState.listeningForMe);
+    final router = GoRouter.of(tester.element(find.byType(RehearsalScreen)));
+    router.pop();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 20));
+    app.speech.openPath = null;
+    unawaited(router.push('/rehearsal'));
+    for (var i = 0; i < 100 && app.speech.openPath == null; i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 1)),
+      );
+      await tester.pump(const Duration(milliseconds: 5));
+    }
+    expect(find.byType(RehearsalScreen, skipOffstage: false), findsNWidgets(2));
+    // What the recognizer that follows the words hangs on.
+    void words(Uint8List pcm) {}
+    SttChannel.instance.onPcm = words;
+    await app.settle(tester, const Duration(seconds: 1));
+    expect(find.byType(RehearsalScreen, skipOffstage: false), findsOneWidget);
+    expect(SttChannel.instance.onPcm, words);
+    await app.close(tester);
+  });
 
   group('a refused microphone on Android', () {
     late int starts;

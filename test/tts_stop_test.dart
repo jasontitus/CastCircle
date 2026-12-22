@@ -1,6 +1,5 @@
 // Pause, Next or leaving while a line is still being prepared: the voice must
 // not start afterwards, over the microphone or a scene that has stopped.
-import 'dart:async';
 import 'dart:io';
 
 import 'package:castcircle/data/services/tts_service.dart';

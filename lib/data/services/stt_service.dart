@@ -46,7 +46,9 @@ class SttService {
   /// [locale] — BCP-47 locale (e.g. "en-US", "en-GB"). Use "en-GB" for
   /// British/classical/Shakespearean scripts to improve recognition of
   /// British vocabulary and speech patterns.
-  Future<bool> init({String locale = 'en-US'}) async {
+  ///
+  /// [microphone] asks for the microphone too; without it this then fails.
+  Future<bool> init({String locale = 'en-US', bool microphone = false}) async {
     _locale = locale;
 
     // Screenshot mode: skip native STT init so we don't trigger the iOS
@@ -63,7 +65,10 @@ class SttService {
     } catch (_) {}
 
     // Apple SFSpeechRecognizer — real-time streaming with vocabulary hints
-    final appleOk = await _sttChannel.initialize(locale: locale);
+    final appleOk = await _sttChannel.initialize(
+      locale: locale,
+      microphone: microphone,
+    );
     if (appleOk) {
       DebugLogService.instance.log(
         LogCategory.stt,
@@ -95,6 +100,15 @@ class SttService {
   // seamlessly across pauses.
   String _carriedTranscript = '';
   String _lastPartial = '';
+
+  /// Recognition sessions in a row that failed without hearing a word.
+  int _failures = 0;
+  static const _maxFailures = 3;
+
+  /// A session that runs this long before it fails did listen. Phones also
+  /// end one with an error when nobody has said anything yet, and an actor who
+  /// is thinking must not be cut off.
+  static const _quickFailure = Duration(seconds: 1);
 
   // ── Input level / endpointing ──────────────────────────
   //
@@ -202,6 +216,7 @@ class SttService {
     _vocabHints = vocabularyHints;
     _carriedTranscript = '';
     _lastPartial = '';
+    _failures = 0;
     _silenceStart = null;
     _voice.startLine(adaptive: false);
     _sttChannel.onLevel = _handleLevel;
@@ -215,6 +230,8 @@ class SttService {
 
     final nativeSessionId = ++_nativeSessionId;
     _currentLevelSessionId = nativeSessionId;
+    final startedAt = Stopwatch()..start();
+    var failed = false;
     final ok = await _sttChannel.listen(
       sessionId: nativeSessionId,
       onDevice: true,
@@ -224,9 +241,15 @@ class SttService {
         _lastPartial = text;
         _onResult?.call(mergeTranscripts(_carriedTranscript, text));
       },
+      onError: () {
+        if (startedAt.elapsed < _quickFailure || _voice.heardVoice) {
+          failed = true;
+        }
+      },
       onDone: () {
         if (gen != _sessionGen) return;
-        if (_continuous && _isListening) {
+        _failures = failed && _lastPartial.isEmpty ? _failures + 1 : 0;
+        if (_continuous && _isListening && _failures < _maxFailures) {
           // The recognizer auto-finalized (intra-utterance pause).
           // Carry the finalized text forward and restart so the
           // transcript keeps accumulating.
@@ -239,7 +262,9 @@ class SttService {
           // if a NEW listen() started during the 200ms (next actor line),
           // this stale restart would tear down and recreate its native
           // session, eating the first words the actor speaks.
-          Future.delayed(const Duration(milliseconds: 200), () {
+          // Longer after a failure, which may be over in a moment (headphones
+          // being connected).
+          Future.delayed(Duration(milliseconds: 200 << _failures), () {
             if (_isListening && gen == _sessionGen) {
               _startAppleSession();
             }

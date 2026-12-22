@@ -76,6 +76,29 @@ void main() {
     expect(swift, contains('recordingSessionId=sessionId'));
   });
 
+  test('the iPhone plugin asks for the microphone when told to', () {
+    final swift = File('ios/Runner/AppleSttPlugin.swift').readAsStringSync();
+    final initialize = swift.substring(
+      swift.indexOf('private func initialize('),
+      swift.indexOf('private func listen('),
+    );
+    expect(swift, contains('args["microphone"] as? Bool'));
+    expect(initialize, contains('AVCaptureDevice.requestAccess(for: .audio)'));
+    expect('requestAccess('.allMatches(swift).length, 1);
+  });
+
+  test('a recognizer that is refused later on is not available', () async {
+    final stt = SttService.instance;
+    expect(await stt.init(), isTrue);
+    expect(stt.isAvailable, isTrue);
+    messenger.setMockMethodCallHandler(
+      channel,
+      (call) async => throw PlatformException(code: 'DENIED'),
+    );
+    expect(await stt.init(microphone: true), isFalse);
+    expect(stt.isAvailable, isFalse);
+  });
+
   // Asking opens a system activity, which pauses and resumes the app; a
   // resume tries the line again. So only `initialize` may ask.
   test('AndroidSttPlugin asks for the microphone in one place', () {
@@ -97,7 +120,7 @@ void main() {
       'android/app/src/main/kotlin/com/tiltastech/lineguide/'
       'AndroidSttPlugin.kt',
     ).readAsStringSync().replaceAll(RegExp(r'\s+'), '');
-    for (final event in ['onLevel', 'onResult', 'onDone']) {
+    for (final event in ['onLevel', 'onResult', 'onDone', 'onRecordingLost']) {
       final sends = 'invokeMethod("$event",'.allMatches(kotlin).length;
       final withSession = 'invokeMethod("$event",mapOf("sessionId"to'
           .allMatches(kotlin)
