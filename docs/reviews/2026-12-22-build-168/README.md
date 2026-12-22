@@ -6,7 +6,7 @@ Three reviews of the whole app, done in parallel and then checked against each o
 - [Usability](usability.md): 31 findings (5 P1, 21 P2, 5 P3)
 - [Performance](performance.md): 18 findings (2 P1, 9 P2, 7 P3)
 
-Each finding has its cause with file and line, the evidence, a proposed fix and a way to test it. No app code was changed.
+Each finding has its cause with file and line, the evidence, a proposed fix and a way to test it. No app code was changed by the review. [STATUS.md](STATUS.md) says what has been fixed since.
 
 ## Overall
 

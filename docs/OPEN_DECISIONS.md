@@ -9,7 +9,10 @@ already being worked on.
 
 ---
 
-## 1. Script editor: compact review view, or full editor?
+## 1. ~~Script editor: compact review view, or full editor?~~ — B shipped 2026-12-22
+
+Phone and tablet now share one full line editor. Reopen if the import's review
+sheet should look the same.
 
 **Opened:** 2026-08-14 (during the OCR walk-through work)
 

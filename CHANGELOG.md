@@ -9,6 +9,56 @@ are described in detail; older history is condensed from commit notes.
 
 ---
 
+## Unreleased
+
+Fixes from the full review of build 168. What was done for each finding is in
+[docs/reviews/2026-12-22-build-168/STATUS.md](docs/reviews/2026-12-22-build-168/STATUS.md).
+Apply migration `20261222120000` before shipping; see `docs/RELEASING.md`.
+
+### Scripts and recordings are kept
+- Load scripts and recordings completely, whatever the server's row limit, and
+  never store or share a partial script.
+- Save edits even when the editor is left at once, and keep sending them until
+  the cast has them. Ask before replacing a newer version from another device,
+  and before removing lines that someone has recorded.
+- Keep line identities on re-import, so recordings stay attached.
+- iPhone: closing, jumping or pausing on your own line no longer leaves the
+  recorder open, which lost later takes or filed them under another line.
+- "Save your performance" keeps existing takes unless you choose to replace
+  them. The studio stops and saves before moving on, and offers Keep new or
+  Keep old after a re-record.
+- Everything saved after signing in belongs to that account. Deleted takes stay
+  deleted, including when deleted offline.
+
+### Rehearsal
+- Rehearsal works without a microphone or speech recognition.
+- New "Line?" prompt, and a setting for what happens when you go quiet.
+- Undo for Restart, real buttons with screen reader names, text size control,
+  and no clipped screens on small phones, in landscape or with large text.
+- Android: microphone levels reach the app, and calls or unplugged headphones
+  pause the scene.
+- The next voice is prepared while a castmate's recording plays, and prepared
+  audio is no longer thrown away on iPhone.
+
+### Productions, cast and accounts
+- Invites survive signing in, signing up and confirming the email.
+- One person can play several parts. A production made while signed out can be
+  shared with a cast.
+- Password reset, account deletion, confirmation before signing out or removing
+  someone who has joined.
+- One line editor on phone and tablet, with Undo for deleting, splitting,
+  merging and renaming. Import can be cancelled and is not discarded by
+  accident.
+
+### Web editor
+- Saving, creating, inviting and joining work again, on a phone and with the
+  keyboard too. Unsaved text is kept when switching productions.
+
+### Project
+- CI compiles iOS and Android and runs every test. Both ship scripts run the
+  same checks first. Flutter is pinned to 3.44.9.
+- The licensed script PDF is no longer in the tree. It is still in history.
+
 ## 0.1.1+167 — 2026-09-07
 
 ### Adversarial review follow-up

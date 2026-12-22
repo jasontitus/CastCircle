@@ -1,0 +1,123 @@
+# What was done about each finding
+
+78 findings: 72 fixed in code, 1 partly (F17), 5 left on purpose (F9 to F13).
+"Needs the migration" means the app falls back to the old behaviour until
+`20261222120000_script_sync_and_accounts.sql` is applied.
+
+Nothing here has run on a phone or against the live server yet. The device
+checks are at the end.
+
+## Reliability
+
+| Finding | Result |
+|---|---|
+| R1 | Paged reads checked against the server total; incomplete scripts are refused |
+| R2 | One file per capture; open captures are discarded in Dart and Swift |
+| R3 | App-lifetime saver; edits are captured at once and flushed on pause, switch and sign-out |
+| R4 | Durable outbox, sent on start, reconnect and sign-in, with backoff |
+| R5 | Dialog lists the recorded lines and who recorded them; ids kept on re-import. Removing them together with their recordings needs the migration |
+| R6 | Providers follow the account |
+| R7 | Web editor rebuilt on the server functions. Needs deploying |
+| R8 | One cast row per part. Needs the migration to store a second part |
+| R9 | "Share with a cast" for productions made while signed out |
+| R10 | Paths resolved on load; missing files are reported |
+| R11 | Save dialog with counts; replacing is opt-in |
+| R12 | Every take gets its own file; the old one goes only after the new one is saved |
+| R13 | The line is fixed when recording starts |
+| R14 | Saves carry the version they are based on. Fully protected only with the migration |
+| R15 | An older take never replaces a newer one. Needs the migration |
+| R16 | A skipped recording no longer plays late |
+| R17 | Score resets before the first wait |
+| R18 | Uploads belong to an account and keep retrying |
+| R19 | Durable cloud delete; cached takes are pruned only after a complete fetch |
+| R20 | Storage names no longer contain the character name |
+| R21 | Every line belongs to one scene |
+| R22 | Joining clears the previous script; "none yet" and "could not load" differ |
+| R23 | Invitations are queued durably; an accepted one is recognised |
+| R24 | Voices unload and reload on demand |
+| R25 | CI, pinned Flutter, release gate, repaired Python tools and Linux lock test |
+| R26 | Headset buttons do nothing on the summary, except jump back |
+| R27 | Android pauses for calls and unplugged headphones |
+| R28 | Late start-up failures complete; the Android voice isolate restarts |
+| R29 | Character counts include shared lines; lines, scenes and outbox are saved together |
+
+## Usability
+
+| Finding | Result |
+|---|---|
+| U1 | "Can't hear you" strip with Settings and Next line |
+| U2 | Text scrolls, controls stay |
+| U3 | Leaving saves first, and asks when saving fails |
+| U4 | Invite kept until the server answers. Kept in memory only, so not after the app is killed |
+| U5 | In the app and on the web page. Needs the redirect URL |
+| U6 | Settings > Delete account. Needs the migration; until then it gives the support address |
+| U7 | "Line?" and "If I go quiet" |
+| U8 | Undo for Restart; leaving offers to save |
+| U9 | One helper closes the menu only when it is open |
+| U10 | One line editor for phone and tablet |
+| U11 | Named controls, 48-point targets, live region. VoiceOver and TalkBack not tried on a device |
+| U12 | Tested from 320x568 and at double text size |
+| U13 | Import and home scroll in landscape |
+| U14 | Lines nobody listened to are not scored |
+| U15 | Undo; directions and headings can be edited |
+| U16 | Confirmation, and Undo for pending invites |
+| U17 | Stops and saves before moving on |
+| U18 | New invite text and email keyboard |
+| U19 | A role, or "Join without a character", is required |
+| U20 | Same as R11 |
+| U21 | Menu and larger targets on phones |
+| U22 | Everything reachable by keyboard |
+| U23 | "Check your email" with resend |
+| U24 | Keep or Discard; Cancel while reading |
+| U25 | Row menu, "Not shared yet", Retry uploads |
+| U26 | Listen, Read and Cue everywhere |
+| U27 | Tip shown on iPhone only |
+| U28 | Dead control removed, Advanced section |
+| U29 | Plain messages; details go to the log |
+| U30 | "Later" is remembered |
+| U31 | Highlight follows the selected line |
+
+## Performance
+
+| Finding | Result |
+|---|---|
+| F1 | Prepared audio is owned and released properly |
+| F2 | RMS levels with session ids |
+| F3 | Prepares during recordings |
+| F4 | Checked with 4,000 recorded lines; locks one production only. Needs the migration |
+| F5 | Loaded on first use, released after 60 s idle. Saving not measured |
+| F6 | Released under memory pressure |
+| F7 | Sends changed lines only. Needs the migration |
+| F8 | Page results cached and shared |
+| F9 | **Not done.** Suspected only; needs a device trace first |
+| F10 | **Not done.** Padding protects word endings; judge on a device |
+| F11 | **Not done.** Same reason |
+| F12 | **Not done.** Suspected only; needs a device trace first |
+| F13 | **Not done.** Threading change to judge on a device |
+| F14 | Manifest saved during a sync |
+| F15 | One round trip per take. Needs the migration |
+| F16 | Selecting a line no longer redraws the script |
+| F17 | Partly: 2.4 MB of artwork no longer ships; `hamlet.txt` (0.2 MB) stays because integration tests load it |
+| F18 | Publication removed by the migration |
+
+## Try on a device before shipping
+
+1. iPhone: jump back, pause and close during your own line, then play the saved
+   takes. Each holds one attempt.
+2. iPhone: connect AirPods in the middle of a line and finish the scene.
+3. Android: take a call, and unplug headphones, while a line plays and while the
+   app listens. It pauses and waits for Resume.
+4. Android: end-of-line detection in a quiet and a noisy room.
+5. Refuse the microphone, follow the instructions, and come back.
+6. Tap "Line?" twice: the line is spoken, then listening resumes.
+7. Studio: tap Next while recording, re-record, try Keep new and Keep old, and
+   check what a castmate hears.
+8. Import a long scan, cancel, import again. Wait over a minute, then use "View
+   page".
+9. Edit a script on two devices, one offline. Reconnect and answer the question.
+10. Delete a recording offline, reconnect, and check on a castmate's phone.
+11. Signed out, open an invite, create an account, confirm the email, and join.
+12. Reset a password from the app and set the new one in a browser.
+13. Delete a test account that runs a production with another member.
+14. Largest text size, landscape, VoiceOver and TalkBack on rehearsal, studio,
+    hub and cast.
