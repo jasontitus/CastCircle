@@ -21,6 +21,13 @@ final authStateProvider = StateProvider<bool>((ref) {
   return SupabaseService.instance.isSignedIn;
 });
 
+/// The server ended the session, so the sign-in screen has to say why it is
+/// there. True until the next sign-in or choice to go on without an account.
+final sessionEndedProvider = StateProvider<bool>((ref) => false);
+
+/// True while the person is signing out on purpose.
+final signingOutProvider = StateProvider<bool>((ref) => false);
+
 /// Leave guest mode for the sign-in screen. The router only shows it while the
 /// auth gate is closed.
 void openSignIn(BuildContext context, WidgetRef ref) {
@@ -139,6 +146,28 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
                               onPressed: _isLoading ? null : _dismissInvite,
                             ),
                           ],
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 16),
+                  ],
+                  if (ref.watch(sessionEndedProvider)) ...[
+                    Card(
+                      color: Theme.of(context).colorScheme.secondaryContainer,
+                      child: Padding(
+                        padding: const EdgeInsets.all(16),
+                        child: Semantics(
+                          liveRegion: true,
+                          child: Text(
+                            'You\'ve been signed out. Sign in again to see '
+                            'your productions. Everything on this device is '
+                            'still here.',
+                            style: TextStyle(
+                              color: Theme.of(
+                                context,
+                              ).colorScheme.onSecondaryContainer,
+                            ),
+                          ),
                         ),
                       ),
                     ),
@@ -611,6 +640,7 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
     // Persist the skip choice so the user isn't asked again on next launch.
     ref.read(sharedPreferencesProvider).setBool('auth_skipped', true);
     ref.read(authStateProvider.notifier).state = true;
+    ref.read(sessionEndedProvider.notifier).state = false;
     ref.read(authGatePassedProvider.notifier).state = true;
     context.go('/');
   }

@@ -13,6 +13,16 @@ enum SignOutProblem { serverUnreachable, localCleanup }
 /// End the session and clear this account's state from the app. The caller
 /// goes to `/auth` afterwards.
 Future<SignOutProblem?> signOutOfAccount(WidgetRef ref) async {
+  final signingOut = ref.read(signingOutProvider.notifier);
+  signingOut.state = true;
+  try {
+    return await _signOut(ref);
+  } finally {
+    signingOut.state = false;
+  }
+}
+
+Future<SignOutProblem?> _signOut(WidgetRef ref) async {
   // Capture provider state before the first async gap. The calling route can
   // be popped while remote sign-out is in flight, disposing its WidgetRef.
   final preferences = ref.read(sharedPreferencesProvider);

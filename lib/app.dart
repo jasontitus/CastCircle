@@ -9,6 +9,8 @@ import 'package:flutter_riverpod/legacy.dart';
 import 'package:go_router/go_router.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'core/theme/app_theme.dart';
+import 'data/repositories/production_repository.dart'
+    show guestAccountNamespace;
 import 'data/services/debug_log_service.dart';
 import 'data/services/deep_link_service.dart';
 import 'data/services/pending_join_store.dart';
@@ -219,6 +221,17 @@ class CastCircleApp extends ConsumerStatefulWidget {
   ConsumerState<CastCircleApp> createState() => _CastCircleAppState();
 }
 
+/// Pages with work that would be lost if they closed by themselves: a take, a
+/// line being typed, a script being read in.
+const _workPages = {
+  '/rehearsal',
+  '/recording-studio',
+  '/import',
+  '/editor',
+  '/cast-setup',
+  '/delete-account',
+};
+
 class _CastCircleAppState extends ConsumerState<CastCircleApp> {
   StreamSubscription<PendingJoin>? _deepLinkSub;
   StreamSubscription<AuthState>? _authSub;
@@ -227,9 +240,16 @@ class _CastCircleAppState extends ConsumerState<CastCircleApp> {
   String? _restoredUserId;
   int _productionEpoch = 0;
 
+  /// The server ended the session and the app has not left the account yet.
+  bool _sessionEnded = false;
+  Timer? _leaveAccountTimer;
+  late final GoRouterDelegate _pages;
+
   @override
   void initState() {
     super.initState();
+    _pages = ref.read(_routerProvider).routerDelegate
+      ..addListener(_leaveEndedSessionSoon);
     ref.listenManual(pendingJoinProvider, (_, next) {
       final prefs = ref.read(sharedPreferencesProvider);
       unawaited(PendingJoinStore(prefs).save(next));
@@ -252,7 +272,17 @@ class _CastCircleAppState extends ConsumerState<CastCircleApp> {
     // Subscribe before sampling currentUser so an auth event cannot slip
     // between the restored-session check and listener installation.
     _authSub = supabase.authStateChanges.listen(
-      (state) => unawaited(_applyAccountIdentity(state.session?.user.id)),
+      (state) {
+        final userId = state.session?.user.id;
+        if (userId == null &&
+            _routedUserId != null &&
+            !ref.read(signingOutProvider)) {
+          _onSessionEnded();
+          return;
+        }
+        if (userId != null) _sessionEnded = false;
+        if (!_sessionEnded) unawaited(_applyAccountIdentity(userId));
+      },
       // A failed token refresh or a stale email link arrives here. It does not
       // end the session: when the session really is gone, a signed-out event
       // follows.
@@ -265,6 +295,57 @@ class _CastCircleAppState extends ConsumerState<CastCircleApp> {
           ),
     );
     await _applyAccountIdentity(supabase.currentUser?.id);
+  }
+
+  /// The refresh token was refused, for example after a password reset on
+  /// another device. Everything stays as it is until no work is open.
+  void _onSessionEnded() {
+    DebugLogService.instance.log(
+      LogCategory.network,
+      'The server ended the session',
+    );
+    _sessionEnded = true;
+    _routedUserId = null;
+    _restoredUserId = null;
+    ref.read(authStateProvider.notifier).state = false;
+    _leaveEndedSession();
+  }
+
+  /// A page that closes may still be saving its last take.
+  void _leaveEndedSessionSoon() {
+    if (!_sessionEnded) return;
+    _leaveAccountTimer?.cancel();
+    _leaveAccountTimer = Timer(const Duration(seconds: 1), _leaveEndedSession);
+  }
+
+  void _leaveEndedSession() {
+    if (!mounted || !_sessionEnded) return;
+    if (ref.read(activeAccountNamespaceProvider) == guestAccountNamespace) {
+      _sessionEnded = false; // signed out on purpose in the meantime
+      return;
+    }
+    if (_pages.currentConfiguration.matches.any(
+      (page) => _workPages.contains(page.matchedLocation),
+    )) {
+      return;
+    }
+    _sessionEnded = false;
+    final invite = ref.read(pendingJoinProvider);
+    ref.read(sessionEndedProvider.notifier).state = true;
+    ref.read(authGatePassedProvider.notifier).state = false;
+    ref.read(_routerProvider).go('/auth');
+    // Clears the screens only. What is unsent stays stored for the account.
+    unawaited(
+      teardownAccountState(ref).catchError(
+        (Object error, StackTrace stack) => DebugLogService.instance.logError(
+          LogCategory.error,
+          'Account teardown did not fully complete',
+          error,
+          stack,
+        ),
+      ),
+    );
+    ref.read(pendingJoinProvider.notifier).state = invite;
   }
 
   Future<void> _applyAccountIdentity(String? userId) async {
@@ -338,6 +419,7 @@ class _CastCircleAppState extends ConsumerState<CastCircleApp> {
     if (!wasPassed) {
       ref.read(authGatePassedProvider.notifier).state = true;
     }
+    ref.read(sessionEndedProvider.notifier).state = false;
 
     final router = ref.read(_routerProvider);
     if (ref.read(pendingJoinProvider) != null) {
@@ -391,6 +473,8 @@ class _CastCircleAppState extends ConsumerState<CastCircleApp> {
 
   @override
   void dispose() {
+    _pages.removeListener(_leaveEndedSessionSoon);
+    _leaveAccountTimer?.cancel();
     _deepLinkSub?.cancel();
     _authSub?.cancel();
     super.dispose();
