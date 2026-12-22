@@ -4,6 +4,7 @@ import 'package:castcircle/data/services/demo_production_service.dart';
 import 'package:castcircle/features/cast_manager/cast_manager_screen.dart';
 import 'package:castcircle/features/cast_manager/invite_text.dart';
 import 'package:castcircle/features/cast_manager/share_production.dart';
+import 'package:castcircle/main.dart' show databaseProvider;
 import 'package:castcircle/providers/production_providers.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -154,6 +155,49 @@ void main() {
       expect(members(app).single.displayName, 'Alex');
       await app.close();
     });
+
+    Future<ShellApp> withdraw(WidgetTester tester) async {
+      final app = await open(tester, organizerId: 'local', id: 'p1');
+      await app.container
+          .read(castMembersProvider.notifier)
+          .save(
+            CastMemberModel(
+              id: 'm1',
+              productionId: 'p1',
+              characterName: 'BARNARDO',
+              displayName: 'Alex',
+              role: CastRole.primary,
+              invitedAt: DateTime(2026),
+            ),
+          );
+      await app.settle();
+      await app.tap(find.byTooltip('Remove Alex from role').first);
+      app.router.pop();
+      await app.settle();
+      expect(find.byType(CastManagerScreen), findsNothing);
+      return app;
+    }
+
+    testWidgets('and undone after leaving the screen', (tester) async {
+      final app = await withdraw(tester);
+      await tester.tap(find.text('Undo'));
+      await app.settle();
+      expect(app.errors, isEmpty);
+      expect(members(app).single.displayName, 'Alex');
+      await app.close();
+    });
+
+    testWidgets('and says so when undoing fails', (tester) async {
+      final app = await withdraw(tester);
+      await app.container
+          .read(databaseProvider)
+          .customStatement('DROP TABLE cast_members');
+      await tester.tap(find.text('Undo'));
+      await app.settle();
+      expect(app.errors, isEmpty);
+      expect(find.textContaining('Couldn\'t bring back Alex'), findsOneWidget);
+      await app.close();
+    });
   });
 
   testWidgets('someone in the cast can be given a second part', (tester) async {
@@ -203,29 +247,214 @@ void main() {
     await backend.signOut(tester);
   });
 
-  testWidgets('the organizer can take a part', (tester) async {
-    await backend.signIn(tester);
-    final app = await open(tester);
-    backend.rpc['join_production'] = (args) {
-      final row = {
-        'id': '66666666-6666-4666-8666-666666666666',
-        'character_name': args['char_name'],
-        'role': 'actor',
-        'is_claimed': true,
-        'user_id': FakeBackend.userId,
-        'display_name': 'Me',
-        'joined_at': '2026-12-22T00:00:00Z',
+  /// Creating and claiming invitations. [oneRowEach] acts like the server from
+  /// before one person could hold several parts.
+  void serveInvitations({bool oneRowEach = false}) {
+    backend.rpc['create_cast_invitation'] = (args) {
+      final row = <String, Object?>{
+        'id': args['p_id'],
+        'production_id': args['p_production_id'],
+        'character_name': args['p_character_name'],
+        'display_name': args['p_display_name'],
+        'contact_info': args['p_contact_info'],
+        'role': args['p_role'],
+        'user_id': null,
+        'is_claimed': false,
+        'invited_at': '2026-12-22T00:00:00Z',
+        'joined_at': null,
       };
       roster.add(row);
-      return {'id': row['id']};
+      return row;
     };
+    backend.rpc['claim_cast_invitation'] = (args) {
+      if (oneRowEach) {
+        return FakeBackend.jsonResponse({
+          'code': '23505',
+          'message': 'duplicate key value violates unique constraint',
+        }, 409);
+      }
+      roster.singleWhere((row) => row['id'] == args['member_id'])
+        ..['user_id'] = FakeBackend.userId
+        ..['is_claimed'] = true
+        ..['joined_at'] = '2026-12-22T00:00:00Z';
+      return 'claimed';
+    };
+    backend.tables['cast_members'] = (request) {
+      if (request.method != 'DELETE') return [];
+      final id = request.url.queryParameters['id']!.substring('eq.'.length);
+      final gone = [
+        for (final row in roster)
+          if (row['id'] == id) {'id': id},
+      ];
+      roster.removeWhere((row) => row['id'] == id);
+      return gone;
+    };
+  }
+
+  /// The organizer's own row, as the server makes it: without a name.
+  Map<String, Object?> organizerRow() => {
+    'id': '77777777-7777-4777-8777-777777777777',
+    'character_name': '',
+    'display_name': '',
+    'role': 'organizer',
+    'is_claimed': true,
+    'user_id': FakeBackend.userId,
+    'joined_at': '2026-01-01T00:00:00Z',
+  };
+
+  Future<void> giveName(ShellApp app, String name) async {
+    expect(find.text('What\'s your name?'), findsOneWidget);
+    await app.tester.enterText(
+      find.widgetWithText(TextField, 'Your name'),
+      name,
+    );
+    await app.settle(2);
+    await app.tap(find.widgetWithText(FilledButton, 'Take Part'));
+    await app.settle();
+  }
+
+  for (final (button, role) in [
+    ('Assign Primary', CastRole.primary),
+    ('Assign Understudy', CastRole.understudy),
+  ]) {
+    testWidgets('the organizer can take a part: $button', (tester) async {
+      await backend.signIn(tester);
+      final app = await open(tester);
+      roster.add(organizerRow());
+      serveInvitations();
+      await app.tap(find.text(button).first);
+      await app.tap(find.text('I\'m playing this'));
+      await giveName(app, 'Sam');
+      final mine = members(app).singleWhere((m) => m.characterName.isNotEmpty);
+      expect(mine.userId, FakeBackend.userId);
+      expect(mine.role, role);
+      expect(mine.displayName, 'Sam');
+      expect(
+        find.textContaining(
+          role == CastRole.primary ? 'You\'re playing' : 'You\'re understudy',
+        ),
+        findsOneWidget,
+      );
+
+      // The name is known now, so it is not asked for again.
+      await app.tap(find.text('Assign Primary').at(1));
+      await app.tap(find.text('I\'m playing this'));
+      expect(find.text('What\'s your name?'), findsNothing);
+      expect(roster.where((row) => row['display_name'] == 'Sam'), hasLength(2));
+      await app.close();
+      await backend.signOut(tester);
+    });
+  }
+
+  testWidgets('taking a part can be called off at the name', (tester) async {
+    await backend.signIn(tester);
+    final app = await open(tester);
+    roster.add(organizerRow());
+    serveInvitations();
     await app.tap(find.text('Assign Primary').first);
     await app.tap(find.text('I\'m playing this'));
-    await app.settle();
-    expect(members(app).single.userId, FakeBackend.userId);
-    expect(find.textContaining('You\'re playing'), findsOneWidget);
+    await app.tap(find.text('Cancel'));
+    expect(roster, hasLength(1));
+    expect(backend.calls, isNot(contains('rpc/create_cast_invitation')));
     await app.close();
     await backend.signOut(tester);
+  });
+
+  testWidgets('an older server that allows one part leaves nothing behind', (
+    tester,
+  ) async {
+    await backend.signIn(tester);
+    final app = await open(tester);
+    roster.add(organizerRow());
+    serveInvitations(oneRowEach: true);
+    await app.tap(find.text('Assign Understudy').first);
+    await app.tap(find.text('I\'m playing this'));
+    await giveName(app, 'Sam');
+    expect(roster, hasLength(1));
+    expect(members(app).where((m) => m.characterName.isNotEmpty), isEmpty);
+    expect(find.textContaining('couldn\'t be saved'), findsOneWidget);
+    await app.close();
+    await backend.signOut(tester);
+  });
+
+  group('people who are gone from the server', () {
+    /// Open the cast with [local] already on the device.
+    Future<ShellApp> reopen(
+      WidgetTester tester, {
+      required List<CastMemberModel> local,
+      CastMemberModel? queued,
+    }) async {
+      final app = await pumpShell(
+        tester,
+        production: testProduction(
+          id: _productionId,
+          organizerId: FakeBackend.userId,
+          joinCode: 'ABC234',
+        ),
+        script: demoScript(),
+        character: 'HAMLET',
+      );
+      final cast = app.container.read(castMembersProvider.notifier);
+      for (final member in local) {
+        await cast.save(member);
+      }
+      if (queued != null) await cast.savePendingInvitations([queued]);
+      app.router.push('/cast');
+      await app.settle(16);
+      return app;
+    }
+
+    testWidgets('leave the list, unsent invitations stay', (tester) async {
+      await backend.signIn(tester);
+      final stays = _member('m1', 'BARNARDO', joined: true);
+      roster = [cloudRow(stays)];
+      backend.rpc['create_cast_invitation'] = (_) =>
+          throw http.ClientException('no route');
+      final app = await reopen(
+        tester,
+        local: [
+          stays,
+          _member('m2', 'HORATIO', name: 'Gone', joined: true),
+          _member('m3', 'MARCELLUS', name: 'Withdrawn'),
+        ],
+        queued: _member('m4', 'FRANCISCO', name: 'Queued'),
+      );
+      expect(members(app).map((m) => m.id), unorderedEquals(['m1', 'm4']));
+      await app.close();
+      await backend.signOut(tester);
+    });
+
+    testWidgets('are kept while the roster cannot be read', (tester) async {
+      await backend.signIn(tester);
+      backend.rpc['fetch_cast_for_join'] = (_) =>
+          throw http.ClientException('no route');
+      final app = await reopen(
+        tester,
+        local: [_member('m2', 'HORATIO', joined: true)],
+      );
+      expect(members(app), hasLength(1));
+      await app.close();
+      await backend.signOut(tester);
+    });
+
+    testWidgets('can be removed', (tester) async {
+      await backend.signIn(tester);
+      final alex = _member('m1', 'BARNARDO', joined: true);
+      final app = await open(tester, cast: [alex]);
+      // Nothing is deleted, and the roster still has the row: a real refusal.
+      await app.tap(find.byTooltip('Remove Alex from role').first);
+      await app.tap(find.widgetWithText(FilledButton, 'Remove'));
+      expect(members(app), hasLength(1));
+      expect(find.textContaining('Couldn\'t remove Alex'), findsOneWidget);
+
+      // Alex has left meanwhile.
+      roster = [];
+      await app.tap(find.byTooltip('Remove Alex from role').first);
+      await app.tap(find.widgetWithText(FilledButton, 'Remove'));
+      expect(members(app), isEmpty);
+      await app.close();
+      await backend.signOut(tester);
+    });
   });
 
   testWidgets('an actor sees the cast but cannot change it', (tester) async {
@@ -259,6 +488,26 @@ void main() {
         text.indexOf(getTheAppUrl),
         lessThan(text.indexOf('castcircle://')),
       );
+    });
+
+    testWidgets('an understudy is invited as one', (tester) async {
+      await backend.signIn(tester);
+      final app = await open(tester);
+      serveInvitations();
+      await app.tap(find.text('Assign Understudy').first);
+      await tester.enterText(
+        find.widgetWithText(TextField, 'Actor name'),
+        'Kim',
+      );
+      await app.tap(find.widgetWithText(FilledButton, 'Assign'));
+      await app.settle();
+      expect(sharedTexts.single, contains('invited to understudy'));
+      expect(sharedTexts.single, contains('role=understudy'));
+
+      await app.tap(find.byTooltip('Send Kim a reminder').first);
+      expect(sharedTexts.last, contains('role=understudy'));
+      await app.close();
+      await backend.signOut(tester);
     });
 
     testWidgets('sharing the code sends that message', (tester) async {

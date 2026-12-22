@@ -17,6 +17,7 @@ import '../data/models/script_sync_models.dart';
 import '../data/repositories/production_repository.dart';
 import '../data/repositories/script_backup.dart';
 import '../data/services/deep_link_service.dart';
+import '../data/services/pending_join_store.dart';
 import '../data/services/demo_production_service.dart';
 import '../data/services/script_import_service.dart';
 import '../data/services/script_parser.dart';
@@ -29,8 +30,11 @@ import '../main.dart';
 import '../core/toast.dart';
 import 'script_saver.dart';
 
-/// Pending join data from a deep link. Consumed by the join screen.
-final pendingJoinProvider = StateProvider<PendingJoin?>((ref) => null);
+/// Pending join data from a deep link. Consumed by the join screen. Starts
+/// with the invite saved on this device; the app saves every change.
+final pendingJoinProvider = StateProvider<PendingJoin?>(
+  (ref) => PendingJoinStore(ref.read(sharedPreferencesProvider)).load(),
+);
 
 /// Provider for the character the user is rehearsing as.
 final rehearsalCharacterProvider = StateProvider<String?>((ref) => null);

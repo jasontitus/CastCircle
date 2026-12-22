@@ -13,6 +13,7 @@ import '../../providers/production_providers.dart';
 import '../../core/toast.dart';
 import '../auth/auth_screen.dart';
 import '../cast_manager/cloud_cast.dart';
+import '../cast_manager/invite_text.dart';
 import '../production_hub/cloud_script.dart';
 
 class JoinProductionScreen extends ConsumerStatefulWidget {
@@ -39,6 +40,7 @@ class _JoinProductionScreenState extends ConsumerState<JoinProductionScreen> {
 
   // Deep link pre-fill
   String? _prefilledCharacter;
+  CastRole? _prefilledRole;
 
   @override
   void initState() {
@@ -59,6 +61,7 @@ class _JoinProductionScreenState extends ConsumerState<JoinProductionScreen> {
       _startOver();
       _codeController.text = pending.code;
       _prefilledCharacter = pending.characterName;
+      _prefilledRole = pending.role;
       if (pending.actorName != null) {
         _nameController.text = pending.actorName!;
       }
@@ -82,6 +85,18 @@ class _JoinProductionScreenState extends ConsumerState<JoinProductionScreen> {
     DeepLinkService.instance.clearPending();
   }
 
+  /// The person does not want the waiting invite.
+  void _dismissInvite() {
+    setState(() {
+      _startOver();
+      _codeController.clear();
+      _prefilledCharacter = null;
+      _prefilledRole = null;
+    });
+    ref.read(pendingJoinProvider.notifier).state = null;
+    DeepLinkService.instance.clearPending();
+  }
+
   /// Go and sign in, keeping the code (typed or from a link) for afterwards.
   void _signInToJoin() {
     final code = _codeController.text.trim().toUpperCase();
@@ -94,6 +109,7 @@ class _JoinProductionScreenState extends ConsumerState<JoinProductionScreen> {
       code: code,
       characterName: _prefilledCharacter,
       actorName: name.isEmpty ? null : name,
+      role: _prefilledRole,
     );
     openSignIn(context, ref);
   }
@@ -189,7 +205,8 @@ class _JoinProductionScreenState extends ConsumerState<JoinProductionScreen> {
                 const SizedBox(height: 12),
                 Text(
                   invitedTo != null
-                      ? 'You\'re invited to play $invitedTo'
+                      ? 'You\'re invited to ${inviteVerb(_prefilledRole)} '
+                            '$invitedTo'
                       : 'Join your cast',
                   textAlign: TextAlign.center,
                   style: theme.textTheme.titleMedium?.copyWith(
@@ -272,6 +289,13 @@ class _JoinProductionScreenState extends ConsumerState<JoinProductionScreen> {
           style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(48)),
           child: const Text('Create account or sign in'),
         ),
+      if (ref.watch(pendingJoinProvider) != null) ...[
+        const SizedBox(height: 12),
+        TextButton(
+          onPressed: _loading ? null : _dismissInvite,
+          child: const Text('Remove this invite'),
+        ),
+      ],
     ];
   }
 
@@ -366,6 +390,13 @@ class _JoinProductionScreenState extends ConsumerState<JoinProductionScreen> {
           style: theme.textTheme.bodySmall,
         ),
         const SizedBox(height: 8),
+        if (_invitedRows.length > 1) ...[
+          Text(
+            'There is more than one place for $_prefilledCharacter. Tick the '
+            'one you were invited for.',
+          ),
+          const SizedBox(height: 8),
+        ],
         for (final row in openRoles) _buildRoleOption(row),
         if (!alreadyMember)
           CheckboxListTile(
@@ -433,19 +464,21 @@ class _JoinProductionScreenState extends ConsumerState<JoinProductionScreen> {
   Widget _buildRoleOption(Map<String, dynamic> row) {
     final id = row['id'] as String;
     final character = row['character_name'] as String;
-    final invited = _isPrefilled(character);
-    final understudy =
-        CastRole.fromString(row['role'] as String? ?? 'actor') ==
-        CastRole.understudy;
+    final invitedRows = _invitedRows;
+    final matches = invitedRows.contains(row);
+    final invited = matches && invitedRows.length == 1;
+    final understudy = _roleOf(row) == CastRole.understudy;
     return CheckboxListTile(
       value: _selectedRoles.contains(id),
       title: Text(character),
       subtitle: Text(
-        invited
-            ? 'You were invited for this role'
-            : understudy
-            ? 'Understudy'
-            : 'Open role',
+        [
+          if (understudy) 'Understudy',
+          if (invited)
+            'You were invited for this role'
+          else if (!understudy)
+            matches ? 'Primary' : 'Open role',
+        ].join('. '),
       ),
       secondary: invited
           ? Icon(Icons.star, color: Theme.of(context).colorScheme.primary)
@@ -462,8 +495,18 @@ class _JoinProductionScreenState extends ConsumerState<JoinProductionScreen> {
     );
   }
 
-  bool _isPrefilled(String character) =>
-      character.toUpperCase() == _prefilledCharacter?.toUpperCase();
+  static CastRole _roleOf(Map<String, dynamic> row) =>
+      CastRole.fromString(row['role'] as String? ?? 'actor');
+
+  /// The open places the invite may mean. Links from before the role was
+  /// included can match both the primary and the understudy.
+  List<Map<String, dynamic>> get _invitedRows => [
+    for (final row in _openRoles)
+      if ((row['character_name'] as String).toUpperCase() ==
+              _prefilledCharacter?.toUpperCase() &&
+          (_prefilledRole == null || _roleOf(row) == _prefilledRole))
+        row,
+  ];
 
   Future<void> _lookupCode() async {
     final code = _codeController.text.trim().toUpperCase();
@@ -528,17 +571,14 @@ class _JoinProductionScreenState extends ConsumerState<JoinProductionScreen> {
     }
   }
 
-  /// Show [cast], with the part the invite named already ticked.
+  /// Show [cast], with the part the invite named already ticked when there is
+  /// no doubt which one that is.
   void _showRoster(List<Map<String, dynamic>> cast) {
     _roster = cast;
     _selectedRoles.clear();
     _joinWithoutRole = false;
-    for (final row in _openRoles) {
-      if (_isPrefilled(row['character_name'] as String)) {
-        _selectedRoles.add(row['id'] as String);
-        break;
-      }
-    }
+    final invited = _invitedRows;
+    if (invited.length == 1) _selectedRoles.add(invited.single['id'] as String);
   }
 
   Future<void> _joinProduction() async {
@@ -616,9 +656,12 @@ class _JoinProductionScreenState extends ConsumerState<JoinProductionScreen> {
         final stillOpen = cast.any(
           (row) =>
               row['is_claimed'] != true &&
-              refused.contains(row['character_name']),
+              _selectedRoles.contains(row['id']),
         );
         setState(() {
+          // The invite was for the place that is gone, not for another one with
+          // the same character.
+          if (!stillOpen) _prefilledCharacter = null;
           _showRoster(cast);
           _error = stillOpen
               ? 'Couldn\'t give you ${refused.join(' and ')}. Try again, or '

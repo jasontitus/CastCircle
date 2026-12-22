@@ -8,7 +8,8 @@ import 'package:castcircle/data/models/script_models.dart' show Recording;
 import 'package:castcircle/data/repositories/production_repository.dart';
 import 'package:castcircle/data/services/demo_production_service.dart';
 import 'package:castcircle/data/services/sync_queue.dart';
-import 'package:castcircle/main.dart' show databaseProvider;
+import 'package:castcircle/main.dart'
+    show databaseProvider, sharedPreferencesProvider;
 import 'package:castcircle/providers/production_providers.dart';
 import 'package:castcircle/providers/script_saver.dart';
 import 'package:connectivity_plus/connectivity_plus.dart';
@@ -83,10 +84,12 @@ void main() {
   /// The app, reduced to the ref that its screens and account handling use.
   Future<WidgetRef> launch(WidgetTester tester, {Widget? home}) async {
     late WidgetRef captured;
+    final preferences = await SharedPreferences.getInstance();
     await tester.pumpWidget(
       ProviderScope(
         overrides: [
           databaseProvider.overrideWithValue(db),
+          sharedPreferencesProvider.overrideWithValue(preferences),
           scriptCloudProvider.overrideWithValue(server),
           connectivityChangesProvider.overrideWithValue(counted()),
           scriptIssuePresenterProvider.overrideWithValue((_) => null),

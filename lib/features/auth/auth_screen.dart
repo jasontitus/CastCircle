@@ -9,10 +9,12 @@ import 'package:supabase_flutter/supabase_flutter.dart'
 
 import '../../app.dart';
 import '../../data/services/debug_log_service.dart';
+import '../../data/services/deep_link_service.dart';
 import '../../data/services/supabase_service.dart';
 import '../../main.dart';
 import '../../providers/production_providers.dart';
 import '../../core/toast.dart';
+import '../cast_manager/invite_text.dart';
 
 /// Auth state provider — tracks whether user is signed in.
 final authStateProvider = StateProvider<bool>((ref) {
@@ -97,7 +99,8 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
                                 children: [
                                   Text(
                                     pendingJoin.characterName != null
-                                        ? 'You\'re invited to play '
+                                        ? 'You\'re invited to '
+                                              '${inviteVerb(pendingJoin.role)} '
                                               '${pendingJoin.characterName}'
                                         : 'You\'re joining a production',
                                     style: Theme.of(context)
@@ -126,6 +129,14 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
                                   ),
                                 ],
                               ),
+                            ),
+                            IconButton(
+                              icon: const Icon(Icons.close),
+                              tooltip: 'Remove invite',
+                              color: Theme.of(
+                                context,
+                              ).colorScheme.onPrimaryContainer,
+                              onPressed: _isLoading ? null : _dismissInvite,
                             ),
                           ],
                         ),
@@ -358,9 +369,36 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
     );
   }
 
+  void _dismissInvite() {
+    // The invite decides which form is shown first; keep the one on screen.
+    _chosenSignUp = _isSignUp;
+    ref.read(pendingJoinProvider.notifier).state = null;
+    DeepLinkService.instance.clearPending();
+  }
+
+  /// Sign in with the password as typed. Earlier versions removed spaces
+  /// around a new password, so those accounts only accept it without them.
+  Future<void> _signIn(String email, String password) async {
+    try {
+      await SupabaseService.instance.signInWithEmail(email, password);
+    } catch (error) {
+      final trimmed = password.trim();
+      if (!_isWrongPassword(error) || trimmed == password || trimmed.isEmpty) {
+        rethrow;
+      }
+      await SupabaseService.instance.signInWithEmail(email, trimmed);
+    }
+  }
+
+  static bool _isWrongPassword(Object e) =>
+      e.toString().toLowerCase().contains('invalid login credentials');
+
+  static const _maybeExistingAccount =
+      'You may already have an account. Sign in, or use Forgot password.';
+
   Future<void> _submit() async {
     final email = _emailController.text.trim();
-    final password = _passwordController.text.trim();
+    final password = _passwordController.text;
 
     if (email.isEmpty || password.isEmpty) {
       setState(() => _error = 'Please enter email and password');
@@ -386,6 +424,18 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
           email,
           password,
         );
+        // The server hides that an address already has an account: it answers
+        // with a user that has no identities, and sends no email.
+        if (res.session == null && (res.user?.identities?.isEmpty ?? false)) {
+          if (mounted) {
+            setState(() {
+              _chosenSignUp = false;
+              _awaitingConfirmationFor = null;
+              _error = _maybeExistingAccount;
+            });
+          }
+          return;
+        }
         // With email confirmation enabled the server returns a user but NO
         // session — the account isn't usable until the link is clicked. The
         // old code navigated straight into the app, leaving the user
@@ -400,7 +450,7 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
           return;
         }
       } else {
-        await SupabaseService.instance.signInWithEmail(email, password);
+        await _signIn(email, password);
       }
       TextInput.finishAutofillContext();
       if (mounted) {
@@ -442,12 +492,13 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
       return 'Confirm your email first — check your inbox for the link '
           'we sent to $email.';
     }
-    if (text.contains('invalid login credentials')) {
+    if (_isWrongPassword(e)) {
       return 'Wrong email or password.';
     }
     if (text.contains('already registered') ||
         text.contains('already been registered')) {
-      return 'That email already has an account — try signing in.';
+      _chosenSignUp = false;
+      return _maybeExistingAccount;
     }
     if (text.contains('password') && text.contains('characters')) {
       return 'Use a password of at least $_minimumPasswordLength characters.';

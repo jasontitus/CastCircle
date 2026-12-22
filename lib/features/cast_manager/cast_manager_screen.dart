@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:share_plus/share_plus.dart';
+import 'package:supabase_flutter/supabase_flutter.dart' show PostgrestException;
 import 'package:uuid/uuid.dart';
 
 import '../../core/responsive.dart';
@@ -125,9 +126,22 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
     setState(() => _castSyncing = true);
 
     try {
+      final notifier = ref.read(castMembersProvider.notifier);
+      final repository = ref.read(productionRepositoryProvider);
+      Future<Set<String>> unsent() async => {
+        for (final row in await repository.getPendingCastInvitations(
+          productionId: productionId,
+        ))
+          row.localMemberId,
+      };
+      // Only what was here before asking: a row added meanwhile is not in the
+      // answer either.
+      final known = {
+        for (final member in await repository.getCastMembers(productionId))
+          member.id,
+      }.difference(await unsent());
       final cloudMembers = await supa.fetchCastMembers(productionId);
       if (!mounted || generation != _castSyncGeneration) return;
-      final notifier = ref.read(castMembersProvider.notifier);
       final cloudIds = <String>{};
 
       for (final cm in cloudMembers) {
@@ -137,20 +151,14 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
         if (!mounted || generation != _castSyncGeneration) return;
       }
 
-      final localMembers = ref.read(castMembersProvider);
-      final cloudKeys = {
-        for (final cm in cloudMembers)
-          '${cm['character_name']}/'
-              '${CastRole.fromString(cm['role'] as String? ?? 'actor')}',
-      };
-      for (final local in localMembers) {
-        if (cloudIds.contains(local.id)) continue;
-        if (local.role == CastRole.organizer) continue;
-        if (cloudKeys.contains('${local.characterName}/${local.role}')) {
-          await notifier.remove(local.id);
-          if (!mounted || generation != _castSyncGeneration) return;
-        }
+      // The roster is complete, so whoever is missing has left, deleted their
+      // account or was removed. Invitations still to be sent are not there yet.
+      final gone = known.difference(cloudIds).difference(await unsent());
+      for (final id in gone) {
+        if (!mounted || generation != _castSyncGeneration) return;
+        await notifier.remove(id);
       }
+      if (!mounted || generation != _castSyncGeneration) return;
 
       setState(() => _castSyncFailed = false);
     } catch (error, stack) {
@@ -620,7 +628,16 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
                   IconButton(
                     icon: const Icon(Icons.person_add_outlined),
                     tooltip: 'Invite actor to play ${char.name}',
-                    onPressed: () => _inviteActor(char.name),
+                    // The place that is still free, the primary first.
+                    onPressed: () => _inviteActor(
+                      char.name,
+                      role:
+                          primary?.hasJoined == true &&
+                              understudy != null &&
+                              !understudy.hasJoined
+                          ? CastRole.understudy
+                          : CastRole.primary,
+                    ),
                   ),
               ],
             ),
@@ -802,8 +819,12 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
     );
   }
 
-  static String _nameOf(CastMemberModel member) =>
-      member.displayName.isNotEmpty ? member.displayName : 'Unnamed';
+  static String _nameOf(CastMemberModel member) => member.displayName.isNotEmpty
+      ? member.displayName
+      : member.hasJoined &&
+            member.userId == SupabaseService.instance.currentUser?.id
+      ? 'Me'
+      : 'Unnamed';
 
   /// The other characters the same person plays or is invited to play.
   List<String> _otherParts(CastMemberModel member) => {
@@ -874,7 +895,13 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
     final production = ref.read(currentProductionProvider);
     if (production == null) return;
     final shared = !isOnThisDeviceOnly(production);
-    final canTakeItMyself = shared && SupabaseService.instance.isSignedIn;
+    final canTakeItMyself =
+        shared &&
+        SupabaseService.instance.isSignedIn &&
+        !partsHeldBy(
+          SupabaseService.instance.currentUser?.id,
+          ref.read(castMembersProvider),
+        ).contains(characterName);
     // Doubling is normal in a small cast: offer the people already in it.
     final people = <CastMemberModel>[];
     for (final member in ref.read(castMembersProvider)) {
@@ -910,7 +937,11 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
                             ? null
                             : () {
                                 Navigator.pop(dialogContext);
-                                _takePartMyself(production, characterName);
+                                _takePartMyself(
+                                  production,
+                                  characterName,
+                                  role,
+                                );
                               },
                       ),
                     for (final person in people)
@@ -1046,7 +1077,11 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
 
                       // Open share sheet with the invite
                       if (mounted) {
-                        _inviteActor(characterName, actorName: name);
+                        _inviteActor(
+                          characterName,
+                          actorName: name,
+                          role: role,
+                        );
                       }
                     },
               child: isSubmitting
@@ -1072,17 +1107,27 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
   Future<bool?> _saveInvitation(
     CastMemberModel member, {
     required bool shared,
+  }) => _storeInvitation(
+    member,
+    shared: shared,
+    cast: ref.read(castMembersProvider.notifier),
+    invitations: ref.read(pendingCastInvitationProvider.notifier),
+  );
+
+  /// [_saveInvitation] for when this screen may be closed.
+  static Future<bool?> _storeInvitation(
+    CastMemberModel member, {
+    required bool shared,
+    required CastMembersNotifier cast,
+    required PendingCastInvitationNotifier invitations,
   }) async {
-    final cast = ref.read(castMembersProvider.notifier);
     try {
       if (!shared) {
         await cast.save(member);
         return false;
       }
       await cast.savePendingInvitations([member]);
-      return await ref
-          .read(pendingCastInvitationProvider.notifier)
-          .retry(member.id);
+      return await invitations.retry(member.id);
     } catch (error, stack) {
       DebugLogService.instance.logError(
         LogCategory.error,
@@ -1098,45 +1143,37 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
   Future<void> _takePartMyself(
     Production production,
     String characterName,
+    CastRole role,
   ) async {
     final supa = SupabaseService.instance;
     final userId = supa.currentUser?.id;
     final joinCode = production.joinCode;
     if (userId == null || joinCode == null) return;
     final messenger = ScaffoldMessenger.of(context);
+    final name =
+        ref
+            .read(castMembersProvider)
+            .where((m) => m.userId == userId && m.displayName.isNotEmpty)
+            .map((m) => m.displayName)
+            .firstOrNull ??
+        await _askMyName();
+    if (name == null || !mounted) return;
+
+    // Joining always makes a primary, so claim an invitation of one's own,
+    // which carries the role.
+    final id = const Uuid().v4();
+    var got = false;
+    var onePartEach = false;
     try {
-      final cast = ref.read(castMembersProvider);
-      final myName = cast
-          .where((m) => m.userId == userId && m.displayName.isNotEmpty)
-          .map((m) => m.displayName)
-          .firstOrNull;
-      await supa.selfJoinProduction(
+      await supa.createCastInvitation(
+        id: id,
         productionId: production.id,
         characterName: characterName,
-        displayName: myName ?? 'Me',
-        joinCode: joinCode,
+        displayName: name,
+        role: role.toSupabaseString(),
       );
-      if (!mounted) return;
-      await _syncCastFromCloud(production.id, cloudBacked: true);
-      if (!mounted) return;
-      // A server from before one person could hold several parts answers with
-      // the organizer's existing row and quietly drops the part.
-      final got = partsHeldBy(
-        userId,
-        ref.read(castMembersProvider),
-      ).contains(characterName);
-      messenger.showAutoToast(
-        SnackBar(
-          content: Text(
-            got
-                ? 'You\'re playing $characterName.'
-                : 'Your part couldn\'t be saved to the cast yet. You can still '
-                      'rehearse as $characterName: choose it in the '
-                      'production.',
-          ),
-          duration: const Duration(seconds: 5),
-        ),
-      );
+      await supa.claimInvitation(castMemberId: id, joinCode: joinCode);
+      got = true;
     } catch (error, stack) {
       DebugLogService.instance.logError(
         LogCategory.network,
@@ -1144,16 +1181,99 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
         error,
         stack,
       );
-      messenger.showAutoToast(
-        SnackBar(
-          content: Text(
-            'Couldn\'t give you $characterName. Check your connection and try '
-            'again.',
-          ),
-          duration: const Duration(seconds: 5),
+      // A server from before one person could hold several parts.
+      onePartEach = error is PostgrestException && error.code == '23505';
+      got = await _settleOwnInvitation(production.id, id, userId);
+    }
+    if (mounted) await _syncCastFromCloud(production.id, cloudBacked: true);
+    messenger.showAutoToast(
+      SnackBar(
+        content: Text(
+          got
+              ? role == CastRole.understudy
+                    ? 'You\'re understudying $characterName.'
+                    : 'You\'re playing $characterName.'
+              : onePartEach
+              ? 'Your part couldn\'t be saved to the cast yet. You can still '
+                    'rehearse as $characterName: choose it in the production.'
+              : 'Couldn\'t give you $characterName. Check your connection and '
+                    'try again.',
         ),
+        duration: const Duration(seconds: 5),
+      ),
+    );
+  }
+
+  /// After a failure, find out whether the part was taken all the same because
+  /// only the reply got lost. If not, take the invitation away again.
+  Future<bool> _settleOwnInvitation(
+    String productionId,
+    String id,
+    String userId,
+  ) async {
+    final supa = SupabaseService.instance;
+    try {
+      final roster = await supa.fetchCastMembers(productionId);
+      final row = roster.where((row) => row['id'] == id).firstOrNull;
+      if (row == null) return false;
+      if (row['user_id'] == userId) return true;
+      await supa.removeCastMember(id);
+    } catch (error, stack) {
+      // It then shows in the list as an invitation, which can be removed.
+      DebugLogService.instance.logError(
+        LogCategory.network,
+        'Withdrawing the organizer\'s own invitation failed',
+        error,
+        stack,
       );
     }
+    return false;
+  }
+
+  /// The organizer's row starts without a name, and the whole cast sees it.
+  Future<String?> _askMyName() {
+    var name = '';
+    return showDialog<String>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (dialogContext, setDialogState) {
+          final submit = name.isEmpty
+              ? null
+              : () => Navigator.pop(dialogContext, name);
+          return AlertDialog(
+            title: const Text('What\'s your name?'),
+            scrollable: true,
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text('Your cast will see it next to your part.'),
+                const SizedBox(height: 12),
+                TextField(
+                  autofocus: true,
+                  textCapitalization: TextCapitalization.words,
+                  autofillHints: const [AutofillHints.name],
+                  decoration: const InputDecoration(
+                    labelText: 'Your name',
+                    border: OutlineInputBorder(),
+                  ),
+                  onChanged: (value) =>
+                      setDialogState(() => name = value.trim()),
+                  onSubmitted: (_) => submit?.call(),
+                ),
+              ],
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(dialogContext),
+                child: const Text('Cancel'),
+              ),
+              FilledButton(onPressed: submit, child: const Text('Take Part')),
+            ],
+          );
+        },
+      ),
+    );
   }
 
   Future<void> _confirmUnassign(CastMemberModel member) async {
@@ -1161,18 +1281,42 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
       // Nothing is lost by withdrawing an invitation, so do it and offer Undo.
       final production = ref.read(currentProductionProvider);
       final shared = production != null && !isOnThisDeviceOnly(production);
+      // Undo can be tapped after this screen is closed.
+      final messenger = ScaffoldMessenger.of(context);
+      final cast = ref.read(castMembersProvider.notifier);
+      final invitations = ref.read(pendingCastInvitationProvider.notifier);
+      final current = ref.read(currentProductionProvider.notifier);
+      Future<void> undo() async {
+        final openId = current.state?.id;
+        final restored = openId != null && openId != member.productionId
+            ? null
+            : await _storeInvitation(
+                member,
+                shared: shared,
+                cast: cast,
+                invitations: invitations,
+              );
+        if (restored != null) return;
+        messenger.showAutoToast(
+          SnackBar(
+            content: Text(
+              'Couldn\'t bring back ${_nameOf(member)}. Open the cast and '
+              'assign ${member.characterName} again.',
+            ),
+            duration: const Duration(seconds: 6),
+          ),
+        );
+      }
+
       if (!await _unassignRole(member) || !mounted) return;
-      ScaffoldMessenger.of(context).showAutoToast(
+      messenger.showAutoToast(
         SnackBar(
           content: Text(
             '${_nameOf(member)} is no longer invited to play '
             '${member.characterName}.',
           ),
           duration: const Duration(seconds: 6),
-          action: SnackBarAction(
-            label: 'Undo',
-            onPressed: () => _saveInvitation(member, shared: shared),
-          ),
+          action: SnackBarAction(label: 'Undo', onPressed: undo),
         ),
       );
       return;
@@ -1254,7 +1398,12 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
           error,
           stack,
         );
+        final gone = await _isGoneFromServer(production.id, member.id);
         if (!mounted) return false;
+        if (gone) {
+          await cast.remove(member.id);
+          return true;
+        }
         ScaffoldMessenger.of(context).showAutoToast(
           SnackBar(
             content: Text(
@@ -1273,8 +1422,21 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
     return true;
   }
 
+  /// Deleting a row that is already gone fails like a refusal does. A fresh
+  /// roster tells them apart: they may have left, or deleted their account.
+  Future<bool> _isGoneFromServer(String productionId, String memberId) async {
+    try {
+      final roster = await SupabaseService.instance.fetchCastMembers(
+        productionId,
+      );
+      return !roster.any((row) => row['id'] == memberId);
+    } catch (_) {
+      return false; // already logged by the caller's own failure
+    }
+  }
+
   /// Send the invitation for one part through the system share sheet.
-  void _inviteActor(String characterName, {String? actorName}) {
+  void _inviteActor(String characterName, {String? actorName, CastRole? role}) {
     final production = ref.read(currentProductionProvider);
     final joinCode = production?.joinCode;
     if (production == null || joinCode == null) return;
@@ -1284,6 +1446,7 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
         joinCode: joinCode,
         characterName: characterName,
         actorName: actorName,
+        role: role,
       ),
       'CastCircle Invitation',
     );
@@ -1323,6 +1486,7 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
         joinCode: joinCode,
         characterName: member.characterName,
         actorName: member.displayName.isEmpty ? null : member.displayName,
+        role: member.role,
         reminder: true,
       ),
       'CastCircle Reminder',

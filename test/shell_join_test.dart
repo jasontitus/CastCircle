@@ -1,7 +1,11 @@
+import 'dart:convert';
+
+import 'package:castcircle/app.dart';
 import 'package:castcircle/data/services/deep_link_service.dart';
 import 'package:castcircle/data/services/supabase_service.dart';
 import 'package:castcircle/providers/production_providers.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 
@@ -301,5 +305,234 @@ void main() {
     expect(SupabaseService.instance.isSignedIn, isTrue);
     await app.close();
     await backend.signOut(tester);
+  });
+
+  group('a primary and an understudy place for one character', () {
+    Future<ShellApp> follow(WidgetTester tester, String link) async {
+      final server = _Server(openRoles: const ['OPHELIA', 'OPHELIA']);
+      server.roster.last['role'] = 'understudy';
+      await backend.signIn(tester);
+      final app = await pumpShell(tester);
+      app.container.read(pendingJoinProvider.notifier).state =
+          PendingJoin.fromUri(Uri.parse(link));
+      app.router.push('/join');
+      await app.settle();
+      return app;
+    }
+
+    List<bool?> ticks(WidgetTester tester) => [
+      for (final tile in tester.widgetList<CheckboxListTile>(
+        find.widgetWithText(CheckboxListTile, 'OPHELIA'),
+      ))
+        tile.value,
+    ];
+
+    testWidgets('an older link asks which', (tester) async {
+      final app = await follow(
+        tester,
+        'castcircle://join?code=ABC234&char=OPHELIA&name=Sam',
+      );
+      expect(ticks(tester), [false, false]);
+      expect(find.textContaining('Tick the one you were'), findsOneWidget);
+      expect(find.textContaining('Understudy'), findsOneWidget);
+      expect(find.text('You were invited for this role'), findsNothing);
+      await app.close();
+      await backend.signOut(tester);
+    });
+
+    testWidgets('a new link picks the right one', (tester) async {
+      var app = await follow(
+        tester,
+        'castcircle://join?code=ABC234&char=OPHELIA&name=Sam&role=understudy',
+      );
+      expect(ticks(tester), [false, true]);
+      expect(find.textContaining('Tick the one you were'), findsNothing);
+      expect(
+        find.text('Understudy. You were invited for this role'),
+        findsOneWidget,
+      );
+      await app.close();
+      await backend.signOut(tester);
+
+      app = await follow(
+        tester,
+        'castcircle://join?code=ABC234&char=OPHELIA&name=Sam&role=actor',
+      );
+      expect(ticks(tester), [true, false]);
+      expect(find.text('Understudy'), findsOneWidget);
+      await app.close();
+      await backend.signOut(tester);
+    });
+
+    testWidgets('a taken place does not turn into the other one', (
+      tester,
+    ) async {
+      final app = await follow(
+        tester,
+        'castcircle://join?code=ABC234&char=OPHELIA&name=Sam',
+      );
+      await app.tap(find.widgetWithText(CheckboxListTile, 'Primary'));
+      backend.rpc['claim_cast_invitation'] = (_) {
+        backend.rpc['fetch_cast_for_join'] = (_) => [
+          {
+            'id': '44444444-4444-4444-8444-444444444441',
+            'character_name': 'OPHELIA',
+            'role': 'understudy',
+            'is_claimed': false,
+          },
+        ];
+        return 'already_claimed';
+      };
+      await app.tap(find.widgetWithText(FilledButton, 'Join Production'));
+      expect(ticks(tester), [false]);
+      expect(find.text('Understudy'), findsOneWidget);
+      await app.close();
+      await backend.signOut(tester);
+    });
+  });
+
+  test('a link keeps its role only when it is one', () {
+    PendingJoin parse(String role) => PendingJoin.fromUri(
+      Uri.parse('castcircle://join?code=ABC234&char=OPHELIA&role=$role'),
+    )!;
+    expect(parse('understudy').toMap()['role'], 'understudy');
+    expect(parse('actor').toMap()['role'], 'actor');
+    expect(parse('organizer').toMap(), isNot(contains('role')));
+    expect(parse('nonsense').toMap(), isNot(contains('role')));
+  });
+
+  group('after a restart', () {
+    /// What is on the device now, for the next [pumpShell].
+    Map<String, Object> saved(ShellApp app) => {
+      for (final key in app.preferences.getKeys())
+        key: app.preferences.get(key)!,
+    };
+
+    /// Someone follows [_invite], then the app is closed.
+    Future<Map<String, Object>> receiveAndClose(WidgetTester tester) async {
+      final app = await pumpShell(tester);
+      app.container
+          .read(pendingJoinProvider.notifier)
+          .state = PendingJoin.fromUri(
+        Uri.parse(
+          'castcircle://join?code=ABC234&char=OPHELIA&name=Sam'
+          '&role=understudy',
+        ),
+      );
+      await app.settle();
+      final prefs = saved(app);
+      await app.close();
+      return prefs;
+    }
+
+    testWidgets('an invite is still there', (tester) async {
+      final prefs = await receiveAndClose(tester);
+      final app = await pumpShell(tester, passedAuthGate: false, prefs: prefs);
+      await app.expectStack('/auth');
+      expect(_pending(app)?.toMap(), {
+        'code': 'ABC234',
+        'char': 'OPHELIA',
+        'name': 'Sam',
+        'role': 'understudy',
+      });
+      expect(find.textContaining('kept your code: ABC234'), findsOneWidget);
+
+      await app.tap(find.byTooltip('Remove invite'));
+      expect(_pending(app), isNull);
+      expect(find.textContaining('kept your code'), findsNothing);
+      final after = saved(app);
+      await app.close();
+
+      final again = await pumpShell(tester, prefs: after);
+      expect(_pending(again), isNull);
+      await again.close();
+    });
+
+    testWidgets('the join screen has it, and can remove it', (tester) async {
+      final prefs = await receiveAndClose(tester);
+      final app = await pumpShell(tester, prefs: prefs);
+      app.router.push('/join');
+      await app.settle();
+      expect(find.text('ABC234'), findsOneWidget);
+      await app.tap(find.text('Remove this invite'));
+      expect(find.text('ABC234'), findsNothing);
+      expect(_pending(app), isNull);
+      expect(find.textContaining('OPHELIA'), findsNothing);
+      await app.close();
+    });
+
+    testWidgets('an old invite is forgotten', (tester) async {
+      final prefs = await receiveAndClose(tester);
+      Map<String, Object> aged(int days) {
+        final stored =
+            jsonDecode(prefs['pending_join']! as String)
+                as Map<String, dynamic>;
+        stored['savedAt'] = DateTime.now()
+            .subtract(Duration(days: days))
+            .toIso8601String();
+        return {...prefs, 'pending_join': jsonEncode(stored)};
+      }
+
+      final old = await pumpShell(tester, prefs: aged(15));
+      expect(_pending(old), isNull);
+      await old.close();
+      final recent = await pumpShell(tester, prefs: aged(13));
+      expect(_pending(recent)?.code, 'ABC234');
+      // Reading it does not make it last longer.
+      final again = jsonDecode(saved(recent)['pending_join']! as String) as Map;
+      expect(
+        DateTime.parse(again['savedAt'] as String),
+        predicate<DateTime>(
+          (at) => DateTime.now().difference(at) > const Duration(days: 12),
+        ),
+      );
+      await recent.close();
+    });
+
+    testWidgets('something unreadable is ignored', (tester) async {
+      for (final stored in ['', '{', '[]', '{"link":7}']) {
+        final app = await pumpShell(tester, prefs: {'pending_join': stored});
+        expect(_pending(app), isNull);
+        expect(app.errors, isEmpty);
+        await app.close();
+      }
+    });
+
+    testWidgets('a link that opens the app wins', (tester) async {
+      final prefs = await receiveAndClose(tester);
+      DeepLinkService.instance.latestPendingJoin = const PendingJoin(
+        code: 'NEW567',
+      );
+      addTearDown(DeepLinkService.instance.clearPending);
+      final app = await pumpShell(tester, prefs: prefs);
+      await app.settle();
+      expect(_pending(app)?.code, 'NEW567');
+      expect('${saved(app)}', contains('NEW567'));
+      expect('${saved(app)}', isNot(contains('ABC234')));
+      await app.close();
+    });
+
+    testWidgets('a used invite does not come back', (tester) async {
+      _Server();
+      final prefs = await receiveAndClose(tester);
+      await backend.signIn(tester);
+      final app = await pumpShell(tester, prefs: prefs);
+      await app.expectStack('/join');
+      expect(find.text('Hamlet at the Park'), findsOneWidget);
+      expect('${saved(app)}', isNot(contains('ABC234')));
+      await app.close();
+      await backend.signOut(tester);
+    });
+
+    testWidgets('signing out takes the invite with it', (tester) async {
+      final prefs = await receiveAndClose(tester);
+      final app = await pumpShell(tester, prefs: prefs);
+      expect(_pending(app)?.code, 'ABC234');
+      final ref = tester.element(find.byType(CastCircleApp)) as WidgetRef;
+      await tester.runAsync(() => teardownAccountState(ref));
+      await app.settle();
+      expect('${saved(app)}', isNot(contains('ABC234')));
+      await app.close();
+    });
   });
 }
