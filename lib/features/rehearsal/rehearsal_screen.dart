@@ -318,10 +318,12 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
     // Listen for playback completion to auto-advance (real recordings only)
     _playerSub = _player.playerStateStream.listen((state) {
       if (state.processingState == ProcessingState.completed &&
+          _recordingPlays &&
           _autoPlay &&
           mounted) {
         final rs = ref.read(rehearsalStateProvider);
         if (rs == RehearsalState.playingOther) {
+          _recordingPlays = false;
           _dlog.log(LogCategory.rehearsal, 'Recording player completed');
           _onOtherLineFinished();
         }
@@ -341,6 +343,11 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
     }
     _stopAudio('anotherRehearsal');
   }
+
+  /// The current line is being played from a recording. A player whose
+  /// recording is over says so again when a phone call pauses it, long after
+  /// the scene has moved on.
+  bool _recordingPlays = false;
 
   static bool _sweptOldCaptures = false;
 
@@ -613,7 +620,7 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
     ParsedScript? script,
     String locale,
   ) async {
-    final sttOk = await _stt.init(locale: locale);
+    final sttOk = await _stt.init(locale: locale, microphone: true);
     if (!mounted) return;
     // Android: warm the on-device recognizer NOW, while the opening lines
     // play — a lazy start on the actor's first line cost 11 s (model load
@@ -803,6 +810,7 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
   /// Silence everything and drop an unfinished capture. The capture goes
   /// first: `stop` on its own would leave it open.
   void _stopAudio(String reason) {
+    _recordingPlays = false;
     _abandonCapture();
     unawaited(_tts.stop(reason: reason));
     unawaited(_stt.stop(discard: true));
@@ -841,7 +849,7 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
       _sentToSettings = false;
       if (!(allowed ?? sentToSettings)) return;
     } else if (_sttInitFailed) {
-      final ok = await _stt.init(locale: _sttLocale);
+      final ok = await _stt.init(locale: _sttLocale, microphone: true);
       if (!mounted || !ok) return;
       _sttInitFailed = false;
     }
@@ -2273,6 +2281,7 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
     // play() returns when the recording ends, so this is the moment to get
     // the voices for the following lines ready, as speak() does.
     _prefetchUpcomingOtherLines();
+    _recordingPlays = true;
     await _player.play();
   }
 
@@ -2594,7 +2603,10 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
       // Poll briefly — STT init typically takes 1-3 seconds
       for (
         var i = 0;
-        i < 50 && !_stt.isAvailable && _isCurrentLineSession(generation);
+        i < 50 &&
+            !_stt.isAvailable &&
+            !_sttInitFailed &&
+            _isCurrentLineSession(generation);
         i++
       ) {
         await Future.delayed(const Duration(milliseconds: 100));
@@ -2680,16 +2692,7 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
         // Listening ended without a match. A failed start or restart must not
         // leave a recording running, or let the pending listen() continuation
         // start one after recognition ended.
-        _invalidateLineSession();
-        _closeCapture(matched: false);
-        unawaited(_stt.stop(discard: true));
-        _waitForManualAdvance(
-          RehearsalNotice(
-            'Stopped listening. Say your line, then tap Next line.',
-            actionLabel: 'Listen again',
-            onAction: _listenAgain,
-          ),
-        );
+        _onStoppedListening();
       },
       vocabularyHints: vocabHints,
     );
@@ -2697,6 +2700,19 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
 
     // Start audio capture AFTER listen() — the audio engine must be running
     await _startCaptureForLine(line, generation);
+  }
+
+  void _onStoppedListening() {
+    _invalidateLineSession();
+    _closeCapture(matched: false);
+    unawaited(_stt.stop(discard: true));
+    _waitForManualAdvance(
+      RehearsalNotice(
+        'Stopped listening. Say your line, then tap Next line.',
+        actionLabel: 'Listen again',
+        onAction: _listenAgain,
+      ),
+    );
   }
 
   /// Shared per-result matching pipeline: vocabulary correction → score →
@@ -3600,10 +3616,16 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
     "This line isn't being recorded. Rehearsal still follows your words.",
   );
 
-  /// The phone dropped the open recording. Listening has carried on, so the
-  /// actor can finish the line; only its take is lost.
+  /// The phone dropped the open recording. On an iPhone listening has carried
+  /// on, so the actor can finish the line; only its take is lost. On Android
+  /// the recording was all that listened.
   void _onRecordingLost() {
     if (!mounted || _capture == null) return;
+    if (_usesRecordOnlyCapture) {
+      _abandonCapture();
+      _onStoppedListening();
+      return;
+    }
     _capture = null;
     _notice.value = _notRecordedNotice;
   }
@@ -3634,7 +3656,9 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
 
   /// Hands over the open capture, if any, for the caller to close.
   _OpenCapture? _detachCapture() {
-    if (_usesRecordOnlyCapture) {
+    // Not on behalf of a newer screen, which may be listening by now.
+    if (_usesRecordOnlyCapture &&
+        (_capture != null || identical(_onTop, this))) {
       // Stop feeding the recognizer and flush the utterance. Any final words
       // it emits are dropped by the generation guard: harmless.
       SttChannel.instance.onPcm = null;
@@ -3690,6 +3714,7 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
     );
     if (path == null || durationMs <= 500 || size <= 100) {
       await RehearsalTake.deleteTemporaryFile(path ?? capture.path);
+      if (voiceHeard && (path == null || durationMs > 500)) _sayTakeIsLost();
       return;
     }
     final take = RehearsalTake(
@@ -3712,6 +3737,21 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
     _takes[take.lineId] = take;
     _takeCount.value = _takes.length;
     await existing?.deleteFile();
+  }
+
+  /// A toast, because the next line, or the end of the scene, is up already.
+  void _sayTakeIsLost() {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showAutoToast(
+      const SnackBar(
+        content: Text(
+          "Your last line couldn't be recorded. Go back to redo it.",
+        ),
+        behavior: SnackBarBehavior.floating,
+        margin: _toastMargin,
+        duration: Duration(seconds: 5),
+      ),
+    );
   }
 
   // ── Keeping takes ─────────────────────────────────────

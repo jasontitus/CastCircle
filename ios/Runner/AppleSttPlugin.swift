@@ -419,6 +419,23 @@ class AppleSttPlugin: NSObject {
             self, selector: #selector(handleRouteChange(_:)),
             name: AVAudioSession.routeChangeNotification, object: nil)
         #endif
+        // The engine stops itself when the input changes, for example when
+        // headphones are connected. Nothing else reports that.
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(handleEngineConfigurationChange(_:)),
+            name: .AVAudioEngineConfigurationChange, object: audioEngine)
+    }
+
+    /// End the session, so Dart starts the next one on the new input. Our own
+    /// stop has no session any more, and after our own start the engine runs.
+    @objc private func handleEngineConfigurationChange(_ notification: Notification) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self,
+                  let session = self.activeSession,
+                  !self.audioEngine.isRunning else { return }
+            NSLog("AppleStt: audio input changed, ending the session")
+            self.finish(session: session, error: nil)
+        }
     }
 
     #if os(iOS)
@@ -472,7 +489,11 @@ class AppleSttPlugin: NSObject {
         case "initialize":
             let args = call.arguments as? [String: Any] ?? [:]
             let locale = args["locale"] as? String ?? "en-US"
-            initialize(locale: locale, result: result)
+            initialize(
+                locale: locale,
+                microphone: args["microphone"] as? Bool ?? false,
+                result: result
+            )
         case "listen":
             let args = call.arguments as? [String: Any] ?? [:]
             let hints = args["contextualStrings"] as? [String] ?? []
@@ -511,18 +532,13 @@ class AppleSttPlugin: NSObject {
         }
     }
 
-    private func initialize(locale: String, result: @escaping FlutterResult) {
+    private func initialize(
+        locale: String,
+        microphone: Bool,
+        result: @escaping FlutterResult
+    ) {
         recognizer = SFSpeechRecognizer(locale: Locale(identifier: locale))
         NSLog("AppleStt: Initialized with locale: \(locale)")
-
-        #if os(macOS)
-        // macOS gates mic access separately from speech recognition. Trigger the
-        // microphone TCC prompt now (NSMicrophoneUsageDescription) so the
-        // AVAudioEngine input tap isn't fed silence on first listen.
-        AVCaptureDevice.requestAccess(for: .audio) { granted in
-            NSLog("AppleStt: macOS mic access granted=\(granted)")
-        }
-        #endif
 
         SFSpeechRecognizer.requestAuthorization { [weak self] status in
             DispatchQueue.main.async {
@@ -530,7 +546,24 @@ class AppleSttPlugin: NSObject {
                 case .authorized:
                     self?.authorized = true
                     NSLog("AppleStt: Authorized")
-                    result(true)
+                    guard microphone else {
+                        result(true)
+                        return
+                    }
+                    // A separate permission. Without it the engine runs and
+                    // delivers silence, with no error at all.
+                    Self.requestMicrophone { granted in
+                        NSLog("AppleStt: microphone granted=\(granted)")
+                        if granted {
+                            result(true)
+                        } else {
+                            result(FlutterError(
+                                code: "DENIED",
+                                message: "Microphone denied",
+                                details: nil
+                            ))
+                        }
+                    }
                 case .denied:
                     NSLog("AppleStt: Denied")
                     result(FlutterError(code: "DENIED", message: "Speech recognition denied", details: nil))
@@ -544,6 +577,16 @@ class AppleSttPlugin: NSObject {
                     result(false)
                 }
             }
+        }
+    }
+
+    /// Asks the first time, then answers from what the user chose. Calls
+    /// [completion] on the main queue.
+    private static func requestMicrophone(
+        _ completion: @escaping (Bool) -> Void
+    ) {
+        AVCaptureDevice.requestAccess(for: .audio) { granted in
+            DispatchQueue.main.async { completion(granted) }
         }
     }
 
@@ -793,17 +836,28 @@ class AppleSttPlugin: NSObject {
                 session.generation,
                 error.localizedDescription
             )
-            channel.invokeMethod(
-                "onError",
-                arguments: [
-                    "sessionId": session.sessionId,
-                    "error": error.localizedDescription,
-                ]
-            )
+            // Nobody has spoken yet: a normal end, not a failure. Android
+            // makes the same difference.
+            if !Self.isNoSpeechError(error) {
+                channel.invokeMethod(
+                    "onError",
+                    arguments: [
+                        "sessionId": session.sessionId,
+                        "error": error.localizedDescription,
+                    ]
+                )
+            }
         }
         channel.invokeMethod("onDone", arguments: [
             "sessionId": session.sessionId,
         ])
+    }
+
+    /// "No speech detected".
+    private static func isNoSpeechError(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        return nsError.domain == "kAFAssistantErrorDomain"
+            && nsError.code == 1110
     }
 
     /// The public stop. It also discards a capture nobody finished: Dart

@@ -53,4 +53,31 @@ void main() {
     expect(find.text('Save'), findsOneWidget, reason: 'none by default');
     await app.close(tester);
   });
+
+  testWidgets('a silent attempt does not replace one with a voice', (
+    tester,
+  ) async {
+    app.container
+        .read(quietBehaviorProvider.notifier)
+        .choose(QuietBehavior.moveOn);
+    await app.open(tester, script, character: 'ANN');
+    await app.speech.say(tester, 'Good morning');
+    await levels(tester, 0.1, 8);
+    await levels(tester, 0, 15);
+    expect(app.lineIndex, 1);
+    await app.tap(tester, 'Back 3');
+    await app.settle(tester);
+    expect(app.lineIndex, 0);
+    await app.settle(tester, const Duration(seconds: 6));
+    expect(app.lineIndex, 1);
+    await app.settle(tester, const Duration(seconds: 6));
+    expect(app.state, RehearsalState.sceneComplete);
+    await tester.tap(find.text('Also save 2 lines'));
+    await app.settle(tester, const Duration(milliseconds: 200));
+    await tester.tap(find.text('Save 2 lines'));
+    await app.settle(tester);
+    expect(app.savedWords(script.lines[0].id), 'Good morning');
+    expect(app.savedWords(script.lines[1].id), isEmpty);
+    await app.close(tester);
+  });
 }

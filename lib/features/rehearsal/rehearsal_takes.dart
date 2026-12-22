@@ -69,7 +69,12 @@ class RehearsalTake {
     try {
       await for (final entity in directory.list()) {
         if (entity is! File) continue;
-        if (!p.basename(entity.path).startsWith(_prefix)) continue;
+        // The iPhone keeps the unfinished files of a capture next to it,
+        // under a hidden name.
+        final name = p.basename(entity.path);
+        if (!name.startsWith(_prefix) && !name.startsWith('.$_prefix')) {
+          continue;
+        }
         final stat = await entity.stat();
         if (stat.modified.isBefore(cutoff)) {
           await deleteTemporaryFile(entity.path);

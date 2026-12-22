@@ -5,6 +5,7 @@ import 'package:castcircle/features/rehearsal/rehearsal_takes.dart';
 import 'package:castcircle/features/rehearsal/save_takes_dialog.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:path/path.dart' as p;
 // ignore: depend_on_referenced_packages
 import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
 
@@ -142,13 +143,18 @@ void main() {
 
   test('old captures are swept, other files are not', () async {
     final old = File(take('a').path);
+    final unfinished = File(
+      p.join(root.path, '.${p.basename(old.path)}.1234.recovery.caf'),
+    )..writeAsStringSync('x');
     final recent = File(take('b').path);
     final other = File('${root.path}/something.m4a')..writeAsStringSync('x');
     final longAgo = DateTime.now().subtract(const Duration(days: 3));
     old.setLastModifiedSync(longAgo);
+    unfinished.setLastModifiedSync(longAgo);
     other.setLastModifiedSync(longAgo);
     await RehearsalTake.sweepLeftovers(root);
     expect(old.existsSync(), isFalse);
+    expect(unfinished.existsSync(), isFalse);
     expect(recent.existsSync(), isTrue);
     expect(other.existsSync(), isTrue);
   });

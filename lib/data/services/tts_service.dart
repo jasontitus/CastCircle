@@ -602,7 +602,11 @@ class TtsService {
     String? character,
     List<Future<String?>>? precomputedChunks,
   }) async {
-    if (!_initialized) await init();
+    if (!_initialized) {
+      final gen = _speakGen;
+      await init();
+      if (gen != _speakGen) return; // stopped before the voice was ready
+    }
     // Stage directions in parentheses/brackets are never spoken — strip them so
     // the TTS reads only the dialogue. Abbreviations expand ("Mr." → "Mister")
     // so their periods can't read as sentence ends — see expandAbbreviations.
@@ -672,7 +676,12 @@ class TtsService {
     // Release just_audio's audio session first — on Android, it holds exclusive
     // audio focus and flutter_tts silently fails to acquire it, producing no audio
     // and no completion callback, which stalls rehearsal.
+    //
+    // Pause, Next or leaving can come during any of these waits. The voice
+    // would then speak over whatever follows, so look again before it starts.
+    final gen = _speakGen;
     await _audioPlayer.stop();
+    if (gen != _speakGen) return;
     _usingSystemTts = true;
     // Same .record-session hazard as the Kokoro path: make sure the shared
     // session is playback-capable before speaking. iOS only — on Android,
@@ -692,6 +701,7 @@ class TtsService {
         ? _characterPitches[character]!
         : 1.0;
     await _systemTts.setPitch(pitch);
+    if (gen != _speakGen) return;
     await _systemTts.speak(text);
   }
 
@@ -1093,14 +1103,20 @@ class TtsService {
           }
         }
 
+        // Stopped meanwhile? The file and the audio session then belong to
+        // whatever came next.
+        if (gen != _speakGen) return true;
         await _audioPlayer.stop();
+        if (gen != _speakGen) return true;
         await _audioPlayer.setFilePath(audioPath);
+        if (gen != _speakGen) return true;
         if (i == 0) {
           // STT leaves the shared iOS session in .record, in which just_audio
           // plays silently. Native synthesis no longer flips the session (it
           // used to, which broke live STT when rehearsal prefetched the next
           // line) — so the flip to .playback must happen here, at play time.
           await PlaybackSession.ensurePlayback();
+          if (gen != _speakGen) return true;
           DebugLogService.instance.log(
             LogCategory.tts,
             'Kokoro playing audio (chunks=${chunks.length})',

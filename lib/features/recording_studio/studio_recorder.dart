@@ -18,6 +18,10 @@ abstract class StudioRecorder {
   /// Finish the file. Null when the recorder has nothing to hand back.
   Future<String?> stop();
 
+  /// The recorder stopped taking sound by itself, for example for a phone
+  /// call. It does not start again. [stop] also ends up here.
+  Stream<void> get interruptions;
+
   Future<void> dispose();
 }
 
@@ -39,6 +43,10 @@ class _PluginStudioRecorder implements StudioRecorder {
 
   @override
   Future<String?> stop() => _recorder.stop();
+
+  @override
+  Stream<void> get interruptions =>
+      _recorder.onStateChanged().where((state) => state != RecordState.record);
 
   @override
   Future<void> dispose() => _recorder.dispose();

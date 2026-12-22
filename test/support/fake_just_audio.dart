@@ -17,14 +17,30 @@ class FakeJustAudioPlatform extends JustAudioPlatform {
 }
 
 class FakeAudioPlayer extends AudioPlayerPlatform {
-  FakeAudioPlayer(super.id);
+  FakeAudioPlayer(super.id) {
+    _opened.add(this);
+  }
+
+  static final _opened = <FakeAudioPlayer>[];
+
+  /// A phone call: the system pauses every player, also one whose recording
+  /// is over.
+  static void interruptAll() {
+    for (final player in _opened) {
+      player._data.add(PlayerDataMessage(playing: false));
+    }
+  }
 
   /// Paths in the order they were played, across all players.
   static final played = <String>[];
 
+  /// How long opening a file takes.
+  static Duration loading = Duration.zero;
+
   /// How long a file plays.
   static Duration length = const Duration(milliseconds: 150);
   final _events = StreamController<PlaybackEventMessage>.broadcast();
+  final _data = StreamController<PlayerDataMessage>.broadcast();
   String? path;
   void _emit(ProcessingStateMessage s) => _events.add(
     PlaybackEventMessage(
@@ -41,7 +57,7 @@ class FakeAudioPlayer extends AudioPlayerPlatform {
   @override
   Stream<PlaybackEventMessage> get playbackEventMessageStream => _events.stream;
   @override
-  Stream<PlayerDataMessage> get playerDataMessageStream => const Stream.empty();
+  Stream<PlayerDataMessage> get playerDataMessageStream => _data.stream;
   @override
   Future<LoadResponse> load(LoadRequest r) async {
     final map = r.audioSourceMessage.toMap();
@@ -56,6 +72,7 @@ class FakeAudioPlayer extends AudioPlayerPlatform {
     }
 
     walk(map);
+    if (loading > Duration.zero) await Future<void>.delayed(loading);
     path = Uri.parse(uri!).toFilePath();
     if (!File(path!).existsSync()) {
       throw PlatformException(code: '-1100', message: 'file does not exist');

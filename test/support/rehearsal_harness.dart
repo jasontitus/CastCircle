@@ -45,6 +45,16 @@ class FakeSpeechPlugin {
   /// Whether the user allowed the microphone and speech recognition.
   bool allowed = true;
 
+  /// Speech recognition is allowed, but the microphone was refused.
+  bool microphoneRefused = false;
+
+  /// `stop` closes an open recording, as both phones do, and leaves its file
+  /// behind, as Android does.
+  bool stopClosesRecording = false;
+
+  /// Turning the recording into a file fails.
+  bool failsFinishing = false;
+
   /// How long finishing a recording takes.
   Duration finishing = Duration.zero;
 
@@ -59,12 +69,19 @@ class FakeSpeechPlugin {
     calls.add(call.method);
     switch (call.method) {
       case 'initialize':
+        if (microphoneRefused && call.arguments['microphone'] == true) {
+          throw PlatformException(code: 'DENIED');
+        }
         return allowed;
       case 'listen':
         session = call.arguments['sessionId'] as int;
         return true;
       case 'stop':
         session = null;
+        if (stopClosesRecording && openPath != null) {
+          File(openPath!).writeAsStringSync(_heard.toString().padRight(200));
+          openPath = null;
+        }
         return null;
       case 'openAppSettings':
         return true;
@@ -88,6 +105,7 @@ class FakeSpeechPlugin {
         openPath = null;
         final heard = _heard.toString().trim();
         if (finishing > Duration.zero) await Future<void>.delayed(finishing);
+        if (failsFinishing) throw PlatformException(code: 'EXPORT_FAILED');
         File(path).writeAsStringSync(heard.padRight(200));
         return {'path': path, 'durationMs': 3000};
     }
@@ -106,6 +124,14 @@ class FakeSpeechPlugin {
 
   Future<void> level(WidgetTester tester, double level) async {
     await _send('onLevel', {'sessionId': session, 'level': level});
+    await tester.pump();
+  }
+
+  /// The recognizer gives up on what it is listening to.
+  Future<void> fail(WidgetTester tester) async {
+    final failed = {'sessionId': session, 'error': 'Recognizer unavailable'};
+    await _send('onError', failed);
+    await _send('onDone', failed);
     await tester.pump();
   }
 

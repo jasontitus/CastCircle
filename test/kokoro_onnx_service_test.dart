@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'dart:isolate';
 
 import 'package:castcircle/data/services/kokoro_onnx_service.dart';
@@ -18,6 +19,27 @@ Future<void> _worker(SendPort toService) async {
     final text = message['text'] as String;
     if (text == 'die') throw StateError('synthesis crashed');
     toService.send({'seq': message['seq'], 'path': '/tmp/$text.wav'});
+  }
+}
+
+/// Loads for a while, then works through commands one at a time in a way that
+/// cannot be interrupted, like the native engine. Tells [freed] when it has
+/// given its memory back.
+Future<void> _engine((SendPort, SendPort) ports) async {
+  final (toService, freed) = ports;
+  final commands = ReceivePort();
+  toService.send(commands.sendPort);
+  sleep(const Duration(milliseconds: 100));
+  toService.send(const {'ready': true});
+  await for (final message in commands) {
+    if (message is! Map) continue;
+    if (message['cmd'] == 'dispose') {
+      freed.send('freed');
+      commands.close();
+      return;
+    }
+    toService.send({'seq': message['seq'], 'path': '/tmp/one.wav'});
+    sleep(const Duration(milliseconds: 300));
   }
 }
 
@@ -86,5 +108,67 @@ void main() {
     final line = failing.synthesize('hello', voice: 'af_heart');
     expect(await started, isFalse);
     expect(await line.timeout(const Duration(seconds: 2)), isNull);
+  });
+
+  group('stopping gives the memory of the model back', () {
+    late ReceivePort freed;
+    late int count;
+    late int spawned;
+    late KokoroOnnxService engine;
+    setUp(() {
+      count = 0;
+      spawned = 0;
+      freed = ReceivePort()..listen((_) => count++);
+      engine = KokoroOnnxService.forTesting((
+        toService, {
+        required onExit,
+        required onError,
+      }) {
+        spawned++;
+        return Isolate.spawn(
+          _engine,
+          (toService, freed.sendPort),
+          onExit: onExit,
+          onError: onError,
+        );
+      });
+    });
+    tearDown(() => freed.close());
+
+    test('while idle', () async {
+      for (var i = 1; i <= 10; i++) {
+        expect(await engine.ensureStarted(), isTrue);
+        await engine.stop();
+        expect(count, i);
+      }
+    });
+
+    test('while speaking', () async {
+      expect(await engine.ensureStarted(), isTrue);
+      await engine.synthesize('hello', voice: 'af_heart');
+      await engine.stop();
+      expect(count, 1);
+    });
+
+    test('while loading', () async {
+      final started = engine.ensureStarted();
+      await engine.stop();
+      expect(await started, isFalse);
+      final again = engine.ensureStarted();
+      await Future<void>.delayed(const Duration(milliseconds: 40));
+      await engine.stop();
+      expect(await again, isFalse);
+      expect(count, spawned);
+    });
+
+    test('and a start right after waits for it', () async {
+      expect(await engine.ensureStarted(), isTrue);
+      final stopped = engine.stop();
+      expect(await engine.ensureStarted(), isTrue);
+      expect(count, 1);
+      await stopped;
+      await engine.stop();
+      expect(count, 2);
+    });
   });
 }

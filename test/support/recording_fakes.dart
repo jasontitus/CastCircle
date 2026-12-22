@@ -8,6 +8,9 @@ import 'package:just_audio/just_audio.dart';
 /// Notes what is played.
 class FakePlayer implements AudioPlayer {
   final played = <String>[];
+
+  /// How long opening a file takes.
+  Duration loading = Duration.zero;
   String? _path;
 
   @override
@@ -19,6 +22,7 @@ class FakePlayer implements AudioPlayer {
     bool preload = true,
     dynamic tag,
   }) async {
+    if (loading > Duration.zero) await Future<void>.delayed(loading);
     _path = filePath;
     return const Duration(seconds: 1);
   }
@@ -42,6 +46,16 @@ class FakeRecorder implements StudioRecorder {
   bool recording = false;
   bool disposed = false;
   bool failStart = false;
+
+  /// [stop] hands back nothing, as when the phone took the microphone away.
+  bool losesFile = false;
+  final _interruptions = StreamController<void>.broadcast();
+
+  /// A phone call: the recorder pauses by itself.
+  void interrupt() => _interruptions.add(null);
+
+  @override
+  Stream<void> get interruptions => _interruptions.stream;
 
   /// What the file holds after [stop]. Empty means a recording that failed.
   List<int> audio = List.filled(4096, 7);
@@ -67,7 +81,7 @@ class FakeRecorder implements StudioRecorder {
     if (!recording) return null;
     recording = false;
     File(path!).writeAsBytesSync(audio);
-    return path;
+    return losesFile ? null : path;
   }
 
   @override

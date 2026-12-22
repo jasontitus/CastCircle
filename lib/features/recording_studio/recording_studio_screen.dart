@@ -49,6 +49,7 @@ class _RecordingStudioScreenState extends ConsumerState<RecordingStudioScreen> {
   StudioRecorder? _recorder;
   AudioPlayer? _player;
   StreamSubscription? _playerSub;
+  StreamSubscription<void>? _interruptionSub;
   RecordingStatus _status = RecordingStatus.idle;
   int _currentLineIdx = 0;
   // ValueNotifier, not a field + setState: the 10 Hz tick used to rebuild
@@ -76,6 +77,14 @@ class _RecordingStudioScreenState extends ConsumerState<RecordingStudioScreen> {
   /// The recorder is being started. Leaving meanwhile must not dispose it
   /// under the start call.
   bool _starting = false;
+
+  /// Counts requests to play, and everything that overtakes one. A take that
+  /// is still loading must not start over a recording or on another line.
+  int _playRequest = 0;
+
+  /// Done once the last request to play has finished with the audio session,
+  /// which the recorder then takes over.
+  Future<void> _playbackSession = Future.value();
 
   /// Moving to another line or leaving, which may first have to save a take.
   bool _moving = false;
@@ -111,6 +120,14 @@ class _RecordingStudioScreenState extends ConsumerState<RecordingStudioScreen> {
   void _initAudio() {
     try {
       _recorder = ref.read(studioRecorderFactoryProvider)();
+      _interruptionSub = _recorder!.interruptions.listen(
+        (_) => _onInterrupted(),
+        onError: (Object e) => DebugLogService.instance.logError(
+          LogCategory.error,
+          'Studio: recorder reported an error',
+          e,
+        ),
+      );
       _player = ref.read(takePlayerFactoryProvider)();
       _playerSub = _player!.playerStateStream.listen((state) {
         if (state.processingState == ProcessingState.completed) {
@@ -166,6 +183,7 @@ class _RecordingStudioScreenState extends ConsumerState<RecordingStudioScreen> {
       unawaited(undecided.keepNew());
     }
     _recordingDuration.dispose();
+    _interruptionSub?.cancel();
     _playerSub?.cancel();
     _player?.dispose();
     super.dispose();
@@ -735,9 +753,11 @@ class _RecordingStudioScreenState extends ConsumerState<RecordingStudioScreen> {
     final queue = ref.read(recordingUploadQueueProvider);
     final previous = ref.read(recordingsProvider)[line.id];
 
+    _playRequest++;
     setState(() => _starting = true);
     String? partialPath;
     try {
+      await _playbackSession;
       if (_status == RecordingStatus.playing) await _player?.stop();
 
       if (!await recorder.hasPermission()) {
@@ -847,6 +867,19 @@ class _RecordingStudioScreenState extends ConsumerState<RecordingStudioScreen> {
     ),
   );
 
+  /// A phone call, or another app that took the sound: the recorder has
+  /// stopped listening, so end the take here instead of pretending to go on.
+  Future<void> _onInterrupted() async {
+    if (_take == null || _saving != null) return;
+    DebugLogService.instance.log(
+      LogCategory.general,
+      'Studio: recording interrupted',
+    );
+    if (await _stopRecording()) {
+      _toast('Recording was interrupted. What you had recorded is saved.');
+    }
+  }
+
   /// Stop and save the take in progress. False when it could not be saved.
   Future<bool> _stopRecording() {
     final running = _saving;
@@ -910,6 +943,7 @@ class _RecordingStudioScreenState extends ConsumerState<RecordingStudioScreen> {
   }
 
   Future<bool> _carryOut(StudioTake choice, {required bool keepNew}) async {
+    _playRequest++;
     if (_status == RecordingStatus.playing) await _player?.stop();
     if (mounted) setState(() => _status = RecordingStatus.recorded);
     if (keepNew) {
@@ -942,17 +976,20 @@ class _RecordingStudioScreenState extends ConsumerState<RecordingStudioScreen> {
 
   Future<void> _play(Recording recording) async {
     final path = recording.localPath;
+    final request = ++_playRequest;
+    bool overtaken() => !mounted || request != _playRequest;
     try {
       // The recorder leaves iOS in the .record category; without this the
       // player runs silently. Force a playback session first.
-      await PlaybackSession.ensurePlayback();
+      await (_playbackSession = PlaybackSession.ensurePlayback());
+      if (overtaken()) return;
       await _player!.setFilePath(path);
-      if (!mounted) return;
+      if (overtaken()) return;
       await _player!.setSpeed(ref.read(playbackSpeedProvider));
       await _player!.setVolume(
         await AudioLevelService.instance.volumeFor(path),
       );
-      if (!mounted) return;
+      if (overtaken()) return;
       setState(() => _status = RecordingStatus.playing);
       await _player!.play();
     } catch (e) {
@@ -961,7 +998,7 @@ class _RecordingStudioScreenState extends ConsumerState<RecordingStudioScreen> {
         'Studio: playback failed',
         e,
       );
-      if (!mounted) return;
+      if (overtaken()) return;
       setState(() => _status = RecordingStatus.recorded);
       ScaffoldMessenger.of(context).showAutoToast(
         const SnackBar(
@@ -972,6 +1009,7 @@ class _RecordingStudioScreenState extends ConsumerState<RecordingStudioScreen> {
   }
 
   Future<void> _stopPlayback() async {
+    _playRequest++;
     await _player?.stop();
     if (mounted) setState(() => _status = RecordingStatus.recorded);
   }
@@ -988,6 +1026,7 @@ class _RecordingStudioScreenState extends ConsumerState<RecordingStudioScreen> {
   /// Previous / Next. During a recording this means "stop, save, move on".
   Future<void> _moveBy(int step) async {
     if (_moving || _starting) return;
+    _playRequest++;
     setState(() => _moving = true);
     try {
       final settled = await _settleTake();
