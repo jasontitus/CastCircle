@@ -7,22 +7,26 @@
 Nothing here has run on a phone or against the live server yet. The device
 checks are at the end.
 
-## Do not ship a build or deploy the web editor yet
+## Second review
 
-A second review of these fixes found more defects, which are being fixed now.
-The main ones:
+Three independent reviews of the fixes found 29 more defects, 28 of which are
+fixed, each with a test. The other is a wording decision for the owner: the
+privacy policy does not mention Firebase Analytics, Crashlytics or Performance.
 
-- Web editor: text typed into a line is lost when you click another row's button
-  before pressing Enter, and autosave then stops. Re-importing a script detaches
-  its recordings.
-- Removing more than 50 recorded lines at once can never be confirmed.
-- A take deleted while its upload is finishing can stay with the cast. On a
-  shared device, one person's unsent takes can be uploaded as the next person's.
-- Script edits made after the session has expired can be lost.
-- Rehearsal: tapping Play while voices reload can leave the scene stuck.
-- Android: refusing the microphone can repeat the permission request, and a
-  quiet speaker's take can be dropped.
-- Cast members who left cannot be removed from the organizer's list.
+The main ones fixed:
+
+- Web editor: typed text was lost when clicking another row's button; importing
+  a script again detached its recordings; a reset link took over other tabs.
+- Removing more than 50 recorded lines could never be confirmed.
+- Deleted takes could stay with the cast after a lost reply or a late upload.
+- Each take now belongs to the account that recorded it, so people sharing a
+  device do not upload each other's takes.
+- Edits made after the session expired were lost.
+- Play tapped while voices reload could leave the scene stuck.
+- Android asked for the microphone in a loop, and dropped quiet takes.
+- Cast members who left could not be removed. Invited people who already had an
+  account were told to wait for an email.
+- The invite is now also kept when the app is closed.
 
 ## Reliability
 
@@ -65,7 +69,7 @@ The main ones:
 | U1 | "Can't hear you" strip with Settings and Next line |
 | U2 | Text scrolls, controls stay |
 | U3 | Leaving saves first, and asks when saving fails |
-| U4 | Invite kept until the server answers. Kept in memory only, so not after the app is killed |
+| U4 | Invite kept until the server answers, for up to 14 days, also when the app is closed |
 | U5 | In the app and on the web page. Needs the redirect URL |
 | U6 | Settings > Delete account. Needs the migration; until then it gives the support address |
 | U7 | "Line?" and "If I go quiet" |
@@ -124,8 +128,12 @@ The main ones:
 2. iPhone: connect AirPods in the middle of a line and finish the scene.
 3. Android: take a call, and unplug headphones, while a line plays and while the
    app listens. It pauses and waits for Resume.
-4. Android: end-of-line detection in a quiet and a noisy room.
-5. Refuse the microphone, follow the instructions, and come back.
+4. Android, at least two devices: a quiet speaker in a quiet room, a normal
+   speaker with a fan or chatter, and a noisy room with nobody speaking. The
+   levels in `lib/data/services/voice_level_detector.dart` were set on simulated
+   sound only.
+5. Refuse the microphone: it is asked for once. Follow the instructions, and
+   come back.
 6. Tap "Line?" twice: the line is spoken, then listening resumes.
 7. Studio: tap Next while recording, re-record, try Keep new and Keep old, and
    check what a castmate hears.
@@ -136,5 +144,7 @@ The main ones:
 11. Signed out, open an invite, create an account, confirm the email, and join.
 12. Reset a password from the app and set the new one in a browser.
 13. Delete a test account that runs a production with another member.
-14. Largest text size, landscape, VoiceOver and TalkBack on rehearsal, studio,
+14. Update a phone from build 168 that has takes and a script on it. Everything
+    is still there.
+15. Largest text size, landscape, VoiceOver and TalkBack on rehearsal, studio,
     hub and cast.
