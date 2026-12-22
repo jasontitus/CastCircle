@@ -119,8 +119,9 @@ class AndroidSttPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
                 // lines play) — deferring to the first line capture put the
                 // permission dialog in the middle of the actor's turn and the
                 // capture had already failed by the time they answered.
-                if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO)
-                    != PackageManager.PERMISSION_GRANTED) {
+                // This is the only place that asks. A line that finds the
+                // permission missing just reports it.
+                if (!isMicrophoneAllowed(ctx)) {
                     activity?.let {
                         ActivityCompat.requestPermissions(
                             it, arrayOf(Manifest.permission.RECORD_AUDIO), REQUEST_RECORD_AUDIO
@@ -130,6 +131,9 @@ class AndroidSttPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
                 val available = SpeechRecognizer.isRecognitionAvailable(ctx)
                 result.success(available)
             }
+            // Only looks, never asks: asking opens a system activity, which
+            // pauses and resumes the app, and Dart calls this on resume.
+            "microphoneAllowed" -> result.success(isMicrophoneAllowed(context!!))
             "listen" -> startListening(call, result)
             "stop" -> stopListening(result)
             "startRecording" -> startRecording(call, result)
@@ -141,6 +145,10 @@ class AndroidSttPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
             else -> result.notImplemented()
         }
     }
+
+    private fun isMicrophoneAllowed(ctx: Context): Boolean =
+        ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
 
     /** Opens this app's page in system settings (microphone permission). */
     private fun openAppSettings(result: MethodChannel.Result) {
@@ -172,16 +180,7 @@ class AndroidSttPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
             return
         }
 
-        // Check microphone permission
-        if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO)
-            != PackageManager.PERMISSION_GRANTED) {
-            activity?.let {
-                ActivityCompat.requestPermissions(
-                    it,
-                    arrayOf(Manifest.permission.RECORD_AUDIO),
-                    REQUEST_RECORD_AUDIO
-                )
-            }
+        if (!isMicrophoneAllowed(ctx)) {
             result.success(false)
             return
         }
@@ -296,9 +295,9 @@ class AndroidSttPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
     // one 16 kHz mono AudioRecord whose buffers are (1) AAC-encoded into the
     // same .m4a contract as before, (2) forwarded to Dart as "onPcm" chunks
     // for the on-device streaming recognizer, and (3) measured as RMS for
-    // "onLevel" (0..1), the same scale iOS sends: the silence threshold in
-    // SttService is an RMS value. A peak is always higher and would let
-    // ordinary room noise count as speech.
+    // "onLevel" (0..1). VOICE_RECOGNITION audio has no automatic gain, so
+    // the same voice reads lower than on iOS; Dart's VoiceLevelDetector
+    // allows for that. It expects RMS, not peaks.
 
     private fun startRecording(call: MethodCall, result: MethodChannel.Result) {
         val ctx = context ?: run {
@@ -310,13 +309,7 @@ class AndroidSttPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
             return
         }
 
-        if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO)
-            != PackageManager.PERMISSION_GRANTED) {
-            activity?.let {
-                ActivityCompat.requestPermissions(
-                    it, arrayOf(Manifest.permission.RECORD_AUDIO), REQUEST_RECORD_AUDIO
-                )
-            }
+        if (!isMicrophoneAllowed(ctx)) {
             // Fail loudly — never return a silent false the caller can't see.
             result.error("NO_PERMISSION", "Microphone permission not granted", null)
             return

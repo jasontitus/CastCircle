@@ -112,6 +112,33 @@ void main() {
     await app.close(tester);
   });
 
+  testWidgets('a recording the phone dropped is reported, not saved', (
+    tester,
+  ) async {
+    const notice =
+        "This line isn't being recorded. Rehearsal still follows your words.";
+    await app.open(tester, script, character: 'ELIZABETH');
+    await app.speech.loseRecording(tester, sessionId: -1); // an older line's
+    expect(find.text(notice), findsNothing);
+
+    await app.speech.say(tester, 'first line');
+    await app.speech.loseRecording(tester);
+    expect(find.text(notice), findsOneWidget);
+    await app.speech.say(tester, first);
+    await app.settle(tester, const Duration(seconds: 2));
+    expect(app.lineIndex, 1, reason: 'still follows the words');
+    expect(find.text(notice), findsNothing);
+    expect(app.speech.openPath, isNotNull, reason: 'the next line records');
+
+    await app.speech.say(tester, second);
+    await app.settle(tester, const Duration(seconds: 3));
+    await tester.tap(find.text('Save 1 line'));
+    await app.settle(tester);
+    expect(app.savedWords(ids[0]), isNull);
+    expect(app.savedWords(ids[1]), second);
+    await app.close(tester);
+  });
+
   testWidgets('X with a take asks first, then saves it', (tester) async {
     await app.open(tester, script, character: 'ELIZABETH');
     await app.speech.say(tester, first);

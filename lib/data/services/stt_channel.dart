@@ -46,6 +46,10 @@ class SttChannel {
   void Function(bool began, bool shouldResume)? onAudioInterruption;
   void Function()? onAudioRouteLost;
 
+  /// Called when the native side had to drop an open recording. [sessionId]
+  /// is the one it was started with.
+  void Function(int? sessionId)? onRecordingLost;
+
   /// Initialize and request speech recognition permission.
   ///
   /// [locale] — BCP-47 locale for the speech recognizer (e.g. "en-US", "en-GB").
@@ -226,6 +230,13 @@ class SttChannel {
           'Audio interruption ${began ? 'began' : 'ended'} (shouldResume=$shouldResume)',
         );
         onAudioInterruption?.call(began, shouldResume);
+      case 'onRecordingLost':
+        final args = call.arguments as Map? ?? {};
+        DebugLogService.instance.logError(
+          LogCategory.stt,
+          'Recording dropped by the microphone (format changed)',
+        );
+        onRecordingLost?.call(args['sessionId'] as int?);
       case 'onAudioRouteLost':
         DebugLogService.instance.log(
           LogCategory.stt,
@@ -306,6 +317,23 @@ class SttChannel {
       return false;
     } on MissingPluginException {
       return false;
+    }
+  }
+
+  /// Whether the microphone may be used. Never asks for it. Null when the
+  /// platform cannot say (only Android answers).
+  Future<bool?> microphoneAllowed() async {
+    try {
+      return await _channel.invokeMethod<bool>('microphoneAllowed');
+    } on PlatformException catch (e) {
+      DebugLogService.instance.logError(
+        LogCategory.stt,
+        'Could not check the microphone permission',
+        e,
+      );
+      return null;
+    } on MissingPluginException {
+      return null;
     }
   }
 

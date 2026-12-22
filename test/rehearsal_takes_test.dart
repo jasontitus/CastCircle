@@ -28,6 +28,7 @@ void main() {
     bool matched = true,
     int sequence = 1,
     String words = 'new',
+    bool voiceHeard = true,
   }) {
     final path = '${root.path}/${RehearsalTake.temporaryFileName(lineId)}';
     File(path).writeAsStringSync(words);
@@ -37,6 +38,7 @@ void main() {
       durationMs: 1000,
       matched: matched,
       sequence: sequence,
+      voiceHeard: voiceHeard,
     );
   }
 
@@ -130,6 +132,12 @@ void main() {
     expect(take('a', sequence: 2, matched: false).isBetterThan(good), isFalse);
     expect(take('a', sequence: 2).isBetterThan(good), isTrue);
     expect(good.isBetterThan(take('a', sequence: 2)), isFalse);
+
+    // Unchecked takes: one with a voice in it over one that sounded silent.
+    final spoken = take('a', matched: false);
+    final silent = take('a', matched: false, sequence: 2, voiceHeard: false);
+    expect(silent.isBetterThan(spoken), isFalse);
+    expect(spoken.isBetterThan(silent), isTrue);
   });
 
   test('old captures are swept, other files are not', () async {

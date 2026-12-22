@@ -51,6 +51,7 @@ class FakeSpeechPlugin {
   final calls = <String>[];
   final refused = <String>[];
   int? session;
+  int? recordingSession;
   String? openPath;
   final _heard = StringBuffer();
 
@@ -67,6 +68,8 @@ class FakeSpeechPlugin {
         return null;
       case 'openAppSettings':
         return true;
+      case 'microphoneAllowed':
+        return allowed;
       case 'startRecording':
         final path = call.arguments['path'] as String;
         if (!allowed) return false;
@@ -75,7 +78,8 @@ class FakeSpeechPlugin {
           throw PlatformException(code: 'ALREADY_RECORDING');
         }
         openPath = path;
-        session ??= call.arguments['sessionId'] as int;
+        recordingSession = call.arguments['sessionId'] as int;
+        session ??= recordingSession;
         _heard.clear();
         return true;
       case 'stopRecording':
@@ -111,6 +115,15 @@ class FakeSpeechPlugin {
     'began': true,
     'shouldResume': false,
   });
+
+  /// The microphone changed its format, so the open recording was dropped.
+  Future<void> loseRecording(WidgetTester tester, {int? sessionId}) async {
+    openPath = null;
+    await _send('onRecordingLost', {
+      'sessionId': sessionId ?? recordingSession,
+    });
+    await tester.pump();
+  }
 
   static Future<void> _send(String method, Object? arguments) =>
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
@@ -358,6 +371,17 @@ class RehearsalHarness {
     ];
     await tester.tap(
       finders.firstWhere((finder) => finder.evaluate().isNotEmpty).first,
+    );
+    await tester.pump();
+  }
+
+  /// A button on a headset or the lock screen.
+  Future<void> headset(WidgetTester tester, String command) async {
+    const media = MethodChannel('com.lineguide/media_controls');
+    await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+      media.name,
+      media.codec.encodeMethodCall(MethodCall('onMediaCommand', command)),
+      (_) {},
     );
     await tester.pump();
   }

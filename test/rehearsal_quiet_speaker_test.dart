@@ -1,0 +1,56 @@
+// Android without live matching: only the level says whether anyone spoke.
+import 'package:castcircle/features/rehearsal/rehearsal_screen.dart';
+import 'package:castcircle/features/rehearsal/rehearsal_settings.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+import 'support/rehearsal_harness.dart';
+
+void main() {
+  setUpAll(RehearsalHarness.warmUp);
+
+  late RehearsalHarness app;
+  setUp(() async {
+    app = await RehearsalHarness.create();
+    RehearsalScreen.debugRecordOnlyCapture = true;
+  });
+  tearDown(() => RehearsalScreen.debugRecordOnlyCapture = null);
+
+  final script = scriptOf([
+    scriptLine(0, 'ANN', 'Good morning to you'),
+    scriptLine(1, 'ANN', 'And how are you'),
+  ]);
+
+  /// How long it has been quiet is measured on the real clock.
+  Future<void> levels(WidgetTester tester, double level, int tenths) async {
+    for (var i = 0; i < tenths; i++) {
+      await app.speech.level(tester, level);
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 100)),
+      );
+    }
+  }
+
+  testWidgets('a quiet line ends when the actor stops', (tester) async {
+    await app.open(tester, script, character: 'ANN');
+    await levels(tester, 0.012, 15);
+    expect(app.lineIndex, 0);
+    await levels(tester, 0.001, 15);
+    expect(app.lineIndex, 1);
+    await app.close(tester);
+  });
+
+  testWidgets('a take is kept however quiet, but only offered', (tester) async {
+    app.container
+        .read(quietBehaviorProvider.notifier)
+        .choose(QuietBehavior.moveOn);
+    await app.open(tester, script, character: 'ANN');
+    for (var i = 0; i < 2; i++) {
+      await levels(tester, 0.002, 3); // below anything that counts as speech
+      await app.settle(tester, const Duration(seconds: 6));
+    }
+    expect(app.state, RehearsalState.sceneComplete);
+    expect(find.text('Also save 2 lines'), findsOneWidget);
+    expect(find.text('Save'), findsOneWidget, reason: 'none by default');
+    await app.close(tester);
+  });
+}

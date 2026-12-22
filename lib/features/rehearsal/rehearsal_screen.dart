@@ -138,7 +138,7 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
   bool _saveDialogOpen = false;
   bool _leaving = false;
 
-  /// Something above the silence threshold was heard during this attempt.
+  /// The microphone level said someone was speaking during this attempt.
   bool _heardVoice = false;
 
   // Help with the current line
@@ -283,9 +283,21 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
   String _sttLocale = 'en-US';
   String? _voiceConfigurationWarning;
 
+  /// The rehearsal screen on top. One that is closing can overlap the next by
+  /// the length of a page transition, and the voice, the microphone and the
+  /// headset buttons are shared: only this screen may use or stop them.
+  static _RehearsalScreenState? _onTop;
+  bool get _isOnTop => mounted && identical(_onTop, this);
+
+  /// Voices, events and the starting line are in place. Until then nothing is
+  /// played: a line could end before anyone listens for its end.
+  bool _readyToPlay = false;
+
   @override
   void initState() {
     super.initState();
+    final previous = _onTop;
+    _onTop = this;
     _sttAdapt = SttAdaptationService(ref.read(databaseProvider));
     _scrollController = ScrollController();
     WidgetsBinding.instance.addObserver(this);
@@ -296,6 +308,8 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
 
     // Reset to beginning
     WidgetsBinding.instance.addPostFrameCallback((_) {
+      previous?._giveWay();
+      if (!mounted) return;
       ref.read(currentLineIndexProvider.notifier).state = 0;
       ref.read(rehearsalStateProvider.notifier).state = RehearsalState.ready;
       unawaited(_initAudio());
@@ -315,6 +329,19 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
     });
   }
 
+  /// Another rehearsal has opened. Go quiet before it starts.
+  void _giveWay() {
+    if (mounted) {
+      _invalidateLineSession();
+      // The position is shared too, and is about to go back to the top.
+      _progressSub?.close();
+      _progressSaveTimer?.cancel();
+      unawaited(_persistProgress(_lastLineIndex));
+      _persistKey = null;
+    }
+    _stopAudio('anotherRehearsal');
+  }
+
   static bool _sweptOldCaptures = false;
 
   Future<void> _sweepOldCaptures() async {
@@ -331,6 +358,48 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
   final _mediaControl = MediaControlService.instance;
 
   Future<void> _initAudio() async {
+    try {
+      await _setUpAudio();
+    } catch (e, stack) {
+      // The scene still has to start: Play waits for this to be over.
+      _dlog.logError(LogCategory.rehearsal, 'Setting up failed', e, stack);
+    }
+    if (!_isOnTop) return;
+    _preparingVoices.value = null;
+
+    // Begin watching the position so subsequent advances are autosaved. Started
+    // *after* the resume read above so the initial reset-to-0 can't clobber a
+    // saved checkpoint.
+    _startProgressAutosave();
+
+    // Auto-start playback immediately — don't wait for STT. This is also what
+    // a tap on Play has been waiting for.
+    _readyToPlay = true;
+    if (_autoPlay) {
+      _processCurrentLine();
+    }
+
+    // Let the actor know we picked up where they left off (with an escape hatch).
+    if (_pendingResumeLine != null) {
+      _showResumeSnackBar(_pendingResumeLine!);
+      _pendingResumeLine = null;
+    }
+
+    // Defer STT init to background — it's only needed when it's the user's
+    // turn to speak, not for TTS playback of other characters' lines.
+    // Skip entirely in readthrough mode (no character, no STT needed).
+    if (ref.read(rehearsalModeProvider) != RehearsalMode.readthrough) {
+      _startSpeechRecognition();
+    }
+  }
+
+  void _onVoiceFinished() {
+    if (_autoPlay && mounted) {
+      _onOtherLineFinished();
+    }
+  }
+
+  Future<void> _setUpAudio() async {
     _dlog.log(LogCategory.rehearsal, 'Rehearsal starting');
     _dlog.startMemoryMonitoring();
 
@@ -344,13 +413,34 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
     // Keep screen on during rehearsal
     WakelockPlus.enable();
 
+    // Before anything that takes time or can fail: a line whose end nobody
+    // hears leaves the scene on "Playing" for good.
+    _tts.setCompletionHandler(_onVoiceFinished);
+    // Pipelining anchor: the moment a line's audio starts playing, queue
+    // synthesis for the upcoming lines so it overlaps the playback.
+    _tts.onPlaybackStarted = _prefetchUpcomingOtherLines;
+
+    // A phone call / Siri / unplugged headphones kills the audio engine and
+    // (on the playback path) never delivers a completion — the state machine
+    // used to strand on "Playing" forever. Pause cleanly instead; the actor
+    // resumes with the Pause/Resume button.
+    _stt.onAudioInterruption = (began, shouldResume) {
+      if (!mounted || !began) return;
+      _pauseForInterruption('Audio was interrupted');
+    };
+    _stt.onAudioRouteLost = () {
+      if (!mounted) return;
+      _pauseForInterruption('Headphones disconnected');
+    };
+    _stt.onRecordingLost = _onRecordingLost;
+
     // Show AirPods/Action Button hint for the first 5 sessions
     final prefs = await SharedPreferences.getInstance();
     // Guard after every await: backing out of the screen during init would
     // otherwise use ref/setState after unmount (crash) and re-activate media
     // controls AFTER dispose() deactivated them, leaving lock-screen controls
     // hijacked app-wide. Same bug class as the fixed _persistProgress crash.
-    if (!mounted) return;
+    if (!_isOnTop) return;
     // Android has no media-button support yet, so nothing to hint at there.
     final hintCount = prefs.getInt('jumpback_hint_shown') ?? 0;
     if (Platform.isIOS && hintCount < 5) {
@@ -374,7 +464,7 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
     } finally {
       slowVoices.cancel();
     }
-    if (!mounted) return;
+    if (!_isOnTop) return;
     _preparingVoices.value = null;
     _maybeWarnSystemVoiceFallback();
 
@@ -394,31 +484,9 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
 
     // Set system TTS locale and assign voices
     await _tts.setLocale(locale);
-    if (!mounted) return;
+    if (!_isOnTop) return;
     await _assignVoices(production, script, locale);
-    if (!mounted) return;
-
-    _tts.setCompletionHandler(() {
-      if (_autoPlay && mounted) {
-        _onOtherLineFinished();
-      }
-    });
-    // Pipelining anchor: the moment a line's audio starts playing, queue
-    // synthesis for the upcoming lines so it overlaps the playback.
-    _tts.onPlaybackStarted = _prefetchUpcomingOtherLines;
-
-    // A phone call / Siri / unplugged headphones kills the audio engine and
-    // (on the playback path) never delivers a completion — the state machine
-    // used to strand on "Playing" forever. Pause cleanly instead; the actor
-    // resumes with the Pause/Resume button.
-    _stt.onAudioInterruption = (began, shouldResume) {
-      if (!mounted || !began) return;
-      _pauseForInterruption('Audio was interrupted');
-    };
-    _stt.onAudioRouteLost = () {
-      if (!mounted) return;
-      _pauseForInterruption('Headphones disconnected');
-    };
+    if (!_isOnTop) return;
 
     if (Platform.isAndroid) {
       // The events only arrive while the app holds audio focus.
@@ -431,7 +499,7 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
           if (mounted) _pauseForInterruption('Headphones disconnected');
         },
       );
-      if (!mounted) {
+      if (!_isOnTop) {
         unawaited(interruptions.cancel());
         return;
       }
@@ -453,10 +521,12 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
         myCharacter,
         dialogueLines.length,
       );
-      if (!mounted) return;
+      if (!_isOnTop) return;
     }
 
-    if (resumeIdx != null) {
+    if (ref.read(currentLineIndexProvider) != 0) {
+      // The actor has already moved on while the voices were loading.
+    } else if (resumeIdx != null) {
       ref.read(currentLineIndexProvider.notifier).state = resumeIdx;
       _scrollToCurrentLine();
       _pendingResumeLine = resumeIdx;
@@ -474,29 +544,6 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
         ref.read(currentLineIndexProvider.notifier).state = startIdx;
         _scrollToCurrentLine();
       }
-    }
-
-    // Begin watching the position so subsequent advances are autosaved. Started
-    // *after* the resume read above so the initial reset-to-0 can't clobber a
-    // saved checkpoint.
-    _startProgressAutosave();
-
-    // Auto-start playback immediately — don't wait for STT
-    if (_autoPlay) {
-      _processCurrentLine();
-    }
-
-    // Let the actor know we picked up where they left off (with an escape hatch).
-    if (_pendingResumeLine != null) {
-      _showResumeSnackBar(_pendingResumeLine!);
-      _pendingResumeLine = null;
-    }
-
-    // Defer STT init to background — it's only needed when it's the user's
-    // turn to speak, not for TTS playback of other characters' lines.
-    // Skip entirely in readthrough mode (no character, no STT needed).
-    if (mode != RehearsalMode.readthrough) {
-      _startSpeechRecognition();
     }
   }
 
@@ -781,8 +828,19 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
   }
 
   /// The actor may be back from allowing the microphone in Settings.
+  ///
+  /// Coming back proves nothing by itself: the app is also paused and resumed
+  /// by the system's own permission question. Trying again on every resume
+  /// could therefore bring up the next question, and so on for ever.
   Future<void> _recheckMicrophone() async {
-    if (!_usesRecordOnlyCapture && _sttInitFailed) {
+    if (_usesRecordOnlyCapture) {
+      if (!_manualAdvance.value) return;
+      final allowed = await _stt.microphoneAllowed();
+      if (!mounted) return;
+      final sentToSettings = _sentToSettings;
+      _sentToSettings = false;
+      if (!(allowed ?? sentToSettings)) return;
+    } else if (_sttInitFailed) {
       final ok = await _stt.init(locale: _sttLocale);
       if (!mounted || !ok) return;
       _sttInitFailed = false;
@@ -790,7 +848,11 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
     if (_manualAdvance.value) _processCurrentLine(sameLine: true);
   }
 
+  /// The actor used Fix in Settings since the last attempt to listen.
+  bool _sentToSettings = false;
+
   Future<void> _openSystemSettings() async {
+    _sentToSettings = true;
     final messenger = ScaffoldMessenger.of(context);
     if (await _stt.openAppSettings()) return;
     messenger.showAutoToast(
@@ -815,8 +877,6 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
     _deferredProcess?.cancel();
     _preparingVoices.dispose();
     _persistProgress(_lastLineIndex);
-    WakelockPlus.disable(); // Allow screen to sleep again
-    _dlog.stopMemoryMonitoring();
     _dlog.log(LogCategory.rehearsal, 'Rehearsal ended');
     _cancelLineTimers();
     _toastTimer?.cancel();
@@ -842,12 +902,27 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
         _dlog.logError(LogCategory.rehearsal, 'Player close failed', e);
       }),
     );
-    // Clear the completion handler so the singleton TtsService doesn't retain
-    // this disposed State (and its ref) until the next rehearsal.
-    _tts.setCompletionHandler(() {});
-    _tts.onPlaybackStarted = null;
+    // The services outlive this screen: do not leave them holding on to it.
+    _tts.removeHandlers(
+      completion: _onVoiceFinished,
+      playbackStarted: _prefetchUpcomingOtherLines,
+    );
+    if (identical(_onTop, this)) {
+      _onTop = null;
+      _stopSharedServices();
+    }
+    // Note: the production-level recording subscription is owned by the
+    // home screen (set up when the production is opened) — do not tear
+    // it down here or castmates' new recordings stop arriving.
+    super.dispose();
+  }
+
+  void _stopSharedServices() {
+    WakelockPlus.disable(); // Allow screen to sleep again
+    _dlog.stopMemoryMonitoring();
     _stt.onAudioInterruption = null;
     _stt.onAudioRouteLost = null;
+    _stt.onRecordingLost = null;
     _tts.stop(reason: 'dispose');
     _stt.stop();
     if (Platform.isAndroid) {
@@ -861,10 +936,6 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
       LiveAsrService.instance.stopWhenIdle();
     }
     _mediaControl.deactivate();
-    // Note: the production-level recording subscription is owned by the
-    // home screen (set up when the production is opened) — do not tear
-    // it down here or castmates' new recordings stop arriving.
-    super.dispose();
   }
 
   /// Assign voices to all characters. Batches SharedPreferences reads
@@ -1820,6 +1891,8 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
   /// [sameLine] carries on with the line the actor is already on (after a
   /// pause or a prompt), so its attempts and any help they had still count.
   void _processCurrentLine({bool sameLine = false}) {
+    // Not lost: opening the screen ends by playing the line it is on.
+    if (!_readyToPlay || !_isOnTop) return;
     // A delayed autoplay request must not restart an already active attempt.
     if (!mounted || ref.read(rehearsalStateProvider) != RehearsalState.ready) {
       return;
@@ -2570,7 +2643,7 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
         return;
       }
       _micLevel.value = level;
-      if (level >= SttService.silenceThreshold) {
+      if (_stt.hearsVoice) {
         _heardVoice = true;
         _resetSilenceTimer(line, generation);
       }
@@ -2808,7 +2881,7 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
     if (ref.read(rehearsalStateProvider) != RehearsalState.listeningForMe) {
       return;
     }
-    if (_stt.inputLevel >= SttService.silenceThreshold) {
+    if (_stt.hearsVoice) {
       _quietStreak = 0;
       _matchConfirmTimer?.cancel();
       _matchConfirmTimer = Timer(const Duration(milliseconds: 300), () {
@@ -2923,7 +2996,7 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
       // But only up to the per-line ceiling: steady background noise sits
       // above the threshold too, and an unbounded re-arm loop left the
       // actor stranded with no fallback at all.
-      final noisy = _stt.inputLevel >= SttService.silenceThreshold;
+      final noisy = _stt.hearsVoice;
       final started = _listenStartedAt;
       final pastCeiling =
           started != null &&
@@ -3204,6 +3277,7 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
   /// route loss). Mirrors _togglePause's pause branch, plus tells the actor
   /// why — a rehearsal that just stops with no explanation reads as a hang.
   void _pauseForInterruption(String reason) {
+    if (!_isOnTop) return;
     final state = ref.read(rehearsalStateProvider);
     if (state != RehearsalState.playingOther &&
         state != RehearsalState.listeningForMe &&
@@ -3239,8 +3313,12 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
 
   // ── Remote media control handlers (AirPods / lock screen) ──
 
+  /// The scene must not run on behind the question about takes, or once the
+  /// actor has decided to leave.
+  bool get _ignoresRemote => !mounted || _saveDialogOpen || _leaving;
+
   void _handleRemoteJumpBack() {
-    if (!mounted || _jumpBackInProgress) return;
+    if (_ignoresRemote || _jumpBackInProgress) return;
     _jumpBackInProgress = true;
     // Release the lock after a short delay so rapid taps are coalesced
     Future.delayed(const Duration(milliseconds: 500), () {
@@ -3306,7 +3384,7 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
   }
 
   void _handleRemoteSkip() {
-    if (!mounted) return;
+    if (_ignoresRemote) return;
     final script = ref.read(currentScriptProvider);
     final scene = ref.read(selectedSceneProvider);
     final mc = ref.read(rehearsalCharacterProvider);
@@ -3316,7 +3394,7 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
   }
 
   void _handleRemotePlayPause() {
-    if (!mounted || _saveDialogOpen) return;
+    if (_ignoresRemote) return;
     _togglePause();
   }
 
@@ -3412,7 +3490,7 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
         return;
       }
       _micLevel.value = level;
-      if (level >= SttService.silenceThreshold) {
+      if (_stt.hearsVoice) {
         _heardVoice = true;
         _resetSilenceTimer(line, generation);
       }
@@ -3515,9 +3593,19 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
     // Never silent: the actor isn't being recorded — say so instead of
     // carrying on as if they are. Matching still works.
     _capture = null;
-    _notice.value = const RehearsalNotice(
-      "This line isn't being recorded. Rehearsal still follows your words.",
-    );
+    _notice.value = _notRecordedNotice;
+  }
+
+  static const _notRecordedNotice = RehearsalNotice(
+    "This line isn't being recorded. Rehearsal still follows your words.",
+  );
+
+  /// The phone dropped the open recording. Listening has carried on, so the
+  /// actor can finish the line; only its take is lost.
+  void _onRecordingLost() {
+    if (!mounted || _capture == null) return;
+    _capture = null;
+    _notice.value = _notRecordedNotice;
   }
 
   _OpenCapture _openCapture(ScriptLine line, Directory directory) =>
@@ -3563,10 +3651,15 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
     unawaited(_stt.discardRecording());
   }
 
-  /// End the capture and keep what the actor said, if they said anything.
-  /// [matched] is whether it matched the script.
+  /// End the capture and keep what the actor said. [matched] is whether it
+  /// matched the script.
   void _closeCapture({required bool matched}) {
-    if (!_heardVoice && _recognizedText.value.isEmpty) {
+    // Only where the system recognizer listened along and heard nothing
+    // either. A low level alone may be a quiet speaker: that take is kept,
+    // and offered as one that could not be checked.
+    if (!_usesRecordOnlyCapture &&
+        !_heardVoice &&
+        _recognizedText.value.isEmpty) {
       _abandonCapture();
       return;
     }
@@ -3576,6 +3669,7 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
     finalizing = _keepCapture(
       capture,
       matched: matched,
+      voiceHeard: _heardVoice || _recognizedText.value.isNotEmpty,
     ).whenComplete(() => _finalizing.remove(finalizing));
     _finalizing.add(finalizing);
   }
@@ -3583,6 +3677,7 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
   Future<void> _keepCapture(
     _OpenCapture capture, {
     required bool matched,
+    required bool voiceHeard,
   }) async {
     final result = await _stt.stopRecording();
     final path = result?['path'] as String?;
@@ -3603,6 +3698,7 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
       durationMs: durationMs,
       matched: matched,
       sequence: capture.sequence,
+      voiceHeard: voiceHeard,
     );
     if (!mounted) {
       await take.deleteFile(); // the actor left without keeping any
@@ -3773,6 +3869,7 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
   Future<void> _leave() async {
     if (_leaving) return;
     _leaving = true;
+    var staying = true;
     try {
       final wasComplete = _sceneIsComplete;
       _invalidateLineSession();
@@ -3784,9 +3881,10 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
       if (!mounted) return;
       final decided = await _offerToSaveTakes(leaving: true);
       if (!mounted || !decided) return;
+      staying = false; // still on screen while it slides away
       context.pop();
     } finally {
-      _leaving = false;
+      if (staying) _leaving = false;
     }
   }
 
