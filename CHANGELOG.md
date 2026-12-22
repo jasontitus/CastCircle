@@ -29,6 +29,21 @@ Apply migration `20261222120000` before shipping; see `docs/RELEASING.md`.
   Keep old after a re-record.
 - Everything saved after signing in belongs to that account. Deleted takes stay
   deleted, including when deleted offline.
+- The cast hears the take you chose. Keeping the old take, or deleting a new
+  one, now also counts when the app closes or the connection drops during the
+  upload.
+- A take recorded on a phone whose clock is wrong is sent, or you are told why
+  not. Before, it was marked as shared while nobody else got it.
+- On a shared device, script edits that a castmate made are no longer sent to
+  the cast as the organizer's. The organizer is asked first.
+- Importing a very different script over a long one no longer freezes the app.
+- An edit made in the web editor no longer removes the links to the PDF pages
+  and the scan warnings in the app.
+- An import or edit that could not be stored is no longer half there: a failed
+  import brings the old script back, and an unsaved edit is still there after
+  opening another production.
+- Uploading no longer gets stuck when the phone's storage is full.
+- Script text no longer ends up in the support log when saving fails.
 
 ### Rehearsal
 - Rehearsal works without a microphone or speech recognition.
@@ -39,6 +54,20 @@ Apply migration `20261222120000` before shipping; see `docs/RELEASING.md`.
   pause the scene.
 - The next voice is prepared while a castmate's recording plays, and prepared
   audio is no longer thrown away on iPhone.
+- The app says so when it cannot hear you: when the iPhone's microphone is
+  refused, and when speech recognition keeps failing. Before, every line waited
+  in vain. Allow the microphone in Settings and listening comes back.
+- iPhone: connecting other headphones in the middle of a line no longer stops
+  the listening, and a phone call no longer skips a line.
+- The computer voice no longer starts just after Pause or Next.
+- Android: starting a rehearsal right after closing another no longer leaves the
+  new one deaf, and the memory of the voice model is really given back.
+- Studio: a phone call ends the recording, saves what was said and tells you.
+  Before, the red dot kept running while nothing was recorded.
+- Studio: tapping Record or Next while a take is still loading works, and the
+  Stop button no longer goes missing.
+- A take that could not be written is reported instead of silently missing, and
+  large leftover files on iPhone are removed.
 
 ### Productions, cast and accounts
 - Invites survive signing in, signing up and confirming the email.
@@ -46,6 +75,15 @@ Apply migration `20261222120000` before shipping; see `docs/RELEASING.md`.
   shared with a cast.
 - Password reset, account deletion, confirmation before signing out or removing
   someone who has joined.
+- Directors whose production was made with the old web editor can read their
+  script again. They may now see productions in the app that were missing from
+  their list until now.
+- A production that is already gone from the server can be removed from the
+  device.
+- Deleting a production is fast, also with thousands of recordings.
+- The server checks more strictly what an app or web page may write, and two
+  productions that are saved at the same moment cannot affect each other.
+- Deleting your account always removes your own recordings.
 - One line editor on phone and tablet, with Undo for deleting, splitting,
   merging and renaming. Import can be cancelled and is not discarded by
   accident.
@@ -60,7 +98,8 @@ Apply migration `20261222120000` before shipping; see `docs/RELEASING.md`.
   still have to be run by hand.
 - Both ship scripts, and the fastlane lanes that call them, run the same tests
   first. They insist on Flutter 3.44.9, as CI does, and upload exactly the
-  Android bundle that was verified.
+  Android bundle that was verified. They also notice files that change, or
+  another branch, while the tests run.
 - The first iPhone build no longer leaves a changed file behind that stopped the
   next release step. Play release notes no longer stop the Android release, and
   neither does the icon check after an update of the project folder.
