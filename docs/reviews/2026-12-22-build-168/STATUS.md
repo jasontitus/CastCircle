@@ -7,6 +7,23 @@
 Nothing here has run on a phone or against the live server yet. The device
 checks are at the end.
 
+## Do not ship a build or deploy the web editor yet
+
+A second review of these fixes found more defects, which are being fixed now.
+The main ones:
+
+- Web editor: text typed into a line is lost when you click another row's button
+  before pressing Enter, and autosave then stops. Re-importing a script detaches
+  its recordings.
+- Removing more than 50 recorded lines at once can never be confirmed.
+- A take deleted while its upload is finishing can stay with the cast. On a
+  shared device, one person's unsent takes can be uploaded as the next person's.
+- Script edits made after the session has expired can be lost.
+- Rehearsal: tapping Play while voices reload can leave the scene stuck.
+- Android: refusing the microphone can repeat the permission request, and a
+  quiet speaker's take can be dropped.
+- Cast members who left cannot be removed from the organizer's list.
+
 ## Reliability
 
 | Finding | Result |
