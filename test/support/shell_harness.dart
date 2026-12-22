@@ -375,10 +375,21 @@ class ShellApp {
       .map((match) => match.matchedLocation)
       .join(' > ');
 
+  /// Expect the open pages to become [expected]. Getting there can take real
+  /// database work, so a fixed number of frames is not enough on a busy
+  /// machine.
+  Future<void> expectStack(Object expected) async {
+    final matcher = wrapMatcher(expected);
+    for (var i = 0; i < 60 && !matcher.matches(stack, {}); i++) {
+      await settle();
+    }
+    expect(stack, matcher);
+  }
+
   Future<void> settle([int frames = 8]) async {
     for (var i = 0; i < frames; i++) {
       await tester.runAsync(
-        () => Future<void>.delayed(const Duration(milliseconds: 1)),
+        () => Future<void>.delayed(const Duration(milliseconds: 10)),
       );
       await tester.pump(const Duration(milliseconds: 150));
     }

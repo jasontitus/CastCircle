@@ -374,7 +374,7 @@ void main() {
       final app = await open(tester, organizerId: 'local', id: 'p1');
       expect(find.text('Share with a cast'), findsNothing);
       await app.tap(find.text('Sign in to share'));
-      expect(app.stack, '/auth');
+      await app.expectStack('/auth');
       await app.close();
     });
 

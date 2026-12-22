@@ -55,7 +55,7 @@ void main() {
       expect(find.text('Sign Out'), findsNothing);
       expect(find.text('Delete account'), findsNothing);
       await app.tap(find.text('Sign in or create an account'));
-      expect(app.stack, '/auth');
+      await app.expectStack('/auth');
       await app.close();
     });
 
@@ -67,12 +67,12 @@ void main() {
       await app.tap(find.text('Sign Out'));
       await app.tap(find.text('Cancel'));
       expect(SupabaseService.instance.isSignedIn, isTrue);
-      expect(app.stack, '/ > /settings');
+      await app.expectStack('/ > /settings');
 
       await app.tap(find.text('Sign Out'));
       await app.tap(find.widgetWithText(FilledButton, 'Sign Out'));
       expect(SupabaseService.instance.isSignedIn, isFalse);
-      expect(app.stack, '/auth');
+      await app.expectStack('/auth');
       await app.close();
     });
 
@@ -84,7 +84,7 @@ void main() {
       backend.onAuth = (path, _) => throw http.ClientException('no route');
       await app.tap(find.text('Sign Out'));
       await app.tap(find.widgetWithText(FilledButton, 'Sign Out'));
-      expect(app.stack, '/auth');
+      await app.expectStack('/auth');
       expect(find.textContaining('server couldn\'t be reached'), findsOne);
       expect(find.textContaining('no route'), findsNothing);
       await app.close();
@@ -171,7 +171,7 @@ void main() {
       await backend.signIn(tester);
       final app = await open(tester);
       await _tap(app, find.text('Delete account'));
-      expect(app.stack, '/ > /settings > /delete-account');
+      await app.expectStack('/ > /settings > /delete-account');
       expect(find.textContaining('jason@tiltastech.com'), findsOneWidget);
       expect(find.text('Delete my account'), findsNothing);
       expect(SupabaseService.instance.isSignedIn, isTrue);
@@ -208,7 +208,7 @@ void main() {
 
       finish.complete();
       await app.settle();
-      expect(app.stack, '/auth');
+      await app.expectStack('/auth');
       expect(SupabaseService.instance.isSignedIn, isFalse);
       expect(app.container.read(authGatePassedProvider), isFalse);
       final left = await tester.runAsync(

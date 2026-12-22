@@ -68,7 +68,7 @@ void main() {
     app.router.go('/');
     app.router.push('/join');
     await app.settle(20);
-    expect(app.stack, '/ > /join');
+    await app.expectStack('/ > /join');
     await app.close();
   });
 
@@ -83,7 +83,7 @@ void main() {
     await app.settle();
     await app.tap(find.text('Joined'));
     // Importing is the director's job.
-    expect(app.stack, '/ > /production');
+    await app.expectStack('/ > /production');
     expect(find.textContaining('hasn\'t added the script'), findsOneWidget);
     await app.close();
     await backend.signOut(tester);
@@ -138,7 +138,7 @@ void main() {
     await app.settle();
     expect(app.errors, isEmpty);
     expect(tester.takeException(), isNull);
-    expect(app.stack, '/');
+    await app.expectStack('/');
     await app.close();
   });
 }

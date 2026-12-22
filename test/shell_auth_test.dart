@@ -31,7 +31,7 @@ void main() {
 
   Future<ShellApp> openWithEmail(WidgetTester tester) async {
     final app = await pumpShell(tester, passedAuthGate: false);
-    expect(app.stack, '/auth');
+    await app.expectStack('/auth');
     await tester.enterText(
       find.widgetWithText(TextField, 'Email'),
       FakeBackend.email,
@@ -131,13 +131,13 @@ void main() {
       'a long password',
     );
     await app.tap(find.widgetWithText(FilledButton, 'Create Account'));
-    expect(app.stack, '/auth');
+    await app.expectStack('/auth');
     expect(app.container.read(pendingJoinProvider)?.code, 'ABC234');
 
     await app.tap(find.text('I confirmed — sign in'));
     await app.tap(find.widgetWithText(FilledButton, 'Sign In'));
     await app.settle();
-    expect(app.stack, '/join');
+    await app.expectStack('/join');
     expect(find.text('ABC234'), findsOneWidget);
     await app.close();
     await backend.signOut(tester);

@@ -48,11 +48,11 @@ void main() {
         final app = await _openHub(tester, size: size);
         if (size == phone) await app.tap(find.byIcon(Icons.menu));
         await app.tap(find.text('Edit Script'));
-        expect(app.stack, '/ > /production > /editor');
+        await app.expectStack('/ > /production > /editor');
 
         app.router.pop();
         await app.settle();
-        expect(app.stack, '/ > /production');
+        await app.expectStack('/ > /production');
         expect(app.errors, isEmpty);
         await app.close();
       });
@@ -68,7 +68,7 @@ void main() {
       app.router.go('/production');
       await app.settle();
       await app.tap(find.text('Manage Cast'));
-      expect(app.stack, '/production > /cast');
+      await app.expectStack('/production > /cast');
       expect(app.errors, isEmpty);
       await app.close();
     });
@@ -81,14 +81,14 @@ void main() {
       final app = await pumpShell(tester);
       app.router.go('/join');
       await app.settle();
-      expect(app.stack, '/join');
+      await app.expectStack('/join');
       if (system) {
         await tester.binding.handlePopRoute();
         await app.settle();
       } else {
         await app.tap(find.byTooltip('Back'));
       }
-      expect(app.stack, '/');
+      await app.expectStack('/');
       expect(app.errors, isEmpty);
       await app.close();
     }
@@ -98,12 +98,12 @@ void main() {
     testWidgets('asks who you are playing first', (tester) async {
       final app = await _openHub(tester, character: null);
       await app.tap(find.text('ACT III, Scene 1'));
-      expect(app.stack, '/ > /production');
+      await app.expectStack('/ > /production');
       expect(find.text('Who are you playing?'), findsOneWidget);
 
       await app.tap(find.widgetWithText(ListTile, 'HAMLET'));
       expect(app.container.read(rehearsalCharacterProvider), 'HAMLET');
-      expect(app.stack, '/ > /production > /rehearsal');
+      await app.expectStack('/ > /production > /rehearsal');
       await app.close();
     });
 
@@ -116,7 +116,7 @@ void main() {
         RehearsalMode.readthrough,
       );
       expect(app.container.read(rehearsalCharacterProvider), isNull);
-      expect(app.stack, '/ > /production > /rehearsal');
+      await app.expectStack('/ > /production > /rehearsal');
       await app.close();
     });
 
@@ -126,7 +126,7 @@ void main() {
       await tester.tapAt(const Offset(10, 40));
       await app.settle();
       expect(find.text('Who are you playing?'), findsNothing);
-      expect(app.stack, '/ > /production');
+      await app.expectStack('/ > /production');
       await app.close();
     });
 
@@ -136,7 +136,7 @@ void main() {
           RehearsalMode.readthrough;
       await app.settle();
       await app.tap(find.text('ACT III, Scene 1'));
-      expect(app.stack, '/ > /production > /rehearsal');
+      await app.expectStack('/ > /production > /rehearsal');
       await app.close();
     });
   });

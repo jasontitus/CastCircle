@@ -90,7 +90,7 @@ void main() {
     expect(find.text('ABC234'), findsOneWidget);
 
     await app.tap(find.text('Create account or sign in'));
-    expect(app.stack, '/auth');
+    await app.expectStack('/auth');
     expect(_pending(app)?.code, 'ABC234');
     expect(_pending(app)?.characterName, 'OPHELIA');
     expect(find.text('You\'re invited to play OPHELIA'), findsOneWidget);
@@ -101,7 +101,7 @@ void main() {
     await app.tap(find.widgetWithText(FilledButton, 'Create Account'));
     await app.settle();
     expect(backend.calls, contains('auth/signup'));
-    expect(app.stack, endsWith('/join'));
+    await app.expectStack(endsWith('/join'));
     expect(find.text('Hamlet at the Park'), findsOneWidget);
     expect(_pending(app), isNull);
     await app.close();
@@ -115,7 +115,7 @@ void main() {
     await app.settle();
     await _enter(app, 'Join code', 'abc234');
     await app.tap(find.text('Create account or sign in'));
-    expect(app.stack, '/auth');
+    await app.expectStack('/auth');
     expect(find.textContaining('ABC234'), findsOneWidget);
 
     await app.tap(find.textContaining('Already have an account'));
@@ -123,7 +123,7 @@ void main() {
     await _enter(app, 'Password', 'a long password');
     await app.tap(find.widgetWithText(FilledButton, 'Sign In'));
     await app.settle();
-    expect(app.stack, endsWith('/join'));
+    await app.expectStack(endsWith('/join'));
     expect(find.text('Hamlet at the Park'), findsOneWidget);
     await app.close();
     await backend.signOut(tester);
@@ -195,7 +195,7 @@ void main() {
     await app.tap(find.widgetWithText(FilledButton, 'Join Production'));
     await app.settle();
     expect(backend.calls, contains('rpc/join_production'));
-    expect(app.stack, '/ > /production');
+    await app.expectStack('/ > /production');
     await app.close();
     await backend.signOut(tester);
   });
@@ -209,7 +209,7 @@ void main() {
     await app.tap(find.widgetWithText(FilledButton, 'Join Production'));
     await app.settle();
     expect(_myParts(app), unorderedEquals(['HAMLET', 'OPHELIA']));
-    expect(app.stack, '/ > /production');
+    await app.expectStack('/ > /production');
     await app.close();
     await backend.signOut(tester);
   });
@@ -232,7 +232,7 @@ void main() {
     await app.tap(find.widgetWithText(CheckboxListTile, 'OPHELIA'));
     await app.tap(find.widgetWithText(FilledButton, 'Join Production'));
     await app.settle();
-    expect(app.stack, '/ > /production');
+    await app.expectStack('/ > /production');
     expect(_myParts(app), ['HAMLET']);
     expect(find.textContaining('OPHELIA couldn\'t be added'), findsOneWidget);
     expect(find.textContaining('duplicate key'), findsNothing);
@@ -259,7 +259,7 @@ void main() {
     expect(find.textContaining('hasn\'t added the script'), findsOneWidget);
 
     await app.tap(find.byIcon(Icons.close).first);
-    expect(app.stack, '/');
+    await app.expectStack('/');
     await app.close();
     await backend.signOut(tester);
   });
@@ -274,7 +274,7 @@ void main() {
     await _enter(app, 'Your name', 'Sam');
     await app.tap(find.widgetWithText(FilledButton, 'Join Production'));
     await app.settle();
-    expect(app.stack, '/ > /production');
+    await app.expectStack('/ > /production');
     expect(find.text('Couldn\'t load the script'), findsOneWidget);
     expect(find.textContaining('hasn\'t added the script'), findsNothing);
     await app.close();
