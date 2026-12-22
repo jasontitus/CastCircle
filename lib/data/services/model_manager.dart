@@ -339,21 +339,42 @@ class ModelManager {
     }
   }
 
-  /// Download and extract Kokoro TTS model archive.
+  Future<void>? _kokoroDownload;
+  final _kokoroProgress = <void Function(String file, double progress)>[];
+
+  bool get isDownloadingKokoro => _kokoroDownload != null;
+
+  /// Download and extract Kokoro TTS model archive. A second caller joins the
+  /// download that is running.
   Future<void> downloadKokoro({
     void Function(String file, double progress)? onProgress,
-  }) async {
+  }) {
+    if (onProgress != null) _kokoroProgress.add(onProgress);
+    return _kokoroDownload ??=
+        _downloadKokoro((file, progress) {
+          for (final report in [..._kokoroProgress]) {
+            report(file, progress);
+          }
+        }).whenComplete(() {
+          _kokoroDownload = null;
+          _kokoroProgress.clear();
+        });
+  }
+
+  Future<void> _downloadKokoro(
+    void Function(String file, double progress) onProgress,
+  ) async {
     if (await isKokoroReady()) {
       await _reclaimLegacyKokoro();
-      onProgress?.call('kokoro', 1.0);
+      onProgress('kokoro', 1.0);
       return;
     }
     final dir = await modelsDir;
-    onProgress?.call('$_kokoroModelName.tar.bz2', 0);
+    onProgress('$_kokoroModelName.tar.bz2', 0);
     await _downloadAndExtractArchive(
       _kokoroArchiveUrl,
       dir,
-      (progress) => onProgress?.call('$_kokoroModelName.tar.bz2', progress),
+      (progress) => onProgress('$_kokoroModelName.tar.bz2', progress),
       expectedSha256: _kokoroArchiveSha256,
     );
     await _reclaimLegacyKokoro();

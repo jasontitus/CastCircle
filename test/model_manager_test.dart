@@ -1,6 +1,8 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:castcircle/data/services/model_manager.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 
@@ -156,4 +158,71 @@ void main() {
       expect(await leasedStaging.exists(), isFalse);
     },
   );
+
+  test('a second download request joins the one that is running', () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(
+          const MethodChannel('plugins.flutter.io/path_provider'),
+          (_) async => temp.path,
+        );
+    await pack.delete(recursive: true);
+    final network = _Network();
+    await HttpOverrides.runWithHttpOverrides(() async {
+      final seen = <String>[];
+      final first = manager.downloadKokoro(onProgress: (_, _) => seen.add('1'));
+      final second = manager.downloadKokoro(
+        onProgress: (_, _) => seen.add('2'),
+      );
+      expect(manager.isDownloadingKokoro, isTrue);
+      final results = Future.wait([
+        expectLater(first, throwsA(isA<SocketException>())),
+        expectLater(second, throwsA(isA<SocketException>())),
+      ]);
+      await network.asked.future;
+      expect(seen, containsAll(['1', '2']));
+      network.answer.completeError(const SocketException('gone'));
+      await results;
+      expect(network.requests, 1);
+
+      // A failed one can be tried again.
+      expect(manager.isDownloadingKokoro, isFalse);
+      await expectLater(
+        manager.downloadKokoro(),
+        throwsA(isA<SocketException>()),
+      );
+      expect(network.requests, 2);
+    }, network);
+  });
+}
+
+/// Counts requests and fails them when the test says so.
+class _Network extends HttpOverrides {
+  int requests = 0;
+  final asked = Completer<void>();
+  final answer = Completer<HttpClientRequest>();
+
+  @override
+  HttpClient createHttpClient(SecurityContext? context) => _Client(this);
+}
+
+class _Client implements HttpClient {
+  _Client(this._network);
+  final _Network _network;
+
+  @override
+  bool autoUncompress = true;
+
+  @override
+  Future<HttpClientRequest> getUrl(Uri url) {
+    _network.requests++;
+    if (!_network.asked.isCompleted) _network.asked.complete();
+    return _network.answer.future;
+  }
+
+  @override
+  void close({bool force = false}) {}
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }

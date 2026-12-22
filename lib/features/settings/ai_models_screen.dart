@@ -39,7 +39,11 @@ class _AiModelsScreenState extends State<AiModelsScreen> {
       _service.refreshDownloadedStatus();
     }
     _tts.kokoroLoadedListenable.addListener(_onTtsStateChanged);
-    if (Platform.isAndroid) _checkOnnxStatus();
+    if (Platform.isAndroid) {
+      _checkOnnxStatus();
+      // Still running from an earlier visit: show it.
+      if (ModelManager.instance.isDownloadingKokoro) _downloadOnnxKokoro();
+    }
   }
 
   @override
