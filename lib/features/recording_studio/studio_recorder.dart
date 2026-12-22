@@ -1,8 +1,14 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:audio_session/audio_session.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:just_audio/just_audio.dart';
 import 'package:record/record.dart';
 
 import '../../core/constants.dart';
+import '../../data/services/debug_log_service.dart';
 
 /// The part of the microphone recorder the studio needs.
 ///
@@ -19,7 +25,11 @@ abstract class StudioRecorder {
   Future<String?> stop();
 
   /// The recorder stopped taking sound by itself, for example for a phone
-  /// call. It does not start again. [stop] also ends up here.
+  /// call. It does not start again. [stop] also ends up here, and one call may
+  /// be reported more than once.
+  ///
+  /// An error means that the microphone failed. Android answers [start] first
+  /// and only then says that it could not open it.
   Stream<void> get interruptions;
 
   Future<void> dispose();
@@ -45,11 +55,55 @@ class _PluginStudioRecorder implements StudioRecorder {
   Future<String?> stop() => _recorder.stop();
 
   @override
-  Stream<void> get interruptions =>
-      _recorder.onStateChanged().where((state) => state != RecordState.record);
+  Stream<void> get interruptions => recorderInterruptions(
+    _recorder.onStateChanged(),
+    // Only on iOS: on Android the recorder reports these itself, and taking
+    // the sound from our own player would count as an interruption.
+    Platform.isIOS
+        ? Stream.fromFuture(
+            AudioSession.instance,
+          ).asyncExpand((session) => session.interruptionEventStream)
+        : const Stream.empty(),
+  );
 
   @override
   Future<void> dispose() => _recorder.dispose();
+}
+
+/// What the recorder says about itself, together with what the [system] says.
+/// On iOS a phone call has usually stopped the recorder before the plugin
+/// looks, and then the plugin says nothing.
+@visibleForTesting
+Stream<void> recorderInterruptions(
+  Stream<RecordState> recorder,
+  Stream<AudioInterruptionEvent> system,
+) {
+  final subscriptions = <StreamSubscription<void>>[];
+  late final StreamController<void> merged;
+  merged = StreamController<void>(
+    onListen: () => subscriptions.addAll([
+      recorder.listen((state) {
+        if (state != RecordState.record) merged.add(null);
+      }, onError: merged.addError),
+      system.listen(
+        (event) {
+          if (event.begin) merged.add(null);
+        },
+        // The recorder itself is fine, so this must not end a take.
+        onError: (Object e) => DebugLogService.instance.logError(
+          LogCategory.error,
+          'Studio: interruptions unavailable',
+          e,
+        ),
+      ),
+    ]),
+    onCancel: () async {
+      for (final subscription in subscriptions) {
+        await subscription.cancel();
+      }
+    },
+  );
+  return merged.stream;
 }
 
 /// Creates one recorder per studio visit.

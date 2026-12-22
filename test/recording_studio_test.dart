@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:audio_session/audio_session.dart';
 import 'package:castcircle/data/models/script_models.dart';
 import 'package:castcircle/data/services/recording_paths.dart';
 import 'package:castcircle/data/services/sync_queue.dart';
@@ -11,6 +12,7 @@ import 'package:castcircle/providers/production_providers.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
+import 'package:record/record.dart';
 
 import 'support/app_harness.dart';
 import 'support/recording_fakes.dart';
@@ -250,6 +252,67 @@ void main() {
     await app.close();
   });
 
+  testWidgets('one interruption reported twice ends one take', (t) async {
+    final app = await openStudio(t);
+    await tapTip(app, 'Record');
+    recorder.interrupt();
+    recorder.interrupt();
+    await waitFor(app, find.textContaining('Recording was interrupted'));
+    recorder.interrupt();
+    await app.settle();
+    expect(takes(app).keys, ['a']);
+    expect(filesIn(app), hasLength(1));
+    expect(find.byTooltip('Record again'), findsOneWidget);
+    await app.close();
+  });
+
+  for (final early in [true, false]) {
+    testWidgets('a microphone that cannot be opened ends the take '
+        '${early ? 'before' : 'after'} the recorder says it runs', (t) async {
+      final app = await openStudio(t, recorded: ['a'], openOn: 'a');
+      final before = filesIn(app);
+      recorder.failWhileStarting = early;
+      await tapTip(app, 'Record again');
+      if (!early) recorder.fail();
+      await waitFor(app, find.textContaining('no other app is using'));
+      expect(find.textContaining('saved'), findsNothing);
+      expect(find.byTooltip('Stop recording'), findsNothing);
+      expect(find.text('Keep old'), findsNothing);
+      expect(takes(app)['a']!.id, isNotEmpty);
+      expect(filesIn(app), before);
+
+      // And the next try works.
+      recorder.failWhileStarting = false;
+      await tapTip(app, 'Record again');
+      expect(find.byTooltip('Stop recording'), findsOneWidget);
+      await app.close();
+    });
+  }
+
+  test('a phone call the recorder does not mention is still noticed', () async {
+    final states = StreamController<RecordState>();
+    final system = StreamController<AudioInterruptionEvent>();
+    var ended = 0;
+    final errors = <Object>[];
+    final subscription = recorderInterruptions(
+      states.stream,
+      system.stream,
+    ).listen((_) => ended++, onError: errors.add);
+    states.add(RecordState.record);
+    system.add(AudioInterruptionEvent(true, AudioInterruptionType.unknown));
+    system.add(AudioInterruptionEvent(false, AudioInterruptionType.pause));
+    await pumpEventQueue();
+    expect(ended, 1);
+    states.add(RecordState.pause);
+    states.addError('microphone is busy');
+    system.addError('no audio session');
+    await pumpEventQueue();
+    expect(ended, 2);
+    expect(errors, ['microphone is busy']);
+    await subscription.cancel();
+    expect(states.hasListener || system.hasListener, isFalse);
+  });
+
   testWidgets('recording overtakes a take that is still loading', (t) async {
     final app = await openStudio(t, recorded: ['a'], openOn: 'a');
     player.loading = const Duration(milliseconds: 300);
@@ -265,6 +328,52 @@ void main() {
     await app.close();
   });
 
+  testWidgets('recording after a take was heard to its end', (t) async {
+    final app = await openStudio(t, recorded: ['a'], openOn: 'a');
+    await tapTip(app, 'Play recording');
+    player.finish();
+    await app.settle();
+    await tapTip(app, 'Record again');
+    expect(player.playing, isFalse);
+    // A late word from the player must not end the take on screen.
+    player.finish();
+    await app.settle();
+    expect(recorder.recording, isTrue);
+    expect(find.byTooltip('Stop recording'), findsOneWidget);
+    await tapTip(app, 'Stop recording');
+    expect(find.text('Keep old'), findsOneWidget);
+    await app.close();
+  });
+
+  testWidgets('a second play is not heard in the recording', (t) async {
+    final app = await openStudio(t, recorded: ['a'], openOn: 'a');
+    await tapTip(app, 'Play recording');
+    player.finish();
+    await app.settle();
+    player.played.clear();
+    player.loading = const Duration(milliseconds: 300);
+    await t.tap(find.byTooltip('Play recording'));
+    await t.pump(const Duration(milliseconds: 30));
+    await tapTip(app, 'Record again');
+    expect(recorder.recording, isTrue);
+    expect(player.played, isEmpty);
+    expect(find.byTooltip('Stop recording'), findsOneWidget);
+    await app.close();
+  });
+
+  testWidgets('a take can be played again and again', (t) async {
+    final app = await openStudio(t, recorded: ['a'], openOn: 'a');
+    for (var i = 1; i <= 2; i++) {
+      await tapTip(app, 'Play recording');
+      expect(player.played.length, i);
+      expect(find.byTooltip('Stop playing'), findsOneWidget);
+      player.finish();
+      await app.settle();
+      expect(find.byTooltip('Play recording'), findsOneWidget);
+    }
+    await app.close();
+  });
+
   testWidgets('a take still loading does not play on the next line', (t) async {
     final app = await openStudio(t, recorded: ['a'], openOn: 'a');
     player.loading = const Duration(milliseconds: 300);
@@ -274,6 +383,25 @@ void main() {
     await app.settle();
     expect(find.text('Second line'), findsOneWidget);
     expect(find.byTooltip('Record'), findsOneWidget);
+    expect(player.played, isEmpty);
+    await app.close();
+  });
+
+  testWidgets('choosing while a take is loading keeps it quiet', (t) async {
+    final app = await openStudio(t, recorded: ['a'], openOn: 'a');
+    await tapTip(app, 'Record again');
+    await tapTip(app, 'Stop recording');
+    await t.tap(find.text('New'));
+    await app.settle();
+    player.finish();
+    await app.settle();
+    player.played.clear();
+    player.loading = const Duration(milliseconds: 300);
+    await t.tap(find.text('Old'));
+    await t.pump(const Duration(milliseconds: 30));
+    await t.tap(find.text('Keep new'));
+    await app.settle();
+    await t.pump(const Duration(milliseconds: 400));
     expect(player.played, isEmpty);
     await app.close();
   });

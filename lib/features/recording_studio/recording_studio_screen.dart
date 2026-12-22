@@ -78,6 +78,9 @@ class _RecordingStudioScreenState extends ConsumerState<RecordingStudioScreen> {
   /// under the start call.
   bool _starting = false;
 
+  /// The microphone failed before the start call had answered.
+  bool _failedWhileStarting = false;
+
   /// Counts requests to play, and everything that overtakes one. A take that
   /// is still loading must not start over a recording or on another line.
   int _playRequest = 0;
@@ -122,16 +125,16 @@ class _RecordingStudioScreenState extends ConsumerState<RecordingStudioScreen> {
       _recorder = ref.read(studioRecorderFactoryProvider)();
       _interruptionSub = _recorder!.interruptions.listen(
         (_) => _onInterrupted(),
-        onError: (Object e) => DebugLogService.instance.logError(
-          LogCategory.error,
-          'Studio: recorder reported an error',
-          e,
-        ),
+        onError: _onMicrophoneFailed,
       );
       _player = ref.read(takePlayerFactoryProvider)();
       _playerSub = _player!.playerStateStream.listen((state) {
-        if (state.processingState == ProcessingState.completed) {
-          if (mounted) setState(() => _status = RecordingStatus.recorded);
+        // The player also repeats this later, for example when the recorder
+        // takes the sound over.
+        if (state.processingState == ProcessingState.completed &&
+            _status == RecordingStatus.playing &&
+            mounted) {
+          setState(() => _status = RecordingStatus.recorded);
         }
       });
     } catch (e) {
@@ -754,11 +757,12 @@ class _RecordingStudioScreenState extends ConsumerState<RecordingStudioScreen> {
     final previous = ref.read(recordingsProvider)[line.id];
 
     _playRequest++;
+    _failedWhileStarting = false;
     setState(() => _starting = true);
     String? partialPath;
     try {
       await _playbackSession;
-      if (_status == RecordingStatus.playing) await _player?.stop();
+      await _silencePlayer();
 
       if (!await recorder.hasPermission()) {
         if (!mounted) return;
@@ -805,14 +809,9 @@ class _RecordingStudioScreenState extends ConsumerState<RecordingStudioScreen> {
       );
       if (mounted) {
         _status = _restingStatus(line.id);
-        ScaffoldMessenger.of(context).showAutoToast(
-          const SnackBar(
-            content: Text(
-              "Couldn't start recording. Check that no other app is using "
-              'the microphone, then try again.',
-            ),
-          ),
-        );
+        ScaffoldMessenger.of(
+          context,
+        ).showAutoToast(const SnackBar(content: Text(_microphoneFailed)));
       }
     } finally {
       _starting = false;
@@ -821,6 +820,25 @@ class _RecordingStudioScreenState extends ConsumerState<RecordingStudioScreen> {
       } else {
         await _releaseRecorder(recorder);
       }
+    }
+    if (mounted && _failedWhileStarting) await _endFailedTake();
+  }
+
+  static const _microphoneFailed =
+      "Couldn't start recording. Check that no other app is using "
+      'the microphone, then try again.';
+
+  /// Also when a take was heard to its end: the player still counts as
+  /// playing then, and would start again with the next file.
+  Future<void> _silencePlayer() async {
+    try {
+      await _player?.stop();
+    } catch (e) {
+      DebugLogService.instance.logError(
+        LogCategory.error,
+        'Studio: player could not be stopped',
+        e,
+      );
     }
   }
 
@@ -880,11 +898,32 @@ class _RecordingStudioScreenState extends ConsumerState<RecordingStudioScreen> {
     }
   }
 
+  void _onMicrophoneFailed(Object error) {
+    DebugLogService.instance.logError(
+      LogCategory.error,
+      'Studio: recorder reported an error',
+      error,
+    );
+    if (_starting) {
+      _failedWhileStarting = true;
+    } else {
+      unawaited(_endFailedTake());
+    }
+  }
+
+  Future<void> _endFailedTake() async {
+    if (_take == null || _saving != null) return;
+    if (await _stopRecording(ifLost: _microphoneFailed)) {
+      _toast('The microphone stopped. What you had recorded is saved.');
+    }
+  }
+
   /// Stop and save the take in progress. False when it could not be saved.
-  Future<bool> _stopRecording() {
+  /// The actor is then told why, or [ifLost] where the reason is known.
+  Future<bool> _stopRecording({String? ifLost}) {
     final running = _saving;
     if (running != null) return running;
-    final saving = _saving = _saveTake().whenComplete(() {
+    final saving = _saving = _saveTake(ifLost).whenComplete(() {
       _saving = null;
       // dispose() ran during the save and left the recorder to us.
       if (mounted) {
@@ -897,7 +936,7 @@ class _RecordingStudioScreenState extends ConsumerState<RecordingStudioScreen> {
     return saving;
   }
 
-  Future<bool> _saveTake() async {
+  Future<bool> _saveTake(String? ifLost) async {
     final take = _take;
     final recorder = _recorder;
     if (take == null || recorder == null) return true;
@@ -908,7 +947,7 @@ class _RecordingStudioScreenState extends ConsumerState<RecordingStudioScreen> {
       await take.finish(recorder, _recordingDuration.value.inMilliseconds);
       saved = true;
     } on StudioTakeException catch (e) {
-      _toast(e.message);
+      _toast(ifLost ?? e.message);
     }
     _take = null;
     if (!mounted) {
@@ -983,6 +1022,9 @@ class _RecordingStudioScreenState extends ConsumerState<RecordingStudioScreen> {
       // player runs silently. Force a playback session first.
       await (_playbackSession = PlaybackSession.ensurePlayback());
       if (overtaken()) return;
+      // After a take was heard to its end the player still counts as playing
+      // and would start as soon as the file is loaded, overtaken or not.
+      await _player!.pause();
       await _player!.setFilePath(path);
       if (overtaken()) return;
       await _player!.setSpeed(ref.read(playbackSpeedProvider));
