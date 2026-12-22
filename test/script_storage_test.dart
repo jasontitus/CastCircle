@@ -146,6 +146,104 @@ void main() {
     expect((await repository.getScriptPushes('me')).single.productionId, 'p');
   });
 
+  group('rows an earlier version stored under the wrong production', () {
+    setUp(() => repository.saveScriptLines('other', lines));
+
+    test('are taken over by the version from the cloud', () async {
+      expect(
+        await repository.saveSyncedScript(
+          'p',
+          lines,
+          scenes,
+          account: 'me',
+          revision: 'r1',
+          content: ScriptContent.of(lines, scenes),
+        ),
+        isTrue,
+      );
+      expect(await ids('p'), hasLength(5));
+      expect(await ids('other'), isEmpty);
+    });
+
+    test('are not taken by an edit on this device', () async {
+      await expectLater(
+        repository.saveEditedScript('p', lines, scenes, account: 'me'),
+        throwsStateError,
+      );
+      expect(await ids('other'), hasLength(5));
+    });
+  });
+
+  group('two people on one device', () {
+    late ProductionRepository ann;
+    late ProductionRepository ben;
+
+    Recording take(String id) => Recording(
+      id: id,
+      scriptLineId: 'l1',
+      character: 'HAMLET',
+      localPath: '/nowhere/$id.m4a',
+      durationMs: 1,
+      recordedAt: DateTime(2026),
+    );
+    Future<String?> takeOf(ProductionRepository who) async =>
+        (await who.getRecordings('p'))['l1']?.id;
+
+    setUp(() async {
+      ann = ProductionRepository(db, accountNamespace: 'ann');
+      ben = ProductionRepository(db, accountNamespace: 'ben');
+      await ann.saveProduction(production('p', organizer: 'ann'));
+      await ann.saveScriptLines('p', lines);
+      await ann.saveRecording('p', take('anns'));
+      await ben.saveProduction(production('p', organizer: 'ann'));
+    });
+
+    test('each see and replace only their own take of a line', () async {
+      expect(await takeOf(ben), isNull);
+      await ben.saveRecording('p', take('bens'));
+      await ben.saveRecording('p', take('bens second'));
+      expect(await takeOf(ben), 'bens second');
+      expect(await takeOf(ann), 'anns');
+    });
+
+    test('a session that ended keeps recording for its account', () async {
+      final signedOut = ProductionRepository(db);
+      expect(await takeOf(signedOut), isNull, reason: 'the production is his');
+      await signedOut.saveRecording('p', take('bens'));
+      expect(await takeOf(signedOut), 'bens');
+      expect(await takeOf(ben), 'bens');
+      expect(await takeOf(ann), 'anns');
+    });
+
+    test('leaving keeps what the other one has not sent', () async {
+      await ben.saveRecording('p', take('bens'));
+      await ann.addScriptPush('p', 'ann');
+      await ben.deleteProduction('p', forEveryone: false);
+      expect(await ben.getAllProductions(), isEmpty);
+      expect(await takeOf(ben), isNull);
+      expect(await takeOf(ann), 'anns');
+      expect((await ann.getAllProductions()).single.id, 'p');
+      expect(await ids('p'), hasLength(5));
+      expect(await ann.getScriptPushes('ann'), hasLength(1));
+    });
+
+    test('leaving removes everything when nobody else needs it', () async {
+      await ann.deleteRecording('anns');
+      await ben.saveRecording('p', take('bens'));
+      await ben.deleteProduction('p', forEveryone: false);
+      expect(await ann.getAllProductions(), isEmpty);
+      expect(await ids('p'), isEmpty);
+      expect(await db.select(db.recordings).get(), isEmpty);
+    });
+
+    test('deleting it for everyone leaves nothing', () async {
+      await ben.saveRecording('p', take('bens'));
+      await ann.deleteProduction('p');
+      expect(await ids('p'), isEmpty);
+      expect(await db.select(db.recordings).get(), isEmpty);
+    });
+  });
+
   test('one person may hold several parts', () async {
     await repository.saveProduction(production('p'));
     for (final part in ['HAMLET', 'GHOST']) {

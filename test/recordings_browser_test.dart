@@ -26,6 +26,14 @@ class _Queue extends SyncQueue {
   }
 
   @override
+  Future<void> deleteFromCloud({
+    required String productionId,
+    required String lineId,
+    required String audioUrl,
+    String? userId,
+  }) async => calls.add('delete $audioUrl');
+
+  @override
   Future<void> retryNow() async => calls.add('retry');
 }
 
@@ -132,6 +140,82 @@ void main() {
       expect(queue.calls, ['cancel p1 ${lines.first.id}']);
       expect(app.container.read(recordingsProvider).keys, [lines.last.id]);
       expect(File(path).existsSync(), isFalse);
+      await app.close();
+    });
+  }
+
+  testWidgets('a take shared while the question was open goes from the cloud '
+      'too', (t) async {
+    final (app, lines) = await openBrowser(t);
+    await choose(app, 'Delete');
+    await t.runAsync(
+      () => app.container
+          .read(recordingsProvider.notifier)
+          .markUploaded('p1', lines.first.id, 'https://example.test/0.m4a'),
+    );
+    await t.tap(find.text('Delete'));
+    await app.settle();
+    expect(queue.calls, [
+      'cancel p1 ${lines.first.id}',
+      'delete https://example.test/0.m4a',
+    ]);
+    await app.close();
+  });
+
+  testWidgets('so does one that is stored as shared while it is deleted', (
+    t,
+  ) async {
+    final (app, lines) = await openBrowser(t);
+    await choose(app, 'Delete');
+    // The upload has reached the database, not yet the list.
+    await t.runAsync(
+      () => app.container
+          .read(productionRepositoryProvider)
+          .markRecordingUploaded(
+            'p1',
+            lines.first.id,
+            'https://example.test/0.m4a',
+          ),
+    );
+    await t.tap(find.text('Delete'));
+    await app.settle();
+    expect(queue.calls.last, 'delete https://example.test/0.m4a');
+    await app.close();
+  });
+
+  for (final swipe in [false, true]) {
+    testWidgets('a line recorded again while the question was open keeps the '
+        'new take (swipe: $swipe)', (t) async {
+      final (app, lines) = await openBrowser(t);
+      if (swipe) {
+        await t.drag(find.byType(Dismissible).first, const Offset(-380, 0));
+        await app.settle();
+      } else {
+        await choose(app, 'Delete');
+      }
+      await t.runAsync(
+        () => app.container
+            .read(recordingsProvider.notifier)
+            .add(
+              Recording(
+                id: 'again',
+                scriptLineId: lines.first.id,
+                character: 'HAMLET',
+                localPath: '/nowhere/again.m4a',
+                durationMs: 1000,
+                recordedAt: DateTime(2026, 2),
+              ),
+            ),
+      );
+      await t.tap(find.text('Delete'));
+      await app.settle();
+      expect(
+        app.container.read(recordingsProvider)[lines.first.id]!.id,
+        'again',
+      );
+      expect(queue.calls, isEmpty);
+      expect(find.textContaining('recorded again'), findsOneWidget);
+      expect(t.takeException(), isNull);
       await app.close();
     });
   }

@@ -185,7 +185,9 @@ class ScriptSaver with WidgetsBindingObserver {
         ) {
           if (previous?.id == next?.id) return;
           unawaited(flush());
-          if (next != null) _reopened(next.id);
+          if (next == null) return;
+          _accountFor(next.id);
+          _reopened(next.id);
         }),
       )
       ..add(
@@ -230,6 +232,17 @@ class ScriptSaver with WidgetsBindingObserver {
   final Set<String> _announced = {};
   final Set<String> _failureShown = {};
   final Set<String> _checked = {};
+
+  /// Who last worked on a production. A session can end (expired, revoked)
+  /// while the script is open; the edits still belong to that account.
+  final Map<String, String> _lastAccount = {};
+
+  /// Edits that could not be stored yet, and that the user was told about.
+  final Set<String> _refused = {};
+
+  /// Lines whose recordings the organizer agreed to delete. The server names
+  /// only some lines at a time, so the answers add up until a push succeeds.
+  final Map<String, Set<String>> _removalsConfirmed = {};
   bool _presenting = false;
 
   // ── Local saves ───────────────────────────────────────
@@ -241,10 +254,20 @@ class ScriptSaver with WidgetsBindingObserver {
     _saveTimer = Timer(delay, () => unawaited(_savePendingAndPushSoon()));
   }
 
+  String _accountFor(String productionId) {
+    final signedIn =
+        _cloud.userId ??
+        _ref.read(productionRepositoryProvider).accountNamespace;
+    if (signedIn == guestAccountNamespace) {
+      return _lastAccount[productionId] ?? guestAccountNamespace;
+    }
+    return _lastAccount[productionId] = signedIn;
+  }
+
   void _capture(Production production, ParsedScript script) {
     final repository = _ref.read(productionRepositoryProvider);
     final organizer = production.organizerId;
-    final me = _cloud.userId ?? repository.accountNamespace;
+    final me = _accountFor(production.id);
     final isMine =
         organizer == me &&
         organizer != guestAccountNamespace &&
@@ -312,20 +335,72 @@ class ScriptSaver with WidgetsBindingObserver {
       script.scenes,
       account: edit.account,
     );
+    if (!stored) {
+      // Keep the edit; it is tried again with every save.
+      if (_refused.add(productionId)) {
+        _toast(
+          "Your script changes aren't saved yet. Another account on this "
+          "device has changes to this script that aren't sent yet.",
+        );
+      }
+      return;
+    }
+    _refused.remove(productionId);
     // An edit made while this one was being written is still to be saved.
     if (identical(_pending[productionId], edit)) _pending.remove(productionId);
     if (_issues[productionId] is RecordedLinesIssue) {
       _issues.remove(productionId); // the edit may have resolved it
     }
-    if (stored) {
-      _backUp(productionId, script.lines);
-    } else {
-      _toast(
-        "Your script changes weren't saved. Another account on this device "
-        "has changes to this script that aren't sent yet.",
-      );
-    }
+    _removalsConfirmed[productionId]?.removeAll(
+      script.lines.map((line) => line.id),
+    );
+    _backUp(productionId, script.lines);
   });
+
+  /// Apply [change] to [production]'s latest script and store the result now,
+  /// after every edit made before it. It is sent soon. Throws, and puts the
+  /// script back, when it could not be stored.
+  Future<void> change(
+    Production production,
+    ParsedScript Function(ParsedScript script) change,
+  ) async {
+    final id = production.id;
+    final repository = _ref.read(productionRepositoryProvider);
+    final onScreen =
+        _ref.read(currentProductionProvider)?.id == id &&
+        _ref.read(currentScriptProvider) != null;
+    final before = onScreen
+        ? _ref.read(currentScriptProvider)!
+        : _pending[id]?.script ??
+              await _currentOrStored(repository, production);
+    final after = change(before);
+    final shown = _ref.read(currentScriptProvider.notifier);
+    // On screen first, so an edit made meanwhile builds on it.
+    if (onScreen) shown.state = after;
+    final earlier = _pending[id];
+    _capture(production, after);
+    final edit = _pending[id];
+    void undo() {
+      if (identical(_pending[id], edit)) {
+        earlier == null ? _pending.remove(id) : _pending[id] = earlier;
+      }
+      if (onScreen && identical(shown.state, after)) shown.state = before;
+    }
+
+    try {
+      await _saveLocally(id);
+    } catch (_) {
+      undo();
+      rethrow;
+    }
+    if (_refused.contains(id)) {
+      undo();
+      throw StateError('Another account has unsent script edits');
+    }
+    if (_disposed) return;
+    _pushTimer?.cancel();
+    _pushTimer = Timer(_pushDelay, () => unawaited(drain()));
+  }
 
   /// Importing a script again gives every line a new id, which would detach
   /// all recordings. Keep the ids of the lines that are still there.
@@ -410,7 +485,10 @@ class ScriptSaver with WidgetsBindingObserver {
       });
     }
     final chosen = identical(_ref.read(currentScriptProvider), script);
-    if (chosen) _pending.remove(productionId);
+    if (chosen) {
+      _pending.remove(productionId);
+      _refused.remove(productionId);
+    }
     return _serial(
       () => _storeCloudVersion(
         repository,
@@ -737,6 +815,7 @@ class ScriptSaver with WidgetsBindingObserver {
                 ? error.lines
                 : await _findRecordedLines(productionId, local),
             canRemove: error.lines.isNotEmpty && _cloud.canRemoveRecordedLines,
+            mayBeMore: error.lines.length >= RecordedLinesException.maxNamed,
           ),
         );
         rethrow;
@@ -909,6 +988,8 @@ class ScriptSaver with WidgetsBindingObserver {
         return false;
       }
       _pending.remove(id);
+      _refused.remove(id);
+      _removalsConfirmed.remove(id);
       // On screen first: an edit made while this is being written then builds
       // on the new version instead of undoing it.
       if (_ref.read(currentProductionProvider)?.id == id) {
@@ -1034,9 +1115,11 @@ class ScriptSaver with WidgetsBindingObserver {
         await save(production, restored);
 
       case ScriptSyncDecision.removeLinesAndRecordings:
-        final ids = [
-          for (final line in (issue as RecordedLinesIssue).lines) line.lineId,
-        ];
+        final confirmed = _removalsConfirmed.putIfAbsent(id, () => {})
+          ..addAll([
+            for (final line in (issue as RecordedLinesIssue).lines) line.lineId,
+          ]);
+        final ids = confirmed.toList();
         _issues.remove(id);
         Object? failure;
         await (_pushChain = _pushChain.then((_) async {
@@ -1048,6 +1131,7 @@ class ScriptSaver with WidgetsBindingObserver {
           }
         }));
         if (failure == null) {
+          _removalsConfirmed.remove(id);
           await _forgetOwnTakes(repository, id, ids);
         } else if (!isDecision(failure!)) {
           throw failure!;
@@ -1114,6 +1198,16 @@ class ScriptSaver with WidgetsBindingObserver {
     }
   }
 
+  /// The production is being removed from this device; an edit still waiting
+  /// would store its script again.
+  void forgetProduction(String productionId) {
+    _pending.remove(productionId);
+    _refused.remove(productionId);
+    _removalsConfirmed.remove(productionId);
+    _issues.remove(productionId);
+    _lastAccount.remove(productionId);
+  }
+
   /// Store everything the leaving account still has in memory. The edits stay
   /// queued for that account; nobody else can send them.
   Future<void> prepareForSignOut() async {
@@ -1125,7 +1219,12 @@ class ScriptSaver with WidgetsBindingObserver {
     _announced.clear();
     _failureShown.clear();
     _checked.clear();
+    _removalsConfirmed.clear();
+    _lastAccount.clear();
     await _savePending();
+    // Still refused: this account cannot send them, and stored later they
+    // would undo the other account's changes.
+    _pending.removeWhere((id, _) => _refused.remove(id));
   }
 
   void _toast(String message) {

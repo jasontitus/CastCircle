@@ -13,6 +13,7 @@ import '../../data/services/debug_log_service.dart';
 import '../../data/services/supabase_service.dart';
 import '../../data/services/voice_config_service.dart';
 import '../../providers/production_providers.dart';
+import '../../providers/script_saver.dart';
 import '../../core/toast.dart';
 import 'script_edit.dart';
 
@@ -847,11 +848,10 @@ class _CharacterManagerScreenState
 
   Future<void> _applyDeleteWithCleanup(WidgetRef ref, String charName) async {
     final production = ref.read(currentProductionProvider);
-    final initialScript = ref.read(currentScriptProvider);
-    if (production == null || initialScript == null) return;
+    if (production == null || ref.read(currentScriptProvider) == null) return;
 
     final productionState = ref.read(currentProductionProvider.notifier);
-    final scriptState = ref.read(currentScriptProvider.notifier);
+    final scriptSaver = ref.read(scriptSaverProvider);
     final castNotifier = ref.read(castMembersProvider.notifier);
     final repository = ref.read(productionRepositoryProvider);
     final supa = SupabaseService.instance;
@@ -992,21 +992,13 @@ class _CharacterManagerScreenState
       return;
     }
 
-    final isStillCurrent = productionState.state?.id == production.id;
-    final baseScript = isStillCurrent
-        ? (scriptState.state ?? initialScript)
-        : initialScript;
-    final updated = _scriptWithoutCharacter(baseScript, charName);
     try {
-      final saved = await repository.saveEditedScript(
-        production.id,
-        updated.lines,
-        updated.scenes,
-        account: requiresCloud && supa.currentUser?.id == production.organizerId
-            ? production.organizerId
-            : null,
+      // Through the saver: an earlier edit that is still waiting to be stored
+      // must not come after this one and bring the character back.
+      await scriptSaver.change(
+        production,
+        (script) => _scriptWithoutCharacter(script, charName),
       );
-      if (!saved) throw StateError('Another account has unsent script edits');
     } catch (e) {
       await restoreDependencies();
       DebugLogService.instance.logError(
@@ -1040,9 +1032,6 @@ class _CharacterManagerScreenState
           e,
         );
       }
-      if (productionState.state?.id != production.id) return;
-      scriptState.state = updated;
-      if (mounted) scheduleScriptSave(ref);
     }
   }
 

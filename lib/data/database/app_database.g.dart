@@ -2110,6 +2110,15 @@ class $RecordingsTable extends Recordings
     requiredDuringInsert: false,
     defaultValue: currentDateAndTime,
   );
+  static const VerificationMeta _ownerMeta = const VerificationMeta('owner');
+  @override
+  late final GeneratedColumn<String> owner = GeneratedColumn<String>(
+    'owner',
+    aliasedName,
+    true,
+    type: DriftSqlType.string,
+    requiredDuringInsert: false,
+  );
   @override
   List<GeneratedColumn> get $columns => [
     id,
@@ -2120,6 +2129,7 @@ class $RecordingsTable extends Recordings
     remoteUrl,
     durationMs,
     recordedAt,
+    owner,
   ];
   @override
   String get aliasedName => _alias ?? actualTableName;
@@ -2196,6 +2206,12 @@ class $RecordingsTable extends Recordings
         recordedAt.isAcceptableOrUnknown(data['recorded_at']!, _recordedAtMeta),
       );
     }
+    if (data.containsKey('owner')) {
+      context.handle(
+        _ownerMeta,
+        owner.isAcceptableOrUnknown(data['owner']!, _ownerMeta),
+      );
+    }
     return context;
   }
 
@@ -2237,6 +2253,10 @@ class $RecordingsTable extends Recordings
         DriftSqlType.dateTime,
         data['${effectivePrefix}recorded_at'],
       )!,
+      owner: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}owner'],
+      ),
     );
   }
 
@@ -2255,6 +2275,11 @@ class Recording extends DataClass implements Insertable<Recording> {
   final String? remoteUrl;
   final int durationMs;
   final DateTime recordedAt;
+
+  /// The account that recorded the take. Two people can share a device and a
+  /// production, each with a take of the same line. Null for takes made while
+  /// signed out; like the production, they go to the account that signs in.
+  final String? owner;
   const Recording({
     required this.id,
     required this.productionId,
@@ -2264,6 +2289,7 @@ class Recording extends DataClass implements Insertable<Recording> {
     this.remoteUrl,
     required this.durationMs,
     required this.recordedAt,
+    this.owner,
   });
   @override
   Map<String, Expression> toColumns(bool nullToAbsent) {
@@ -2278,6 +2304,9 @@ class Recording extends DataClass implements Insertable<Recording> {
     }
     map['duration_ms'] = Variable<int>(durationMs);
     map['recorded_at'] = Variable<DateTime>(recordedAt);
+    if (!nullToAbsent || owner != null) {
+      map['owner'] = Variable<String>(owner);
+    }
     return map;
   }
 
@@ -2293,6 +2322,9 @@ class Recording extends DataClass implements Insertable<Recording> {
           : Value(remoteUrl),
       durationMs: Value(durationMs),
       recordedAt: Value(recordedAt),
+      owner: owner == null && nullToAbsent
+          ? const Value.absent()
+          : Value(owner),
     );
   }
 
@@ -2310,6 +2342,7 @@ class Recording extends DataClass implements Insertable<Recording> {
       remoteUrl: serializer.fromJson<String?>(json['remoteUrl']),
       durationMs: serializer.fromJson<int>(json['durationMs']),
       recordedAt: serializer.fromJson<DateTime>(json['recordedAt']),
+      owner: serializer.fromJson<String?>(json['owner']),
     );
   }
   @override
@@ -2324,6 +2357,7 @@ class Recording extends DataClass implements Insertable<Recording> {
       'remoteUrl': serializer.toJson<String?>(remoteUrl),
       'durationMs': serializer.toJson<int>(durationMs),
       'recordedAt': serializer.toJson<DateTime>(recordedAt),
+      'owner': serializer.toJson<String?>(owner),
     };
   }
 
@@ -2336,6 +2370,7 @@ class Recording extends DataClass implements Insertable<Recording> {
     Value<String?> remoteUrl = const Value.absent(),
     int? durationMs,
     DateTime? recordedAt,
+    Value<String?> owner = const Value.absent(),
   }) => Recording(
     id: id ?? this.id,
     productionId: productionId ?? this.productionId,
@@ -2345,6 +2380,7 @@ class Recording extends DataClass implements Insertable<Recording> {
     remoteUrl: remoteUrl.present ? remoteUrl.value : this.remoteUrl,
     durationMs: durationMs ?? this.durationMs,
     recordedAt: recordedAt ?? this.recordedAt,
+    owner: owner.present ? owner.value : this.owner,
   );
   Recording copyWithCompanion(RecordingsCompanion data) {
     return Recording(
@@ -2364,6 +2400,7 @@ class Recording extends DataClass implements Insertable<Recording> {
       recordedAt: data.recordedAt.present
           ? data.recordedAt.value
           : this.recordedAt,
+      owner: data.owner.present ? data.owner.value : this.owner,
     );
   }
 
@@ -2377,7 +2414,8 @@ class Recording extends DataClass implements Insertable<Recording> {
           ..write('localPath: $localPath, ')
           ..write('remoteUrl: $remoteUrl, ')
           ..write('durationMs: $durationMs, ')
-          ..write('recordedAt: $recordedAt')
+          ..write('recordedAt: $recordedAt, ')
+          ..write('owner: $owner')
           ..write(')'))
         .toString();
   }
@@ -2392,6 +2430,7 @@ class Recording extends DataClass implements Insertable<Recording> {
     remoteUrl,
     durationMs,
     recordedAt,
+    owner,
   );
   @override
   bool operator ==(Object other) =>
@@ -2404,7 +2443,8 @@ class Recording extends DataClass implements Insertable<Recording> {
           other.localPath == this.localPath &&
           other.remoteUrl == this.remoteUrl &&
           other.durationMs == this.durationMs &&
-          other.recordedAt == this.recordedAt);
+          other.recordedAt == this.recordedAt &&
+          other.owner == this.owner);
 }
 
 class RecordingsCompanion extends UpdateCompanion<Recording> {
@@ -2416,6 +2456,7 @@ class RecordingsCompanion extends UpdateCompanion<Recording> {
   final Value<String?> remoteUrl;
   final Value<int> durationMs;
   final Value<DateTime> recordedAt;
+  final Value<String?> owner;
   final Value<int> rowid;
   const RecordingsCompanion({
     this.id = const Value.absent(),
@@ -2426,6 +2467,7 @@ class RecordingsCompanion extends UpdateCompanion<Recording> {
     this.remoteUrl = const Value.absent(),
     this.durationMs = const Value.absent(),
     this.recordedAt = const Value.absent(),
+    this.owner = const Value.absent(),
     this.rowid = const Value.absent(),
   });
   RecordingsCompanion.insert({
@@ -2437,6 +2479,7 @@ class RecordingsCompanion extends UpdateCompanion<Recording> {
     this.remoteUrl = const Value.absent(),
     required int durationMs,
     this.recordedAt = const Value.absent(),
+    this.owner = const Value.absent(),
     this.rowid = const Value.absent(),
   }) : id = Value(id),
        productionId = Value(productionId),
@@ -2453,6 +2496,7 @@ class RecordingsCompanion extends UpdateCompanion<Recording> {
     Expression<String>? remoteUrl,
     Expression<int>? durationMs,
     Expression<DateTime>? recordedAt,
+    Expression<String>? owner,
     Expression<int>? rowid,
   }) {
     return RawValuesInsertable({
@@ -2464,6 +2508,7 @@ class RecordingsCompanion extends UpdateCompanion<Recording> {
       if (remoteUrl != null) 'remote_url': remoteUrl,
       if (durationMs != null) 'duration_ms': durationMs,
       if (recordedAt != null) 'recorded_at': recordedAt,
+      if (owner != null) 'owner': owner,
       if (rowid != null) 'rowid': rowid,
     });
   }
@@ -2477,6 +2522,7 @@ class RecordingsCompanion extends UpdateCompanion<Recording> {
     Value<String?>? remoteUrl,
     Value<int>? durationMs,
     Value<DateTime>? recordedAt,
+    Value<String?>? owner,
     Value<int>? rowid,
   }) {
     return RecordingsCompanion(
@@ -2488,6 +2534,7 @@ class RecordingsCompanion extends UpdateCompanion<Recording> {
       remoteUrl: remoteUrl ?? this.remoteUrl,
       durationMs: durationMs ?? this.durationMs,
       recordedAt: recordedAt ?? this.recordedAt,
+      owner: owner ?? this.owner,
       rowid: rowid ?? this.rowid,
     );
   }
@@ -2519,6 +2566,9 @@ class RecordingsCompanion extends UpdateCompanion<Recording> {
     if (recordedAt.present) {
       map['recorded_at'] = Variable<DateTime>(recordedAt.value);
     }
+    if (owner.present) {
+      map['owner'] = Variable<String>(owner.value);
+    }
     if (rowid.present) {
       map['rowid'] = Variable<int>(rowid.value);
     }
@@ -2536,6 +2586,7 @@ class RecordingsCompanion extends UpdateCompanion<Recording> {
           ..write('remoteUrl: $remoteUrl, ')
           ..write('durationMs: $durationMs, ')
           ..write('recordedAt: $recordedAt, ')
+          ..write('owner: $owner, ')
           ..write('rowid: $rowid')
           ..write(')'))
         .toString();
@@ -4810,6 +4861,7 @@ typedef $$RecordingsTableCreateCompanionBuilder =
       Value<String?> remoteUrl,
       required int durationMs,
       Value<DateTime> recordedAt,
+      Value<String?> owner,
       Value<int> rowid,
     });
 typedef $$RecordingsTableUpdateCompanionBuilder =
@@ -4822,6 +4874,7 @@ typedef $$RecordingsTableUpdateCompanionBuilder =
       Value<String?> remoteUrl,
       Value<int> durationMs,
       Value<DateTime> recordedAt,
+      Value<String?> owner,
       Value<int> rowid,
     });
 
@@ -4901,6 +4954,11 @@ class $$RecordingsTableFilterComposer
 
   ColumnFilters<DateTime> get recordedAt => $composableBuilder(
     column: $table.recordedAt,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get owner => $composableBuilder(
+    column: $table.owner,
     builder: (column) => ColumnFilters(column),
   );
 
@@ -4990,6 +5048,11 @@ class $$RecordingsTableOrderingComposer
     builder: (column) => ColumnOrderings(column),
   );
 
+  ColumnOrderings<String> get owner => $composableBuilder(
+    column: $table.owner,
+    builder: (column) => ColumnOrderings(column),
+  );
+
   $$ProductionsTableOrderingComposer get productionId {
     final $$ProductionsTableOrderingComposer composer = $composerBuilder(
       composer: this,
@@ -5067,6 +5130,9 @@ class $$RecordingsTableAnnotationComposer
     column: $table.recordedAt,
     builder: (column) => column,
   );
+
+  GeneratedColumn<String> get owner =>
+      $composableBuilder(column: $table.owner, builder: (column) => column);
 
   $$ProductionsTableAnnotationComposer get productionId {
     final $$ProductionsTableAnnotationComposer composer = $composerBuilder(
@@ -5151,6 +5217,7 @@ class $$RecordingsTableTableManager
                 Value<String?> remoteUrl = const Value.absent(),
                 Value<int> durationMs = const Value.absent(),
                 Value<DateTime> recordedAt = const Value.absent(),
+                Value<String?> owner = const Value.absent(),
                 Value<int> rowid = const Value.absent(),
               }) => RecordingsCompanion(
                 id: id,
@@ -5161,6 +5228,7 @@ class $$RecordingsTableTableManager
                 remoteUrl: remoteUrl,
                 durationMs: durationMs,
                 recordedAt: recordedAt,
+                owner: owner,
                 rowid: rowid,
               ),
           createCompanionCallback:
@@ -5173,6 +5241,7 @@ class $$RecordingsTableTableManager
                 Value<String?> remoteUrl = const Value.absent(),
                 required int durationMs,
                 Value<DateTime> recordedAt = const Value.absent(),
+                Value<String?> owner = const Value.absent(),
                 Value<int> rowid = const Value.absent(),
               }) => RecordingsCompanion.insert(
                 id: id,
@@ -5183,6 +5252,7 @@ class $$RecordingsTableTableManager
                 remoteUrl: remoteUrl,
                 durationMs: durationMs,
                 recordedAt: recordedAt,
+                owner: owner,
                 rowid: rowid,
               ),
           withReferenceMapper: (p0) => p0

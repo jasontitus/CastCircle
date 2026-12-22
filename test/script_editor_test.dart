@@ -1,8 +1,12 @@
+import 'dart:async';
+
 import 'package:castcircle/data/models/cast_member_model.dart';
 import 'package:castcircle/data/models/script_models.dart';
 import 'package:castcircle/data/services/voice_config_service.dart';
 import 'package:castcircle/features/script_editor/line_editor.dart';
+import 'package:castcircle/main.dart' show databaseProvider;
 import 'package:castcircle/providers/production_providers.dart';
+import 'package:castcircle/providers/script_saver.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -534,6 +538,67 @@ void main() {
         app.container.read(castMembersProvider).single.characterName,
         'HAMLET',
       );
+      await app.close();
+    });
+
+    testWidgets('a deleted character stays deleted when an earlier edit was '
+        'still waiting', (t) async {
+      ScriptLine line(String id, String who, String text) => ScriptLine(
+        id: id,
+        act: 'ACT I',
+        scene: '',
+        lineNumber: 0,
+        orderIndex: 0,
+        character: who,
+        text: text,
+        lineType: LineType.dialogue,
+      );
+      final before = [
+        line('l1', 'GHOSST', 'Remember me'),
+        line('l2', 'HAMLET', 'To be'),
+        line('l3', 'HAMLET', 'or not to be'),
+      ];
+      final app = await openEditor(
+        t,
+        script: buildParsedScript('Hamlet', before),
+        route: '/characters',
+        productionId: 'delete',
+      );
+      final edited = buildParsedScript('Hamlet', [
+        ...before.take(2),
+        before.last.copyWith(text: 'or maybe not'),
+      ]);
+      app.container.read(currentScriptProvider.notifier).state = edited;
+      final saver = app.container.read(scriptSaverProvider)
+        ..schedule(
+          app.container.read(currentProductionProvider)!,
+          edited,
+          const Duration(hours: 1),
+        );
+      await app.settle();
+
+      await tap(app, menuOf('GHOSST'));
+      await tap(app, find.text('Delete'));
+      // Left before the deletion is stored, because the database is busy.
+      final busy = Completer<void>();
+      final other = app.container
+          .read(databaseProvider)
+          .transaction(() => busy.future);
+      await tap(app, find.widgetWithText(FilledButton, 'Delete'));
+      app.router.pop();
+      await app.settle();
+      expect(find.byTooltip('Character options'), findsNothing);
+      busy.complete();
+      await app.settle();
+      await t.runAsync(() => other);
+      await t.runAsync(saver.flush);
+
+      final stored = await t.runAsync(
+        () => app.container
+            .read(productionRepositoryProvider)
+            .getScriptLines('delete'),
+      );
+      expect([for (final l in stored!) l.text], ['To be', 'or maybe not']);
       await app.close();
     });
   });

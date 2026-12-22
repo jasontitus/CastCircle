@@ -859,7 +859,8 @@ class SupabaseService {
 
   /// Durably queue an uploaded object that was superseded before its metadata
   /// could be committed. Returning means the database outbox owns cleanup;
-  /// Storage deletion itself may finish during a later sync.
+  /// Storage deletion itself may finish during a later sync. Throws
+  /// [RecordingInUseException] when the object is a current take.
   Future<void> discardRecordingUpload({
     required String productionId,
     required String lineId,
@@ -870,15 +871,22 @@ class SupabaseService {
     if (objectName == null) {
       throw ArgumentError('audioUrl does not identify a recordings object');
     }
-    final queued = await _client.rpc(
-      'queue_recording_cleanup',
-      params: {
-        'p_production_id': productionId,
-        'p_line_id': lineId,
-        'p_user_id': userId,
-        'p_object_name': objectName,
-      },
-    );
+    final Object? queued;
+    try {
+      queued = await _client.rpc(
+        'queue_recording_cleanup',
+        params: {
+          'p_production_id': productionId,
+          'p_line_id': lineId,
+          'p_user_id': userId,
+          'p_object_name': objectName,
+        },
+      );
+    } on PostgrestException catch (error) {
+      // The function has no error code of its own for this.
+      if (!error.message.contains('cannot be discarded')) rethrow;
+      throw const RecordingInUseException();
+    }
     if (queued != true) {
       throw StateError('The recording cleanup request was rejected.');
     }
@@ -1320,4 +1328,10 @@ class AccountDeletionIncompleteException implements Exception {
 /// not used. There is nothing left to upload.
 class RecordingSupersededException implements Exception {
   const RecordingSupersededException();
+}
+
+/// This upload is the cloud's current take of its line, so it is not an unused
+/// file. It can only go together with the take.
+class RecordingInUseException implements Exception {
+  const RecordingInUseException();
 }

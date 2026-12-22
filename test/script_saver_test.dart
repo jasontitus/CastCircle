@@ -556,6 +556,76 @@ void main() {
     });
   });
 
+  group('the session ends while the script is open', () {
+    Future<ProviderContainer> signedOutWithUnsentEdit() async {
+      final app = await synced();
+      server.offline = StateError('no network');
+      await save(app, p, edited('mine'));
+      server
+        ..offline = null
+        ..userId = null;
+      app.read(activeAccountNamespaceProvider.notifier).state =
+          guestAccountNamespace;
+      return app;
+    }
+
+    test('later edits are stored and sent after signing in again', () async {
+      final app = await signedOutWithUnsentEdit();
+      final saver = app.read(scriptSaverProvider)
+        ..schedule(p, edited('mine, later'), Duration.zero);
+      await settle();
+      expect(await stored('p'), contains('mine, later'));
+      expect(await repository().getScriptPushes('me'), hasLength(1));
+
+      server.userId = 'me';
+      app.read(activeAccountNamespaceProvider.notifier).state = 'me';
+      saver.signedIn();
+      await settle();
+      expect(server.texts('p'), contains('mine, later'));
+    });
+
+    test('so is the first edit after it ended', () async {
+      final app = await synced();
+      server.userId = null;
+      app.read(activeAccountNamespaceProvider.notifier).state =
+          guestAccountNamespace;
+      app
+          .read(scriptSaverProvider)
+          .schedule(p, edited('after the end'), Duration.zero);
+      await settle();
+      expect(await stored('p'), contains('after the end'));
+      expect(await repository().getScriptPushes('me'), hasLength(1));
+    });
+
+    test('an edit that cannot be stored yet is kept', () async {
+      final app = await signedOutWithUnsentEdit();
+      server.userId = 'castmate';
+      app.read(activeAccountNamespaceProvider.notifier).state = 'castmate';
+      final saver = app.read(scriptSaverProvider)
+        ..schedule(p, edited('theirs'), Duration.zero);
+      await settle();
+      expect(await stored('p'), contains('mine'));
+
+      await db.removeScriptPush('p'); // the owner's edits are in the cloud
+      await saver.flush();
+      expect(await stored('p'), contains('theirs'));
+    });
+
+    test('an edit refused until the sign-out never undoes the other '
+        "account's changes", () async {
+      final app = await signedOutWithUnsentEdit();
+      server.userId = 'castmate';
+      app.read(activeAccountNamespaceProvider.notifier).state = 'castmate';
+      final saver = app.read(scriptSaverProvider)
+        ..schedule(p, edited('theirs'), Duration.zero);
+      await settle();
+      await saver.prepareForSignOut();
+      await db.removeScriptPush('p');
+      await saver.flush();
+      expect(await stored('p'), contains('mine'));
+    });
+  });
+
   test("a castmate's local edit never replaces them either", () async {
     final app = await synced();
     server.offline = StateError('no network');
@@ -616,6 +686,57 @@ void main() {
       expect(server.texts('p'), ['To be', 'new end']);
       expect(server.recorded['p'], isEmpty);
       expect(await repository().getRecordings('p'), isEmpty);
+    });
+
+    group('more than the server names at once', () {
+      final many = [
+        for (var i = 0; i < 120; i++) testLine('l$i', 'Line number $i'),
+      ];
+
+      Future<ProviderContainer> cutAnAct() async {
+        await repository().saveProduction(p);
+        final app = launch();
+        open(app, p, testScript([a, ...many]));
+        await save(app, p, testScript([a, ...many]));
+        server.recorded['p'] = {for (final line in many) line.id};
+        await save(app, p, testScript([a]));
+        await settle();
+        return app;
+      }
+
+      test('confirming every part removes them all', () async {
+        answer = (_) => asked.length > 6
+            ? ScriptSyncDecision.later
+            : ScriptSyncDecision.removeLinesAndRecordings;
+        await cutAnAct();
+        expect(asked, hasLength(3));
+        expect((asked.first as RecordedLinesIssue).mayBeMore, isTrue);
+        expect((asked.last as RecordedLinesIssue).mayBeMore, isFalse);
+        expect(server.texts('p'), ['To be']);
+        expect(server.recorded['p'], isEmpty);
+      });
+
+      test('a confirmed line that came back is asked about again', () async {
+        answer = (_) => asked.length == 1
+            ? ScriptSyncDecision.removeLinesAndRecordings
+            : ScriptSyncDecision.later;
+        final app = await cutAnAct();
+        expect(asked, hasLength(2));
+
+        // Back in the script, then removed once more.
+        await save(app, p, testScript([a, ...many]));
+        await save(app, p, testScript([a, ...many.skip(60)]));
+        asked.clear();
+        answer = (_) => asked.length == 1
+            ? ScriptSyncDecision.removeLinesAndRecordings
+            : ScriptSyncDecision.later;
+        open(app, _production('q'), null);
+        open(app, p, testScript([a, ...many.skip(60)]));
+        await settle();
+
+        expect(asked, hasLength(2), reason: '10 lines were not named yet');
+        expect(server.recorded['p'], hasLength(120));
+      });
     });
 
     test('an old server still names the lines, without removal', () async {

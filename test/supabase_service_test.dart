@@ -209,6 +209,26 @@ void main() {
     },
   );
 
+  test('discarding an upload that is a current take is told apart', () async {
+    Future<void> discard(String message) =>
+        _service(
+          (_) async =>
+              _json({'code': 'P0001', 'message': message}, statusCode: 400),
+        ).discardRecordingUpload(
+          productionId: productionId,
+          lineId: lineId,
+          userId: '77777777-7777-4777-8777-777777777777',
+          audioUrl:
+              'http://127.0.0.1:54321/storage/v1/object/public/recordings/'
+              '$productionId/Viola/$lineId/take.m4a',
+        );
+    await expectLater(
+      discard('Referenced recording objects cannot be discarded'),
+      throwsA(isA<RecordingInUseException>()),
+    );
+    await expectLater(discard('Else'), throwsA(isA<PostgrestException>()));
+  });
+
   test('storage failure remains queued and succeeds on retry', () async {
     const userId = '77777777-7777-4777-8777-777777777777';
     const cleanupId = '88888888-8888-4888-8888-888888888888';

@@ -511,5 +511,37 @@ void main() {
       ).getAllProductions();
       expect(signedIn.map((p) => p.id), contains('guest-prod-2'));
     });
+
+    test('takes made as a guest come along, those of others do not', () async {
+      final guest = ProductionRepository(db);
+      Recording take(String line) => Recording(
+        id: 'take-$line',
+        scriptLineId: line,
+        character: 'HAMLET',
+        localPath: '/nowhere/$line.m4a',
+        durationMs: 1,
+        recordedAt: DateTime(2026),
+      );
+      Production production(String id, String organizer) => Production(
+        id: id,
+        title: id,
+        organizerId: organizer,
+        createdAt: DateTime(2026),
+        status: ProductionStatus.draft,
+      );
+      await guest.saveProduction(production('guest', 'local'));
+      await guest.saveRecording('guest', take('l1'));
+      final ann = ProductionRepository(db, accountNamespace: 'ann');
+      await ann.saveProduction(production('anns', 'ann'));
+      await ann.saveRecording('anns', take('l2'));
+
+      await db.claimLegacyProductions('ben');
+
+      final ben = ProductionRepository(db, accountNamespace: 'ben');
+      expect((await ben.getRecordings('guest')).keys, ['l1']);
+      expect(await guest.getRecordings('other'), isEmpty);
+      expect(await ann.getRecordings('guest'), isEmpty);
+      expect(await ben.getRecordings('anns'), isEmpty);
+    });
   });
 }

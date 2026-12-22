@@ -372,7 +372,10 @@ class _RecordingsBrowserScreenState
         ),
         child: const Icon(Icons.delete, color: Colors.white),
       ),
-      confirmDismiss: (_) => _confirmDelete(line, shared: shared),
+      confirmDismiss: (_) async =>
+          await _confirmDelete(line, shared: shared) == true &&
+          mounted &&
+          _currentTake(recording) != null,
       onDismissed: (_) => _deleteRecording(recording),
       child: Card(
         margin: const EdgeInsets.only(bottom: 8),
@@ -686,7 +689,26 @@ class _RecordingsBrowserScreenState
     );
   }
 
-  Future<void> _deleteRecording(Recording recording) async {
+  /// [take] as it is now, or null when it is no longer the take of its line.
+  /// While the question was open it can have been shared or recorded again.
+  Recording? _currentTake(Recording take) {
+    final now = ref.read(recordingsProvider)[take.scriptLineId];
+    if (now?.id == take.id) return now;
+    if (now != null) {
+      ScaffoldMessenger.of(context).showAutoToast(
+        const SnackBar(
+          content: Text(
+            'That line was recorded again, so nothing was deleted.',
+          ),
+        ),
+      );
+    }
+    return null;
+  }
+
+  Future<void> _deleteRecording(Recording asked) async {
+    final recording = _currentTake(asked);
+    if (recording == null) return;
     final dlog = DebugLogService.instance;
     // Read providers before the first await: riverpod throws if `ref` is used
     // after the user navigates away mid-delete.
@@ -708,8 +730,9 @@ class _RecordingsBrowserScreenState
     // Provider state FIRST — remove() drops the row from state
     // synchronously before its own await, which is what lets the
     // Dismissible leave the tree this frame. File and cloud cleanup follow.
+    String? remoteUrl;
     try {
-      await notifier.remove(recording.scriptLineId);
+      remoteUrl = await notifier.remove(recording.scriptLineId);
     } catch (e) {
       dlog.logError(
         LogCategory.error,
@@ -749,6 +772,7 @@ class _RecordingsBrowserScreenState
     final cloudHandled = await _deleteCloudCopy(
       queue,
       recording,
+      remoteUrl ?? recording.remoteUrl,
       productionId,
     );
 
@@ -791,9 +815,9 @@ class _RecordingsBrowserScreenState
   Future<bool> _deleteCloudCopy(
     SyncQueue queue,
     Recording recording,
+    String? audioUrl,
     String? productionId,
   ) async {
-    final audioUrl = recording.remoteUrl;
     // A castmate's take cached on this device is not ours to delete from the
     // cloud; removing it here just stops it playing locally.
     if (productionId == null ||

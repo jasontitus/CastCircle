@@ -93,6 +93,33 @@ void main() {
     expect(await decision, ScriptSyncDecision.later);
   });
 
+  testWidgets('does not present a part of the lines as all of them', (
+    tester,
+  ) async {
+    await pumpApp(tester);
+    final decision = showScriptSyncIssueDialog(
+      RecordedLinesIssue(
+        productionId: 'p',
+        title: 'Hamlet',
+        mayBeMore: true,
+        lines: [
+          for (var i = 0; i < 50; i++)
+            RecordedLine(lineId: '$i', character: 'GHOST', text: 'Line $i'),
+        ],
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('At least 50 lines you removed are recorded'), findsOne);
+    expect(find.text('Remove these lines and their recordings'), findsOne);
+    expect(
+      find.textContaining('asked about any others next'),
+      findsNWidgets(2),
+    );
+    await tester.tap(find.text('Decide later'));
+    await tester.pumpAndSettle();
+    expect(await decision, ScriptSyncDecision.later);
+  });
+
   testWidgets('does not interrupt a rehearsal or a take', (tester) async {
     for (final route in ['/rehearsal', '/recording-studio']) {
       await tester.pumpWidget(const SizedBox());

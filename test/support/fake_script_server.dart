@@ -192,7 +192,9 @@ class FakeScriptServer implements ScriptCloud {
           ),
     ];
     if (blocked.isNotEmpty) {
-      throw RecordedLinesException(migrated ? blocked : const []);
+      throw RecordedLinesException(
+        migrated ? blocked.take(50).toList() : const [],
+      );
     }
     recorded[productionId]?.removeAll(removeRecorded);
     final revision = _store(productionId, newLines, newScenes);

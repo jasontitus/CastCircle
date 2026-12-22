@@ -117,8 +117,11 @@ class _RecordedLinesDialog extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final count = issue.lines.length;
+    final part = issue.mayBeMore;
     return _IssueDialog(
-      title: count == 1
+      title: part
+          ? 'At least $count lines you removed are recorded'
+          : count == 1
           ? 'A line you removed is recorded'
           : 'Lines you removed are recorded',
       explanation:
@@ -145,22 +148,32 @@ class _RecordedLinesDialog extends StatelessWidget {
               ],
             ),
           ),
-        // The server names at most 50 at a time.
-        if (count >= 50) const Text('There may be more after these.'),
       ],
       choices: [
         (
           ScriptSyncDecision.restoreLines,
-          count == 1 ? 'Put the line back' : 'Put the lines back',
-          'Your other changes are sent to your cast.',
+          part
+              ? 'Put these lines back'
+              : count == 1
+              ? 'Put the line back'
+              : 'Put the lines back',
+          part
+              ? 'You are asked about any others next.'
+              : 'Your other changes are sent to your cast.',
         ),
         if (issue.canRemove)
           (
             ScriptSyncDecision.removeLinesAndRecordings,
-            count == 1
+            part
+                ? 'Remove these lines and their recordings'
+                : count == 1
                 ? 'Remove the line and its recordings'
                 : 'Remove the lines and their recordings',
-            'The recordings are deleted for everyone. This cannot be undone.',
+            part
+                ? 'The recordings are deleted for everyone once you have '
+                      'been asked about any others next. This cannot be undone.'
+                : 'The recordings are deleted for everyone. This cannot be '
+                      'undone.',
           ),
       ],
     );

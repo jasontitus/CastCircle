@@ -102,7 +102,9 @@ void main() {
     var db = open(file);
     await db.customStatement(
       'INSERT INTO productions (id, title, organizer_id, account_namespace) '
-      "VALUES ('p', 'Hamlet', 'alice', 'alice')",
+      "VALUES ('p', 'Hamlet', 'alice', 'alice'), "
+      "('guest', 'Macbeth', 'local', '__guest__'), "
+      "('legacy', 'Lear', 'carol', '__legacy__')",
     );
     await db.customStatement(
       'INSERT INTO script_lines '
@@ -112,7 +114,10 @@ void main() {
     await db.customStatement(
       'INSERT INTO recordings '
       '(id, production_id, script_line_id, character, local_path, duration_ms) '
-      "VALUES ('r1', 'p', 'l1', 'HAMLET', '/old/r1.m4a', 900)",
+      "VALUES ('r1', 'p', 'l1', 'HAMLET', '/old/r1.m4a', 900), "
+      "('r2', 'guest', 'g1', 'MACBETH', '/old/r2.m4a', 900), "
+      "('r3', 'legacy', 'k1', 'LEAR', '/old/r3.m4a', 900), "
+      "('r4', 'deleted', 'd1', 'NOBODY', '/old/r4.m4a', 900)",
     );
     await db.customStatement(
       'INSERT INTO production_cloud_creates '
@@ -126,6 +131,7 @@ void main() {
     for (final table in added) {
       await db.customStatement('DROP TABLE $table');
     }
+    await db.customStatement('ALTER TABLE recordings DROP COLUMN owner');
     await db.customStatement('PRAGMA user_version = 12');
     await db.close();
 
@@ -139,6 +145,16 @@ void main() {
       expect(
         await db.customSelect('SELECT * FROM sync_queue_jobs').get(),
         hasLength(1),
+      );
+      final owners = await db
+          .customSelect('SELECT id, owner FROM recordings ORDER BY id')
+          .get();
+      expect(
+        {
+          for (final row in owners)
+            row.read<String>('id'): row.readNullable<String>('owner'),
+        },
+        {'r1': 'alice', 'r2': null, 'r3': null, 'r4': null},
       );
       // Nothing is known about earlier pushes, and that is what it says.
       expect(await repository.getScriptSyncState('p'), isNull);
