@@ -26,7 +26,9 @@ alter table auth.users owner to supabase_auth_admin;
 grant usage on schema auth to supabase_auth_admin;
 grant all on auth.users to postgres;
 create function auth.uid() returns uuid language sql stable as
-  $$ select nullif(current_setting('request.jwt.sub', true), '')::uuid $$;
+  $$ select coalesce(
+       nullif(current_setting('request.jwt.sub', true), ''),
+       nullif(current_setting('request.jwt.claims', true), '')::jsonb ->> 'sub')::uuid $$;
 create function auth.role() returns text language sql stable as
   $$ select current_user::text $$;
 
