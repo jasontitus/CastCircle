@@ -321,7 +321,7 @@ class _LineEditorState extends ConsumerState<LineEditor> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    if (widget.closeAfterSave) const _UndoBar(),
+                    if (widget.closeAfterSave) const UndoBar(),
                     if (isLowOcr(line)) _walk(context, script, line),
                     _typeAndCharacter(script, line, textScale),
                     const SizedBox(height: 12),
@@ -589,8 +589,8 @@ class _LineEditorState extends ConsumerState<LineEditor> {
 
 /// Undo inside the sheet, which covers the message at the bottom of the
 /// screen while it walks from line to line.
-class _UndoBar extends StatelessWidget {
-  const _UndoBar();
+class UndoBar extends StatelessWidget {
+  const UndoBar({super.key});
 
   @override
   Widget build(BuildContext context) {

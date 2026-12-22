@@ -134,9 +134,11 @@ class ScriptUndo {
     _undo();
   }
 
-  static void _offer(BuildContext context, ScriptUndo undo) {
+  /// Say what was done, for example "Line deleted", with a button that runs
+  /// [onUndo].
+  static void offer(BuildContext context, String message, VoidCallback onUndo) {
     withdraw();
-    current.value = undo;
+    final undo = current.value = ScriptUndo._(message, onUndo);
     _timer = Timer(offeredFor, () => current.value = null);
     // The offer is about what was just done: it does not wait behind older
     // messages.
@@ -144,7 +146,7 @@ class ScriptUndo {
       ..clearSnackBars()
       ..showAutoToast(
         SnackBar(
-          content: Text(undo.message),
+          content: Text(message),
           duration: offeredFor,
           action: SnackBarAction(
             label: 'Undo',
@@ -191,25 +193,22 @@ void applyScriptEdit(
     return;
   }
   final messenger = ScaffoldMessenger.of(ref.context);
-  ScriptUndo._offer(
-    ref.context,
-    ScriptUndo._(undoMessage, () {
-      if (!ref.context.mounted) return;
-      if (!_sameScript(script.state, updated)) {
-        messenger.showAutoToast(
-          const SnackBar(
-            content: Text(
-              "The script has changed since then, so this can't be undone.",
-            ),
+  ScriptUndo.offer(ref.context, undoMessage, () {
+    if (!ref.context.mounted) return;
+    if (!_sameScript(script.state, updated)) {
+      messenger.showAutoToast(
+        const SnackBar(
+          content: Text(
+            "The script has changed since then, so this can't be undone.",
           ),
-        );
-        return;
-      }
-      script.state = previous;
-      scheduleScriptSave(ref);
-      if (onUndo != null) unawaited(onUndo());
-    }),
-  );
+        ),
+      );
+      return;
+    }
+    script.state = previous;
+    scheduleScriptSave(ref);
+    if (onUndo != null) unawaited(onUndo());
+  });
 }
 
 /// Saving may replace the script object with an equal one, so compare what
