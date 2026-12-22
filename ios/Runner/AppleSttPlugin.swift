@@ -667,6 +667,18 @@ class AppleSttPlugin: NSObject {
         inputNode.removeTap(onBus: 0)
 
         let recordingFormat = inputNode.outputFormat(forBus: 0)
+        #if os(macOS)
+        // Without a microphone installTap raises, which Swift cannot catch.
+        guard recordingFormat.sampleRate > 0,
+              recordingFormat.channelCount > 0 else {
+            result(FlutterError(
+                code: "NO_INPUT",
+                message: "No microphone available",
+                details: nil
+            ))
+            return
+        }
+        #endif
         guard recordingPipeline.prepare(
             format: recordingFormat,
             frameCapacity: 4_096

@@ -101,9 +101,14 @@ class SttService {
   String _carriedTranscript = '';
   String _lastPartial = '';
 
-  /// Recognition sessions in a row that failed without hearing a word.
+  /// Recognition sessions in a row that failed, or were over at once, without
+  /// hearing a word.
   int _failures = 0;
   static const _maxFailures = 3;
+
+  /// More patience without an error: that is an audio input that changed, and
+  /// headphones may need a few moments to settle.
+  static const _maxQuickEnds = 5;
 
   /// A session that runs this long before it fails did listen. Phones also
   /// end one with an error when nobody has said anything yet, and an actor who
@@ -248,8 +253,10 @@ class SttService {
       },
       onDone: () {
         if (gen != _sessionGen) return;
-        _failures = failed && _lastPartial.isEmpty ? _failures + 1 : 0;
-        if (_continuous && _isListening && _failures < _maxFailures) {
+        final useless = failed || startedAt.elapsed < _quickFailure;
+        _failures = useless && _lastPartial.isEmpty ? _failures + 1 : 0;
+        final limit = failed ? _maxFailures : _maxQuickEnds;
+        if (_continuous && _isListening && _failures < limit) {
           // The recognizer auto-finalized (intra-utterance pause).
           // Carry the finalized text forward and restart so the
           // transcript keeps accumulating.

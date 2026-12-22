@@ -135,6 +135,12 @@ class FakeSpeechPlugin {
     await tester.pump();
   }
 
+  /// The audio input changed, so listening has to start anew.
+  Future<void> changeInput(WidgetTester tester) async {
+    await _send('onDone', {'sessionId': session});
+    await tester.pump();
+  }
+
   /// The system takes the audio away, as a phone call does.
   Future<void> interrupt() => _send('onAudioInterruption', {
     'state': 'began',
