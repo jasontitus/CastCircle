@@ -90,6 +90,33 @@ void main() {
       await app.close(tester);
     });
 
+    testWidgets('an input that keeps changing does not restart for ever', (
+      tester,
+    ) async {
+      await app.open(tester, script, character: 'FRANCISCO');
+      await app.settle(tester, const Duration(seconds: 1));
+      Future<bool> listensAgain() async {
+        final before = app.speech.session;
+        await app.speech.changeInput(tester);
+        for (var i = 0; i < 20; i++) {
+          await app.settle(tester, const Duration(milliseconds: 200));
+          if (app.speech.session != before) return true;
+        }
+        return false;
+      }
+
+      // Headphones being connected.
+      for (var i = 0; i < 3; i++) {
+        expect(await listensAgain(), isTrue);
+      }
+      expect(find.textContaining('Stopped listening.'), findsNothing);
+
+      for (var i = 0; i < 10 && await listensAgain(); i++) {}
+      expect(find.textContaining('Stopped listening.'), findsOneWidget);
+      expect(app.lineIndex, 1);
+      await app.close(tester);
+    });
+
     testWidgets('a recognizer that keeps failing is reported', (tester) async {
       await app.open(tester, script, character: 'FRANCISCO');
       await app.settle(tester, const Duration(seconds: 1));

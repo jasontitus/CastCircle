@@ -5,16 +5,31 @@ import 'package:castcircle/data/services/sync_queue.dart';
 import 'package:castcircle/features/recording_studio/studio_recorder.dart';
 import 'package:just_audio/just_audio.dart';
 
-/// Notes what is played.
+/// Notes what is played, with the habits of just_audio: it still counts as
+/// playing once a take has ended, and a player that counts as playing starts
+/// by itself as soon as a file is loaded.
 class FakePlayer implements AudioPlayer {
   final played = <String>[];
 
   /// How long opening a file takes.
   Duration loading = Duration.zero;
-  String? _path;
 
   @override
-  Stream<PlayerState> get playerStateStream => const Stream.empty();
+  bool playing = false;
+  var _state = ProcessingState.idle;
+  String? _path;
+  final _states = StreamController<PlayerState>.broadcast();
+
+  void _emit() => _states.add(PlayerState(playing, _state));
+
+  /// The take has been heard to its end.
+  void finish() {
+    _state = ProcessingState.completed;
+    _emit();
+  }
+
+  @override
+  Stream<PlayerState> get playerStateStream => _states.stream;
   @override
   Future<Duration?> setFilePath(
     String filePath, {
@@ -24,17 +39,36 @@ class FakePlayer implements AudioPlayer {
   }) async {
     if (loading > Duration.zero) await Future<void>.delayed(loading);
     _path = filePath;
+    _state = ProcessingState.ready;
+    if (playing) played.add(filePath);
     return const Duration(seconds: 1);
   }
 
   @override
-  Future<void> play() async => played.add(_path!);
+  Future<void> play() async {
+    if (playing) return;
+    playing = true;
+    played.add(_path!);
+  }
+
+  @override
+  Future<void> pause() async {
+    if (!playing) return;
+    playing = false;
+    _emit();
+  }
+
   @override
   Future<void> setSpeed(double speed) async {}
   @override
   Future<void> setVolume(double volume) async {}
   @override
-  Future<void> stop() async {}
+  Future<void> stop() async {
+    playing = false;
+    _state = ProcessingState.idle;
+    _emit();
+  }
+
   @override
   Future<void> dispose() async {}
   @override
@@ -53,6 +87,16 @@ class FakeRecorder implements StudioRecorder {
 
   /// A phone call: the recorder pauses by itself.
   void interrupt() => _interruptions.add(null);
+
+  /// The microphone cannot be opened, which Android only tells afterwards.
+  void fail() {
+    recording = false;
+    File(path!).deleteSync();
+    _interruptions.addError(StateError('microphone is busy'));
+  }
+
+  /// [fail] before [start] has even answered.
+  bool failWhileStarting = false;
 
   @override
   Stream<void> get interruptions => _interruptions.stream;
@@ -74,6 +118,10 @@ class FakeRecorder implements StudioRecorder {
     // Real recorders open the file at once and fill it as they go.
     File(path).writeAsBytesSync([1, 2, 3]);
     recording = true;
+    if (failWhileStarting) {
+      fail();
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+    }
   }
 
   @override

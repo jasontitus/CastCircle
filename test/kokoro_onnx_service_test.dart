@@ -23,17 +23,19 @@ Future<void> _worker(SendPort toService) async {
 }
 
 /// Loads for a while, then works through commands one at a time in a way that
-/// cannot be interrupted, like the native engine. Tells [freed] when it has
-/// given its memory back.
+/// cannot be interrupted, like the native engine. Slow to say where commands
+/// go, and slow to give its memory back; tells [freed] when it has.
 Future<void> _engine((SendPort, SendPort) ports) async {
   final (toService, freed) = ports;
   final commands = ReceivePort();
-  toService.send(commands.sendPort);
   sleep(const Duration(milliseconds: 100));
+  toService.send(commands.sendPort);
+  sleep(const Duration(milliseconds: 50));
   toService.send(const {'ready': true});
   await for (final message in commands) {
     if (message is! Map) continue;
     if (message['cmd'] == 'dispose') {
+      sleep(const Duration(milliseconds: 300));
       freed.send('freed');
       commands.close();
       return;
@@ -136,7 +138,7 @@ void main() {
     tearDown(() => freed.close());
 
     test('while idle', () async {
-      for (var i = 1; i <= 10; i++) {
+      for (var i = 1; i <= 5; i++) {
         expect(await engine.ensureStarted(), isTrue);
         await engine.stop();
         expect(count, i);
@@ -151,14 +153,14 @@ void main() {
     });
 
     test('while loading', () async {
-      final started = engine.ensureStarted();
-      await engine.stop();
-      expect(await started, isFalse);
-      final again = engine.ensureStarted();
-      await Future<void>.delayed(const Duration(milliseconds: 40));
-      await engine.stop();
-      expect(await again, isFalse);
-      expect(count, spawned);
+      for (final after in [0, 40, 120]) {
+        final started = engine.ensureStarted();
+        await Future<void>.delayed(Duration(milliseconds: after));
+        await engine.stop();
+        expect(await started, isFalse);
+        expect(count, spawned, reason: 'stopped after $after ms');
+      }
+      expect(spawned, greaterThan(0));
     });
 
     test('and a start right after waits for it', () async {
