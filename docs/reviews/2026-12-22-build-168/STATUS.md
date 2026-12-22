@@ -28,6 +28,17 @@ The main ones fixed:
   account were told to wait for an email.
 - The invite is now also kept when the app is closed.
 
+A last check of the data fixes found no take that is lost when updating from
+build 168. Two rare defects are known and still open:
+
+- Choosing "Keep old" while the new take is still uploading in the background
+  can leave the cast with the new take. Fix: when a background upload ends and
+  the line's local take is a different one that is already shared, upload the
+  local take again (`launchRecordingSync` in `production_providers.dart`).
+- On a shared device with a very old joined production that build 168 never
+  restored, its takes can go to the next account that signs in. Fix: set the
+  owner of unowned takes in `ProductionRepository.saveProduction`.
+
 ## Reliability
 
 | Finding | Result |
