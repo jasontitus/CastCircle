@@ -862,13 +862,12 @@ class _ScriptImportScreenState extends ConsumerState<ScriptImportScreen> {
     try {
       await _commitStagedPdf();
       if (!mounted) return;
-      ref.read(currentScriptProvider.notifier).state = script;
+      await persistScript(ref, imported: script);
       AnalyticsService.instance.logScriptImported(
         format: _importedPdfPath != null ? 'pdf' : 'text',
         lineCount: script.lines.length,
         characterCount: script.characters.length,
       );
-      await persistScript(ref);
       if (!mounted) return;
       // In place of this screen: going back to it would offer the import
       // again, over any edits made since.

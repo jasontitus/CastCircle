@@ -5,7 +5,9 @@ import 'package:castcircle/data/models/script_models.dart';
 import 'package:castcircle/data/services/paddle_ocr_channel.dart';
 import 'package:castcircle/data/services/script_import_service.dart';
 import 'package:castcircle/features/script_import/ocr_review_screen.dart';
+import 'package:castcircle/main.dart' show databaseProvider;
 import 'package:castcircle/providers/production_providers.dart';
+import 'package:castcircle/providers/script_saver.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -148,6 +150,32 @@ void main() {
       t.getTopLeft(find.text('Import PDF')).dy,
       lessThan(t.getTopLeft(find.text('Import Text File')).dy),
     );
+    await app.close();
+  });
+
+  testWidgets('an import that cannot be stored is not added later', (t) async {
+    final (app, service) = await openImport(t);
+    final db = app.container.read(databaseProvider);
+    await t.runAsync(
+      () => db.customStatement(
+        'CREATE TRIGGER full BEFORE INSERT ON script_lines '
+        "BEGIN SELECT RAISE(ABORT, 'disk is full'); END",
+      ),
+    );
+    await tapText(t, app, 'Import PDF');
+    service.result.complete(demoScript());
+    await app.settle();
+    await tapText(t, app, 'Accept Script');
+    expect(find.textContaining("hasn't been added"), findsOneWidget);
+    expect(app.container.read(currentScriptProvider), isNull);
+
+    await t.runAsync(() async {
+      await db.customStatement('DROP TRIGGER full');
+      await app.container.read(scriptSaverProvider).flush();
+      expect(await db.select(db.scriptLines).get(), isEmpty);
+    });
+    await tapText(t, app, 'Accept Script');
+    expect(app.location, contains('/production'));
     await app.close();
   });
 

@@ -1056,18 +1056,25 @@ class ScriptPersistResult {
 /// Persist the current script locally, then return a truthful cloud outcome.
 /// Local persistence failures throw. Cloud failures are returned to the caller
 /// so each UI operation can render exactly one result message.
-Future<ScriptPersistResult> persistScript(WidgetRef ref) async {
+///
+/// An [imported] script takes the place of the current one, unless it cannot
+/// be stored: then everything stays as it was.
+Future<ScriptPersistResult> persistScript(
+  WidgetRef ref, {
+  ParsedScript? imported,
+}) async {
   final trace = PerfService.instance.startTrace('persist_script');
   try {
-    final script = ref.read(currentScriptProvider);
+    final script = imported ?? ref.read(currentScriptProvider);
     final production = ref.read(currentProductionProvider);
     if (script == null || production == null) {
       return const ScriptPersistResult(ScriptPersistStatus.nothingToSave);
     }
 
-    final result = await ref
-        .read(scriptSaverProvider)
-        .save(production, script, askAgain: true);
+    final saver = ref.read(scriptSaverProvider);
+    final result = await (imported == null
+        ? saver.save(production, script, askAgain: true)
+        : saver.replace(production, script));
     switch (result.status) {
       case ScriptPersistStatus.cloudSynced:
         AnalyticsService.instance.logCloudSynced(direction: 'push');
@@ -1620,10 +1627,13 @@ List<ScriptScene> _buildScenesFromLines(List<ScriptLine> lines) {
 /// Load a saved script from the database for the given production.
 /// Falls back to the backup copy if the Drift DB returns empty.
 /// (Cloud fallback is handled by the join flow, not here.)
+/// An edit that could not be stored yet is newer than either.
 Future<ParsedScript?> loadPersistedScript(
   WidgetRef ref,
   String productionId,
 ) async {
+  final unsaved = ref.read(scriptSaverProvider).unsavedScript(productionId);
+  if (unsaved != null) return unsaved;
   final repo = ref.read(productionRepositoryProvider);
   var lines = await repo.getScriptLines(productionId);
   final scenes = await repo.getScenes(productionId);

@@ -1194,6 +1194,11 @@ class AppDatabase extends _$AppDatabase {
     ],
   );
 
+  Future<void> removeScriptSyncState(String productionId) => customStatement(
+    'DELETE FROM script_sync_state WHERE production_id = ?',
+    [productionId],
+  );
+
   Future<List<ScriptPushRow>> loadScriptPushes({
     String? productionId,
     String? account,

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:castcircle/data/database/app_database.dart' show AppDatabase;
 import 'package:castcircle/data/models/production_models.dart';
@@ -103,6 +104,12 @@ void main() {
 
   Future<void> settle() => pumpEventQueue(times: 200);
 
+  Future<void> diskFull() => db.customStatement(
+    'CREATE TRIGGER full BEFORE INSERT ON script_lines '
+    "BEGIN SELECT RAISE(ABORT, 'disk is full'); END",
+  );
+  Future<void> spaceFreed() => db.customStatement('DROP TRIGGER full');
+
   final p = _production('p');
   final a = testLine('a', 'To be');
   final b = testLine('b', 'or not to be');
@@ -202,6 +209,59 @@ void main() {
       expect(server.texts('p'), contains('or maybe'));
     });
 
+    test('an edit made while the one before is being written', () async {
+      final app = await synced();
+      final saver = app.read(scriptSaverProvider);
+      final busy = Completer<void>();
+      final other = db.transaction(() => busy.future);
+      final first = saver.save(p, edited('first'));
+      await settle();
+      saver.schedule(p, edited('second'), const Duration(minutes: 1));
+      busy.complete();
+      await other;
+      await first;
+      expect(await stored('p'), contains('first'));
+
+      await saver.flush();
+      expect(await stored('p'), contains('second'));
+      expect(server.texts('p'), contains('second'));
+    });
+
+    test('an import that cannot be stored leaves everything as it was, '
+        'also later', () async {
+      final app = await synced();
+      final saver = app.read(scriptSaverProvider)
+        ..schedule(p, edited('waiting'), const Duration(minutes: 1));
+      app.read(currentScriptProvider.notifier).state = edited('waiting');
+      final before = app.read(currentScriptProvider);
+      final imported = testScript([
+        testLine('n1', 'To be'),
+        testLine('n2', 'Another play entirely'),
+      ]);
+      await diskFull();
+      await expectLater(saver.replace(p, imported), throwsA(anything));
+      expect(app.read(currentScriptProvider), same(before));
+
+      await spaceFreed();
+      saver.didChangeAppLifecycleState(AppLifecycleState.paused);
+      await settle();
+      expect(await stored('p'), contains('waiting'));
+      expect(server.texts('p'), contains('waiting'));
+    });
+
+    test('a first import that cannot be stored is not on screen', () async {
+      await repository().saveProduction(p);
+      final app = launch();
+      open(app, p, null);
+      await diskFull();
+      final saver = app.read(scriptSaverProvider);
+      await expectLater(saver.replace(p, original), throwsA(anything));
+      expect(app.read(currentScriptProvider), isNull);
+      await spaceFreed();
+      await saver.flush();
+      expect(await stored('p'), isEmpty);
+    });
+
     test('a failed save is tried again and lines never change owner', () async {
       final app = await synced();
       final q = _production('q');
@@ -283,6 +343,24 @@ void main() {
       connectivity.add([ConnectivityResult.wifi]);
       await settle();
       expect(server.texts('p'), contains('or maybe'));
+    });
+
+    test("an account change in the middle keeps the other's edits", () async {
+      final app = await synced();
+      final q = _production('q');
+      await repository().saveProduction(q);
+      server.offline = StateError('no network');
+      await save(app, p, edited('or maybe'));
+      await save(app, q, testScript([testLine('z', 'Other play')]));
+      server.offline = null;
+      server.duringNextSave = () async => server.userId = 'someone';
+      await app.read(scriptSaverProvider).drain();
+      expect(server.texts('p'), contains('or maybe'));
+      expect(server.texts('q'), isEmpty, reason: 'someone may not send it');
+
+      server.userId = 'me';
+      await app.read(scriptSaverProvider).drain();
+      expect(server.texts('q'), ['Other play']);
     });
 
     test('an edit made during a push is not marked as sent', () async {
@@ -556,6 +634,112 @@ void main() {
     });
   });
 
+  group("a castmate's edits on the organizer's device", () {
+    Future<void> castmateEdits(ParsedScript script) async {
+      server.userId = 'castmate';
+      expect(
+        await save(launch(account: 'castmate'), p, script),
+        ScriptPersistStatus.cloudSkipped,
+      );
+      server.userId = 'me';
+    }
+
+    test('are not sent without asking', () async {
+      await synced();
+      await castmateEdits(edited('theirs'));
+
+      final mine = launch();
+      open(mine, p, edited('theirs'));
+      await settle();
+      expect(server.texts('p'), contains('or not to be'));
+      expect((asked.single as ScriptConflictIssue).localLines[1].text, 'theirs');
+
+      // Not decided, and the organizer goes on working after a restart.
+      final later = launch();
+      await save(
+        later,
+        p,
+        testScript([a, b.copyWith(text: 'theirs'), c.copyWith(text: 'mine')]),
+      );
+      expect(server.texts('p'), contains('or not to be'));
+
+      answer = (_) => ScriptSyncDecision.useCastVersion;
+      open(later, p, later.read(currentScriptProvider));
+      await settle();
+      expect(await stored('p'), contains('or not to be'));
+      expect(server.texts('p'), contains('or not to be'));
+    });
+
+    test('are asked about too when the organizer edits first', () async {
+      await synced();
+      await castmateEdits(edited('theirs'));
+      expect(
+        await save(
+          launch(),
+          p,
+          testScript([a, b.copyWith(text: 'theirs'), c.copyWith(text: 'mine')]),
+        ),
+        ScriptPersistStatus.cloudFailed,
+      );
+      expect(server.texts('p'), contains('or not to be'));
+    });
+
+    test('raise no question when nothing changed', () async {
+      await synced();
+      await castmateEdits(original);
+      open(launch(), p, original);
+      await settle();
+      expect(asked, isEmpty);
+    });
+  });
+
+  test('a new version from the web keeps pages and scan quality', () async {
+    ScriptLine scanned(ScriptLine line, int page) => line.copyWith(
+      sourcePage: () => page,
+      sourceLineOnPage: () => 7,
+      ocrConfidence: () => 0.5,
+    );
+    final imported = testScript([
+      scanned(a, 1),
+      scanned(b, 2),
+      scanned(c, 3),
+    ], original.scenes);
+    await repository().saveProduction(p);
+    final app = launch();
+    open(app, p, imported);
+    await save(app, p, imported);
+    server.editElsewhere('p', edited('or maybe'));
+
+    open(app, _production('q'), null);
+    open(app, p, imported);
+    await settle();
+    for (final lines in [
+      app.read(currentScriptProvider)!.lines,
+      await repository().getScriptLines('p'),
+    ]) {
+      expect(lines[1].text, 'or maybe');
+      expect([for (final l in lines) l.sourcePage], [1, 2, 3]);
+      expect([for (final l in lines) l.sourceLineOnPage], [7, 7, 7]);
+      // The doubt was about the words that have been replaced.
+      expect([for (final l in lines) l.ocrConfidence], [0.5, null, 0.5]);
+    }
+    server.calls.clear();
+    final adopted = app.read(currentScriptProvider);
+    open(app, _production('q'), null);
+    open(app, p, adopted);
+    await settle();
+    expect(server.calls, ['head'], reason: 'nothing to send');
+
+    // The same when it is fetched from the menu.
+    server.editElsewhere('p', edited('or perhaps'));
+    final cloud = scriptFromCloud('Hamlet', await server.fetchScript('p'));
+    app.read(currentScriptProvider.notifier).state = cloud;
+    await app.read(scriptSaverProvider).storeWithoutPush('p', cloud);
+    final shown = app.read(currentScriptProvider)!.lines;
+    expect(shown[1].text, 'or perhaps');
+    expect([for (final l in shown) l.sourcePage], [1, 2, 3]);
+  });
+
   group('the session ends while the script is open', () {
     Future<ProviderContainer> signedOutWithUnsentEdit() async {
       final app = await synced();
@@ -669,13 +853,16 @@ void main() {
     });
 
     test('removing the line removes its recordings, own take too', () async {
+      final folder = Directory.systemTemp.createTempSync('script_saver_test');
+      addTearDown(() => folder.deleteSync(recursive: true));
+      final file = File('${folder.path}/take.m4a')..createSync();
       await repository().saveRecording(
         'p',
         Recording(
           id: 'take',
           scriptLineId: 'b',
           character: 'HAMLET',
-          localPath: '/nowhere/take.m4a',
+          localPath: file.path,
           durationMs: 1,
           recordedAt: DateTime(2026),
         ),
@@ -686,6 +873,7 @@ void main() {
       expect(server.texts('p'), ['To be', 'new end']);
       expect(server.recorded['p'], isEmpty);
       expect(await repository().getRecordings('p'), isEmpty);
+      expect(file.existsSync(), isFalse);
     });
 
     group('more than the server names at once', () {

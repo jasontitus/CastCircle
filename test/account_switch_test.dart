@@ -197,6 +197,40 @@ void main() {
     expect(listeners, after);
   });
 
+  testWidgets('an edit that could not be stored is still there after opening '
+      'another production', (tester) async {
+    final ref = await launch(tester);
+    await real(tester, () async {
+      await signIn(ref, 'anna');
+      final p = _production('p', organizer: 'anna');
+      final q = _production('q', organizer: 'anna');
+      await ref.read(productionsProvider.notifier).addAll([p, q]);
+      setCurrentProduction(ref, p, script: testScript([testLine('l1', 'Old')]));
+      await persistScript(ref);
+
+      await db.customStatement(
+        'CREATE TRIGGER full BEFORE INSERT ON script_lines '
+        "BEGIN SELECT RAISE(ABORT, 'disk is full'); END",
+      );
+      ref.read(currentScriptProvider.notifier).state = testScript([
+        testLine('l1', 'New'),
+      ]);
+      await flushScriptSave(ref);
+      setCurrentProduction(ref, q);
+      await pumpEventQueue();
+      setCurrentProduction(ref, p);
+      final script = await loadPersistedScript(ref, 'p');
+      expect(script!.lines.single.text, 'New');
+
+      // Somebody else on this device sees what is stored.
+      await signOut(ref);
+      await signIn(ref, 'ben');
+      final stored = await loadPersistedScript(ref, 'p');
+      expect(stored!.lines.single.text, 'Old');
+      await db.customStatement('DROP TRIGGER full');
+    });
+  });
+
   testWidgets('an edit survives leaving the editor at once', (tester) async {
     final open = ValueNotifier(true);
     addTearDown(open.dispose);

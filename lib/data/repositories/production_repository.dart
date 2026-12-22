@@ -344,9 +344,16 @@ class ProductionRepository {
     if (account != null) await _captureBaseline(productionId);
     await _writeScriptLines(productionId, lines);
     await _writeScenes(productionId, scenes);
-    if (account == null) return true;
     final synced = (await getScriptSyncState(productionId))?.content;
     final content = ScriptContent.of(lines, scenes);
+    if (account == null) {
+      // The organizer may use this device too. Without a known cloud version
+      // they are asked before edits that are not theirs reach the cast.
+      if (synced != null && !content.isUnchangedIn(synced)) {
+        await _db.removeScriptSyncState(productionId);
+      }
+      return true;
+    }
     if (unsent == null &&
         synced != null &&
         synced.sameLines(content) &&
