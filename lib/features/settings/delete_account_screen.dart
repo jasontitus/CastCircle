@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_riverpod/legacy.dart' show StateProvider;
 import 'package:go_router/go_router.dart';
 
 import '../../core/responsive.dart';
@@ -14,6 +15,9 @@ import '../cast_manager/share_production.dart';
 import 'sign_out.dart';
 
 const _supportEmail = 'jason@tiltastech.com';
+
+/// A deletion is running, so the app must not leave the account by itself.
+final deletingAccountProvider = StateProvider<bool>((ref) => false);
 
 /// Settings > Account > Delete account. Shows what goes, asks twice, deletes.
 class DeleteAccountScreen extends ConsumerStatefulWidget {
@@ -116,6 +120,16 @@ class _DeleteAccountScreenState extends ConsumerState<DeleteAccountScreen> {
     );
     if (confirmed != true || !mounted) return;
 
+    final running = ref.read(deletingAccountProvider.notifier);
+    running.state = true;
+    try {
+      await _delete();
+    } finally {
+      if (running.mounted) running.state = false;
+    }
+  }
+
+  Future<void> _delete() async {
     setState(() {
       _deleting = true;
       _error = null;

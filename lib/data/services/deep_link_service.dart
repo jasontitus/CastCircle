@@ -122,7 +122,9 @@ class DeepLinkService {
     // Check for initial link (cold start) with a timeout —
     // app_links can hang on some iOS betas.
     try {
-      final initialUri = await _appLinks.getInitialLink().timeout(
+      // The latest, not the initial one: when iOS rebuilds the window in a
+      // running app, the plugin still holds the very first link.
+      final initialUri = await _appLinks.getLatestLink().timeout(
         const Duration(seconds: 2),
       );
       if (initialUri != null) {

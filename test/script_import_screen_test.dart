@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:castcircle/data/models/script_models.dart';
 import 'package:castcircle/data/services/paddle_ocr_channel.dart';
 import 'package:castcircle/data/services/script_import_service.dart';
+import 'package:castcircle/data/services/voice_config_service.dart';
 import 'package:castcircle/features/script_import/ocr_review_screen.dart';
 import 'package:castcircle/main.dart' show databaseProvider;
 import 'package:castcircle/providers/production_providers.dart';
@@ -367,6 +368,33 @@ void main() {
     expect(find.byType(OcrReviewScreen), findsOneWidget);
     await check();
     handle.dispose();
+    await app.close();
+  });
+
+  testWidgets('the dialect only syncs for a production that is shared', (
+    t,
+  ) async {
+    final (app, service) = await openImport(t);
+    await tapText(t, app, 'Import PDF');
+    service.result.complete(demoScript());
+    await app.settle();
+    Future<Object?> pending(String id) => t.runAsync<Object?>(
+      () => VoiceConfigService.instance.getPendingVoiceCloudSync(id),
+    );
+
+    await tapText(t, app, 'British English');
+    final local = app.container.read(currentProductionProvider)!;
+    expect(local.locale, 'en-GB');
+    expect(find.textContaining('sync'), findsNothing);
+    expect(await pending(local.id), isNull);
+
+    app.container.read(activeAccountNamespaceProvider.notifier).state = 'me';
+    app.container.read(currentProductionProvider.notifier).state =
+        testProduction(id: 'shared', organizerId: 'me');
+    await app.settle();
+    await tapText(t, app, 'British English');
+    expect(find.textContaining('sign in to sync'), findsOneWidget);
+    expect(await pending('shared'), isNotNull);
     await app.close();
   });
 }

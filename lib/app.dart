@@ -229,12 +229,14 @@ const _workPages = {
   '/import',
   '/editor',
   '/cast-setup',
-  '/delete-account',
 };
 
 class _CastCircleAppState extends ConsumerState<CastCircleApp> {
   StreamSubscription<PendingJoin>? _deepLinkSub;
   StreamSubscription<AuthState>? _authSub;
+
+  /// Whose session it was, known before that account's data has been read.
+  String? _sessionUserId;
   String? _routedUserId;
   String? _restoringUserId;
   String? _restoredUserId;
@@ -253,6 +255,9 @@ class _CastCircleAppState extends ConsumerState<CastCircleApp> {
     ref.listenManual(pendingJoinProvider, (_, next) {
       final prefs = ref.read(sharedPreferencesProvider);
       unawaited(PendingJoinStore(prefs).save(next));
+    });
+    ref.listenManual(deletingAccountProvider, (_, _) {
+      _leaveEndedSessionSoon();
     });
     _setupDeepLinks();
     unawaited(_watchSupabaseAuth());
@@ -274,9 +279,9 @@ class _CastCircleAppState extends ConsumerState<CastCircleApp> {
     _authSub = supabase.authStateChanges.listen(
       (state) {
         final userId = state.session?.user.id;
-        if (userId == null &&
-            _routedUserId != null &&
-            !ref.read(signingOutProvider)) {
+        final hadSession = _sessionUserId != null;
+        _sessionUserId = userId;
+        if (userId == null && hadSession && !ref.read(signingOutProvider)) {
           _onSessionEnded();
           return;
         }
@@ -294,6 +299,7 @@ class _CastCircleAppState extends ConsumerState<CastCircleApp> {
             stack,
           ),
     );
+    _sessionUserId ??= supabase.currentUser?.id;
     await _applyAccountIdentity(supabase.currentUser?.id);
   }
 
@@ -324,9 +330,10 @@ class _CastCircleAppState extends ConsumerState<CastCircleApp> {
       _sessionEnded = false; // signed out on purpose in the meantime
       return;
     }
-    if (_pages.currentConfiguration.matches.any(
-      (page) => _workPages.contains(page.matchedLocation),
-    )) {
+    if (ref.read(deletingAccountProvider) ||
+        _pages.currentConfiguration.matches.any(
+          (page) => _workPages.contains(page.matchedLocation),
+        )) {
       return;
     }
     _sessionEnded = false;

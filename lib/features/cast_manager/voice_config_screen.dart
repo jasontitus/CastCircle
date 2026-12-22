@@ -12,8 +12,7 @@ import '../../data/services/tts_service.dart';
 import '../../data/services/voice_config_service.dart';
 import '../../providers/production_providers.dart';
 import '../../core/toast.dart';
-import '../script_editor/script_edit.dart' show canEditScriptProvider;
-import 'share_production.dart' show isOnThisDeviceOnly;
+import '../script_editor/script_edit.dart' show voicesGoToCastProvider;
 
 bool shouldTrackVoiceCloudSync({
   required bool isSignedIn,
@@ -52,10 +51,7 @@ class _VoiceConfigScreenState extends ConsumerState<VoiceConfigScreen> {
     _loadConfig();
   }
 
-  /// Only the organizer's choice goes to the cast. On anyone else's phone, and
-  /// in a production that is not shared, it is a setting of this device.
-  bool _goesToCast(Production production) =>
-      !isOnThisDeviceOnly(production) && ref.read(canEditScriptProvider);
+  bool get _goesToCast => ref.read(voicesGoToCastProvider);
 
   Future<void> _loadConfig() async {
     final production = ref.read(currentProductionProvider);
@@ -65,7 +61,7 @@ class _VoiceConfigScreenState extends ConsumerState<VoiceConfigScreen> {
       final preset = await _voiceConfig.getPreset(production.id);
       final genders = await _voiceConfig.getGenders(production.id);
       var pending = await _voiceConfig.getPendingVoiceCloudSync(production.id);
-      if (pending != null && !_goesToCast(production)) {
+      if (pending != null && !_goesToCast) {
         // Left by builds that tried to send this to the cast.
         await _voiceConfig.clearPendingVoiceCloudSyncIfMatches(
           production.id,
@@ -320,9 +316,7 @@ class _VoiceConfigScreenState extends ConsumerState<VoiceConfigScreen> {
           await _voiceConfig.getPendingVoiceCloudSync(productionId) != null;
       final production = ref.read(currentProductionProvider);
       final goesToCast =
-          production != null &&
-          production.id == productionId &&
-          _goesToCast(production);
+          production != null && production.id == productionId && _goesToCast;
       final shouldTrackCloudSync =
           goesToCast &&
           shouldTrackVoiceCloudSync(
@@ -641,7 +635,7 @@ class _VoiceConfigScreenState extends ConsumerState<VoiceConfigScreen> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(
-            _goesToCast(production)
+            _goesToCast
                 ? 'Changing the dialect also updates the default voice preset '
                       'and syncs to all cast members.'
                 : 'Changing the dialect also updates the default voice preset, '
@@ -690,7 +684,7 @@ class _VoiceConfigScreenState extends ConsumerState<VoiceConfigScreen> {
     try {
       final hadPending =
           await _voiceConfig.getPendingVoiceCloudSync(production.id) != null;
-      final goesToCast = _goesToCast(production);
+      final goesToCast = _goesToCast;
       final shouldTrackCloudSync =
           goesToCast &&
           shouldTrackVoiceCloudSync(

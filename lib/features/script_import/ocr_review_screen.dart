@@ -198,7 +198,13 @@ class _OcrReviewScreenState extends State<OcrReviewScreen> {
       _notScriptLines.where((l) => !_removedIds.contains(l.id)).length;
 
   void _saveEdit(ScriptLine line) {
-    final text = _controllerFor(line).text.trim();
+    final controller = _controllerFor(line);
+    final text = controller.text.trim();
+    if (text.isEmpty) {
+      // Nothing left of it, so there is no line to keep.
+      _removeLine(line, onUndone: () => controller.text = line.text);
+      return;
+    }
     setState(() {
       // Editing resolves the review flag for this line.
       _byId[line.id] = _byId[line.id]!.copyWith(
@@ -529,6 +535,8 @@ class _OcrReviewScreenState extends State<OcrReviewScreen> {
       if (controller != null) {
         current = current.copyWith(text: controller.text.trim());
       }
+      // Emptied here: they meant to take the line out.
+      if (current.text.trim().isEmpty && line.text.trim().isNotEmpty) continue;
       result.add(current);
     }
     Navigator.of(context).pop(OcrReviewResult(result));
