@@ -1897,7 +1897,7 @@ let savePaused = false;       // the person chose "Decide later"; only Save resu
 let saveInFlight = null;
 
 // Inline editing
-let inlineEditingIndex = -1;
+let inlineEdit = null;         // {lineId, textEl} while a line is typed in place
 
 // Join screen
 let joinProductionId = null;
@@ -2028,6 +2028,7 @@ function restoreSnapshot(json) {
 }
 
 function pushUndo() {
+  commitInlineEdit(); // an edit of its own, before the one that starts now
   undoStack.push(snapshot());
   if (undoStack.length > MAX_UNDO) undoStack.shift();
   redoStack.length = 0;
@@ -2035,21 +2036,25 @@ function pushUndo() {
 }
 
 function undo() {
+  commitInlineEdit();
   if (undoStack.length === 0 || !mayEdit()) return;
   redoStack.push(snapshot());
   restoreSnapshot(undoStack.pop());
   selectedIndices.clear();
   markDirty();
+  updateUndoRedoButtons();
   render();
   toast('Undo');
 }
 
 function redo() {
+  commitInlineEdit();
   if (redoStack.length === 0 || !mayEdit()) return;
   undoStack.push(snapshot());
   restoreSnapshot(redoStack.pop());
   selectedIndices.clear();
   markDirty();
+  updateUndoRedoButtons();
   render();
   toast('Redo');
 }
@@ -2068,7 +2073,7 @@ function scheduleAutoSave(delay = AUTO_SAVE_DELAY) {
   autoSaveTimer = setTimeout(async () => {
     if (!isDirty || savePaused || !currentProductionId || !currentUser) return;
     // Never interrupt typing: a save can end in a question.
-    if (inlineEditingIndex >= 0 || document.querySelector('.modal-overlay.open')) {
+    if (isTyping() || document.querySelector('.modal-overlay.open')) {
       scheduleAutoSave();
       return;
     }
@@ -2172,6 +2177,12 @@ async function doAuth() {
     const { user, session } = unwrap(isSignUp
       ? await sb.auth.signUp({ email, password })
       : await sb.auth.signInWithPassword({ email, password }));
+    if (!session && user?.identities?.length === 0) {
+      // The server does not say that an address is taken, and sends no email.
+      toggleAuthMode();
+      showAuthMessage('You may already have an account. Sign in, or use Forgot password.');
+      return;
+    }
     if (!session) {
       showCheckEmail(email);
       return;
@@ -2179,7 +2190,8 @@ async function doAuth() {
     currentUser = user;
     if (!await autoOpenFromUrl()) await showProductionScreen();
   } catch (e) {
-    showAuthMessage(authErrorMessage(e));
+    if (e?.code === 'email_not_confirmed') showCheckEmail(email); // offers a new link
+    else showAuthMessage(authErrorMessage(e));
   } finally {
     button.disabled = false;
   }
@@ -2233,9 +2245,81 @@ async function forgotPassword() {
 
 async function doSignOut() {
   if (!await leaveProduction()) return;
-  await sb.auth.signOut();
+  const browserSession = currentUser && !sessionLost;
   currentUser = null;
+  // Only this browser. The default would sign the person's phone out as well.
+  if (browserSession) await sb.auth.signOut({ scope: 'local' });
+  sessionLost = false;
   showScreen('auth-screen');
+}
+
+// ══════════════════════════════════════════════════════════
+// SIGNED IN AS SOMEONE ELSE
+// ══════════════════════════════════════════════════════════
+// All tabs of a browser share one session. When another tab signs in as
+// somebody else, everything sent from here would go out under that name.
+
+let sessionLost = false;      // the session is no longer currentUser's
+let sessionUser = null;       // whose it is then, if anybody's
+
+function sessionChanged(user) {
+  if (!currentUser) return;
+  if (user?.id === currentUser.id) {
+    if (!sessionLost) return;
+    sessionLost = false;
+    choose.cancel?.();
+    toast("You're signed in again.");
+    if (isDirty && !savePaused) scheduleAutoSave(0);
+    return;
+  }
+  sessionUser = user;
+  if (currentProductionId) {
+    const isNews = !sessionLost;
+    sessionLost = true;
+    if (isNews) askAboutSession();
+    return;
+  }
+  const wasResetting = hasRecoverySession;
+  hasRecoverySession = false;
+  followSession();
+  if (wasResetting) showResetScreen();
+}
+
+/// Uses the page as whoever is signed in now.
+function followSession() {
+  sessionLost = false;
+  currentUser = sessionUser;
+  if (isPasswordResetPage()) return;
+  if (currentUser) showProductionScreen();
+  else showScreen('auth-screen');
+}
+
+async function askAboutSession() {
+  choose.cancel?.(); // an open question about saving can wait
+  updateSaveIndicator();
+  const other = sessionUser;
+  const choice = await choose({
+    title: other ? 'Someone else signed in' : 'You were signed out',
+    message: `${other ? `Another tab of this browser is now signed in as ${other.email}.` : 'This browser was signed out in another tab.'} ` +
+      `Your script is still on this page, but it can't be saved until ${currentUser.email} signs in again. You can do that in another tab.`,
+    choices: [
+      { label: 'Download my version', run: exportMarkdown },
+      { label: other ? `Continue as ${other.email}` : 'Go to the sign-in page', value: 'follow' },
+      { label: 'Stay on this page', value: 'stay' },
+    ],
+  });
+  if (choice !== 'follow' || !sessionLost) return;
+  if (isDirty && !confirm("Your last changes aren't saved. Leave without them?")) return;
+  closeProduction();
+  followSession();
+}
+
+/// Asks the browser, in case the news from the other tab did not get here.
+async function isStillMySession() {
+  const { session } = unwrap(await sb.auth.getSession());
+  if (session?.user.id === currentUser?.id) return true;
+  sessionChanged(session?.user ?? null);
+  return false;
 }
 
 // ══════════════════════════════════════════════════════════
@@ -2271,6 +2355,7 @@ async function saveNewPassword() {
   const button = document.getElementById('reset-submit');
   button.disabled = true;
   try {
+    if (!await isStillMySession()) return; // it would change somebody else's password
     const { user } = unwrap(await sb.auth.updateUser({ password }));
     currentUser = user;
     hasRecoverySession = false;
@@ -2353,6 +2438,8 @@ async function switchProduction() {
 }
 
 async function showProductionScreen() {
+  if (sessionLost) return followSession();
+  if (!currentUser) return showScreen('auth-screen');
   showScreen('production-screen');
   document.getElementById('user-email-display').textContent = currentUser?.email || '';
   const list = document.getElementById('production-list');
@@ -2892,6 +2979,10 @@ async function saveToCloud(isAutoSave) {
   if (!isAutoSave) commitInlineEdit();
   while (saveInFlight) await saveInFlight;
   if (!currentProductionId || !currentUser || !isOrganizer) return !isDirty;
+  if (sessionLost) {
+    if (!isAutoSave) askAboutSession();
+    return !isDirty;
+  }
   if (!isDirty) {
     if (!isAutoSave) toast('Everything is saved');
     return true;
@@ -2917,6 +3008,10 @@ async function saveScript(isAutoSave, removeRecorded) {
 
   let result;
   try {
+    if (!await isStillMySession()) {
+      updateSaveIndicator('unsaved');
+      return false;
+    }
     result = await sendScript(productionId, payload, currentRevision, removeRecorded);
     const { data, error } = result;
     if (!error && (data?.line_count !== payload.lines.length || data?.scene_count !== payload.scenes.length)) {
@@ -2981,6 +3076,7 @@ async function resolveConflict(isAutoSave, payload, sentLines, edits) {
   if (choice === 'mine') {
     // Still compared, now with the version just seen.
     currentRevision = newer.head.script_revision || null;
+    savedLines = JSON.parse(JSON.stringify(newer.lines)); // what "Put the lines back" restores from
     return saveScript(isAutoSave, []);
   }
   if (choice === 'theirs') {
@@ -3076,6 +3172,7 @@ function putLinesBack(ids) {
 
 async function loadFromCloud() {
   if (!currentProductionId) return;
+  commitInlineEdit();
   if (isDirty && !confirm("Your last changes aren't saved. Load the saved script anyway?")) return;
   setBusy('Opening the script...');
   try {
@@ -3223,7 +3320,7 @@ function parseScript(rawText, fileName) {
     return false;
   }
   pushUndo();
-  scriptLines = result.map(line => ({ ...line, multiCharacters: [] }));
+  scriptLines = withKnownLineIds(result);
   scriptScenes = deriveScenes(scriptLines);
   if (fileName) {
     scriptTitle = fileName.replace(/\.(txt|md|markdown)$/i, '')
@@ -3233,6 +3330,186 @@ function parseScript(rawText, fileName) {
   selectedIndices.clear();
   markDirty();
   return true;
+}
+
+/// Every import makes new ids, which would detach all recordings. Lines that
+/// are still there keep their old id, and who shares them.
+function withKnownLineIds(imported) {
+  // Recordings belong to the lines in the cloud, so those come first; then
+  // lines changed on this page since the last save.
+  const known = new Map(scriptLines.map(l => [l.id, l]));
+  const idFor = matchLineIds(savedLines, imported);
+  const used = new Set(idFor.values());
+  const unsaved = scriptLines.filter(l => !used.has(l.id));
+  for (const [id, old] of matchLineIds(unsaved, imported.filter(l => !idFor.has(l.id)))) idFor.set(id, old);
+  for (const line of savedLines) if (!known.has(line.id)) known.set(line.id, line);
+  return imported.map(line => {
+    const old = known.get(idFor.get(line.id));
+    return { ...line, id: old?.id ?? line.id, multiCharacters: old?.multiCharacters ?? [] };
+  });
+}
+
+const normalizeWords = text => (text || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+
+/// Pairs imported lines with previous ones and returns new id → previous id.
+/// Follows lib/data/models/script_line_matching.dart: a line is the same line
+/// when the character and the words match, ignoring case, spacing and
+/// punctuation. Matching follows script order, so repeated lines ("Yes.") pair
+/// up with the right occurrence; then come corrected typos between two matched
+/// lines, and last passages that moved.
+function matchLineIds(previous, imported) {
+  const keyOf = line => {
+    const words = normalizeWords(line.text);
+    // Lines made only of punctuation ("...", "—") still need to be told apart.
+    return `${line.lineType}|${normalizeWords(line.character)}|${words || (line.text || '').trim()}`;
+  };
+  const oldKeys = previous.map(keyOf);
+  const newKeys = imported.map(keyOf);
+  const matchOfNew = new Array(imported.length).fill(-1);
+  const usedOld = new Array(previous.length).fill(false);
+  const pair = (o, n) => {
+    matchOfNew[n] = o;
+    usedOld[o] = true;
+  };
+
+  matchInOrder(oldKeys, newKeys, 0, oldKeys.length, 0, newKeys.length, pair);
+
+  // "Yes." matches every "Yes.". Take the one spoken right before the next
+  // matched line, unless it already follows on from the previous one.
+  for (let i = imported.length - 2; i >= 0; i--) {
+    const current = matchOfNew[i];
+    const better = matchOfNew[i + 1] - 1;
+    if (current < 0 || better <= current || usedOld[better]) continue;
+    if (oldKeys[better] !== newKeys[i]) continue;
+    if (i > 0 && matchOfNew[i - 1] === current - 1) continue;
+    usedOld[current] = false;
+    pair(better, i);
+  }
+
+  // Corrected lines sit between the same two matched neighbours.
+  let o = 0;
+  let n = 0;
+  for (let i = 0; i <= imported.length; i++) {
+    const atEnd = i === imported.length;
+    if (!atEnd && matchOfNew[i] < 0) continue;
+    const oldEnd = atEnd ? previous.length : matchOfNew[i];
+    let from = o;
+    for (let j = n; j < i; j++) {
+      for (let k = from; k < oldEnd; k++) {
+        if (usedOld[k] || !isCorrection(previous[k], imported[j])) continue;
+        pair(k, j);
+        from = k + 1;
+        break;
+      }
+    }
+    o = oldEnd + 1;
+    n = i + 1;
+  }
+
+  // Whatever is left with identical words was moved; pair in order.
+  const leftovers = new Map();
+  oldKeys.forEach((key, i) => {
+    if (!usedOld[i]) leftovers.set(key, [...(leftovers.get(key) || []), i]);
+  });
+  newKeys.forEach((key, i) => {
+    if (matchOfNew[i] < 0 && leftovers.get(key)?.length) pair(leftovers.get(key).shift(), i);
+  });
+
+  return new Map(imported.flatMap((line, i) =>
+    matchOfNew[i] < 0 ? [] : [[line.id, previous[matchOfNew[i]].id]]));
+}
+
+/// Pairs equal keys in script order: shared ends first, then lines that occur
+/// exactly once on both sides as fixed points, then the gaps between those.
+function matchInOrder(oldKeys, newKeys, oldStart, oldEnd, newStart, newEnd, pair) {
+  while (oldStart < oldEnd && newStart < newEnd && oldKeys[oldStart] === newKeys[newStart]) {
+    pair(oldStart++, newStart++);
+  }
+  while (oldStart < oldEnd && newStart < newEnd && oldKeys[oldEnd - 1] === newKeys[newEnd - 1]) {
+    pair(--oldEnd, --newEnd);
+  }
+  if (oldStart === oldEnd || newStart === newEnd) return;
+
+  const rows = oldEnd - oldStart;
+  const columns = newEnd - newStart;
+  if (rows * columns <= 250000) {
+    // Longest common sequence
+    const best = Array.from({ length: rows + 1 }, () => new Array(columns + 1).fill(0));
+    for (let i = rows - 1; i >= 0; i--) {
+      for (let j = columns - 1; j >= 0; j--) {
+        best[i][j] = oldKeys[oldStart + i] === newKeys[newStart + j]
+          ? best[i + 1][j + 1] + 1
+          : Math.max(best[i + 1][j], best[i][j + 1]);
+      }
+    }
+    for (let i = 0, j = 0; i < rows && j < columns;) {
+      if (oldKeys[oldStart + i] === newKeys[newStart + j]) pair(oldStart + i++, newStart + j++);
+      else if (best[i + 1][j] >= best[i][j + 1]) i++;
+      else j++;
+    }
+    return;
+  }
+
+  let o = oldStart;
+  let n = newStart;
+  const anchors = uniqueAnchors(oldKeys, newKeys, oldStart, oldEnd, newStart, newEnd);
+  if (anchors.length === 0) return; // the caller pairs leftovers in order
+  for (const [anchorOld, anchorNew] of anchors) {
+    matchInOrder(oldKeys, newKeys, o, anchorOld, n, anchorNew, pair);
+    pair(anchorOld, anchorNew);
+    o = anchorOld + 1;
+    n = anchorNew + 1;
+  }
+  matchInOrder(oldKeys, newKeys, o, oldEnd, n, newEnd, pair);
+}
+
+/// Keys that occur once on each side, reduced to those in the same order.
+function uniqueAnchors(oldKeys, newKeys, oldStart, oldEnd, newStart, newEnd) {
+  const once = (keys, start, end) => {
+    const seen = new Map();
+    for (let i = start; i < end; i++) seen.set(keys[i], seen.has(keys[i]) ? -1 : i);
+    return seen;
+  };
+  const inOld = once(oldKeys, oldStart, oldEnd);
+  const pairs = [...once(newKeys, newStart, newEnd)]
+    .filter(([key, index]) => index >= 0 && (inOld.get(key) ?? -1) >= 0)
+    .map(([key, index]) => [inOld.get(key), index])
+    .sort((a, b) => a[1] - b[1]);
+
+  // Longest run of pairs whose old positions rise as well
+  const tails = [];
+  const before = new Array(pairs.length).fill(-1);
+  pairs.forEach(([old], i) => {
+    let low = 0;
+    let high = tails.length;
+    while (low < high) {
+      const mid = (low + high) >> 1;
+      if (pairs[tails[mid]][0] < old) low = mid + 1;
+      else high = mid;
+    }
+    if (low > 0) before[i] = tails[low - 1];
+    tails[low] = i;
+  });
+  const result = [];
+  for (let i = tails.length ? tails[tails.length - 1] : -1; i >= 0; i = before[i]) result.push(pairs[i]);
+  return result.reverse();
+}
+
+function isCorrection(a, b) {
+  if (a.lineType !== b.lineType || normalizeWords(a.character) !== normalizeWords(b.character)) return false;
+  const left = normalizeWords(a.text).split(' ');
+  const right = normalizeWords(b.text).split(' ');
+  // One word out of three or fewer is too much change to call a typo.
+  if (left.length < 4 || right.length < 4) return false;
+  const remaining = new Map();
+  for (const word of left) remaining.set(word, (remaining.get(word) || 0) + 1);
+  let shared = 0;
+  for (const word of right) {
+    if (!remaining.get(word)) continue;
+    remaining.set(word, remaining.get(word) - 1);
+    shared++;
+  }
+  return 2 * shared / (left.length + right.length) >= 0.7;
 }
 
 // ══════════════════════════════════════════════════════════
@@ -3451,6 +3728,13 @@ function retagLines(indices, act, scene) {
 // ══════════════════════════════════════════════════════════
 
 function render() {
+  // Something other than the person typing asked for this, such as a
+  // recording that ended. Keep the text, and let them go on.
+  const typing = isTyping()
+    ? { lineId: inlineEdit.lineId, caret: window.getSelection().focusOffset }
+    : null;
+  commitInlineEdit();
+
   const chars = getCharacters();
   charColors = new Map(chars.map(c => [c.name, c.color]));
   const scenes = getScenes();
@@ -3551,7 +3835,9 @@ function render() {
   }
 
   area.innerHTML = html.join('');
-  if (hadFocus) rowAt(focusIndex)?.focus({ preventScroll: true });
+  const typedAt = typing ? scriptLines.findIndex(l => l.id === typing.lineId) : -1;
+  if (typedAt >= 0) startInlineEdit(typedAt, typing.caret);
+  else if (hadFocus) rowAt(focusIndex)?.focus({ preventScroll: true });
 
   // Update scene panel if visible
   if (activeTab === 'scenes') renderScenePanel();
@@ -3954,81 +4240,70 @@ function confirmSetActScene() {
 // INLINE EDITING
 // ══════════════════════════════════════════════════════════
 
-function startInlineEdit(idx) {
+/// `caret` puts the cursor there; otherwise all of the text is selected.
+function startInlineEdit(idx, caret = null) {
   if (!mayEdit()) return;
-  if (inlineEditingIndex >= 0) commitInlineEdit();
   const textEl = document.querySelector(`.line-text[data-line-index="${idx}"]`);
-  if (!textEl) return;
-  inlineEditingIndex = idx;
+  if (!textEl || inlineEdit?.textEl === textEl) return;
+  commitInlineEdit();
+  inlineEdit = { lineId: scriptLines[idx].id, textEl };
 
-  const line = scriptLines[idx];
   textEl.setAttribute('contenteditable', 'true');
   textEl.classList.add('line-text-editable');
-  textEl.textContent = line.text;
+  textEl.addEventListener('keydown', onInlineKeyDown);
+  textEl.addEventListener('blur', commitInlineEdit);
   textEl.focus();
+  if (!isTyping()) { // a row that is filtered out cannot take the focus
+    commitInlineEdit();
+    return;
+  }
 
-  // Select all text
   const range = document.createRange();
   range.selectNodeContents(textEl);
+  if (caret !== null && textEl.firstChild) {
+    range.setStart(textEl.firstChild, Math.min(caret, textEl.firstChild.length));
+    range.collapse(true);
+  }
   const sel = window.getSelection();
   sel.removeAllRanges();
   sel.addRange(range);
-
-  function onKeyDown(e) {
-    if (e.key === 'Enter' && !e.shiftKey) {
-      e.preventDefault();
-      finishInlineEdit(idx, textEl.textContent);
-      cleanup();
-    } else if (e.key === 'Escape') {
-      e.preventDefault();
-      cancelInlineEdit();
-      cleanup();
-    }
-    e.stopPropagation(); // these keys belong to the text, not to the script
-  }
-
-  function onBlur() {
-    // Small timeout to allow click events to fire first
-    setTimeout(() => {
-      if (inlineEditingIndex === idx && textEl.isConnected) {
-        finishInlineEdit(idx, textEl.textContent);
-        cleanup();
-      }
-    }, 100);
-  }
-
-  function cleanup() {
-    textEl.removeEventListener('keydown', onKeyDown);
-    textEl.removeEventListener('blur', onBlur);
-  }
-
-  textEl.addEventListener('keydown', onKeyDown);
-  textEl.addEventListener('blur', onBlur);
 }
 
-function finishInlineEdit(idx, newText) {
-  if (inlineEditingIndex !== idx) return;
-  const trimmed = newText.trim();
-  if (trimmed !== scriptLines[idx].text) {
-    pushUndo();
-    scriptLines[idx].text = trimmed;
-    markDirty();
-  }
-  inlineEditingIndex = -1;
-  render();
+const isTyping = () => !!inlineEdit && document.activeElement === inlineEdit.textEl;
+
+function onInlineKeyDown(e) {
+  e.stopPropagation(); // these keys belong to the text, not to the script
+  if (e.key !== 'Escape' && (e.key !== 'Enter' || e.shiftKey)) return;
+  e.preventDefault();
+  const row = e.currentTarget.closest('.script-line');
+  finishInlineEdit(e.key === 'Enter');
+  row.focus({ preventScroll: true });
 }
 
 /// Keeps text that is still being typed when something else needs the script.
 function commitInlineEdit() {
-  if (inlineEditingIndex < 0) return;
-  const textEl = document.querySelector('.line-text-editable');
-  if (textEl) finishInlineEdit(inlineEditingIndex, textEl.textContent);
-  else inlineEditingIndex = -1;
+  finishInlineEdit(true);
 }
 
-function cancelInlineEdit() {
-  inlineEditingIndex = -1;
-  render();
+/// Ends the editing without a redraw: this runs between the press and the
+/// release of a mouse button, and the button pressed must still be there.
+function finishInlineEdit(keep) {
+  if (!inlineEdit) return;
+  const { lineId, textEl } = inlineEdit;
+  inlineEdit = null; // first, as the steps below end up here again
+  const typed = textEl.textContent.trim();
+  textEl.removeEventListener('keydown', onInlineKeyDown);
+  textEl.removeEventListener('blur', commitInlineEdit);
+  textEl.removeAttribute('contenteditable');
+  textEl.classList.remove('line-text-editable');
+  // By id: the line may have moved, or be gone, since the typing began.
+  const line = scriptLines.find(l => l.id === lineId);
+  if (line && keep && typed !== line.text) {
+    pushUndo();
+    line.text = typed;
+    markDirty();
+  }
+  textEl.textContent = line?.text ?? '';
 }
 
 // ══════════════════════════════════════════════════════════
@@ -4241,6 +4516,7 @@ function scrollToLine(idx) {
 
 function openEditModal(idx) {
   if (!mayEdit()) return;
+  commitInlineEdit();
   editingIndex = idx;
   const line = scriptLines[idx];
   document.getElementById('edit-type').value = line.lineType;
@@ -4821,7 +5097,7 @@ function toggleSidebar() {
 
 document.addEventListener('keydown', (e) => {
   // If in inline editing, skip global shortcuts
-  if (inlineEditingIndex >= 0) return;
+  if (isTyping()) return;
 
   const modal = document.querySelector('.modal-overlay.open');
   if (modal && e.key === 'Tab') { keepFocusInModal(e, modal); return; }
@@ -4994,7 +5270,7 @@ document.addEventListener('click', (e) => {
 
 // Warn on unsaved changes
 window.addEventListener('beforeunload', (e) => {
-  if (isDirty || inlineEditingIndex >= 0) { e.preventDefault(); e.returnValue = ''; }
+  if (isDirty || inlineEdit) { e.preventDefault(); e.returnValue = ''; }
 });
 
 // ══════════════════════════════════════════════════════════
@@ -5188,6 +5464,15 @@ function wireEvents() {
 (async function init() {
   wireEvents();
 
+  // Read before supabase-js takes the session out of the address.
+  const query = new URLSearchParams(window.location.search);
+  const fragment = new URLSearchParams(window.location.hash.slice(1));
+  const cameFromResetLink = fragment.get('type') === 'recovery';
+  const linkFailed = [query, fragment].some(p => p.has('error') || p.has('error_code'));
+  const linkNotice = linkFailed
+    ? 'That link has expired or was already used. Sign in, and we can send a new one if you need it.'
+    : query.has('code') ? 'Email confirmed. Go back to the app and sign in.' : '';
+
   // Wait for supabase-js
   const deadline = Date.now() + 15000;
   while (!window.supabase || !window.supabase.createClient) {
@@ -5203,10 +5488,14 @@ function wireEvents() {
     auth: { flowType: 'implicit', detectSessionInUrl: true },
   });
   sb.auth.onAuthStateChange((event, session) => {
-    if (event !== 'PASSWORD_RECOVERY') return;
-    hasRecoverySession = true;
-    currentUser = session.user;
-    showResetScreen();
+    // Every tab hears about a reset link; only the one it was opened in acts.
+    if (event === 'PASSWORD_RECOVERY' && cameFromResetLink && !currentUser) {
+      hasRecoverySession = true;
+      currentUser = session.user;
+      showResetScreen();
+    } else {
+      sessionChanged(session?.user ?? null);
+    }
   });
 
   try {
@@ -5219,7 +5508,15 @@ function wireEvents() {
     currentUser = session?.user || null;
     if (isPasswordResetPage()) {
       showResetScreen();
-    } else if (currentUser) {
+      return;
+    }
+    if (linkNotice) {
+      for (const name of ['code', 'error', 'error_code', 'error_description']) query.delete(name);
+      history.replaceState(null, '', window.location.pathname + (query.size ? `?${query}` : ''));
+      if (currentUser) toast(linkFailed ? 'That link has expired or was already used.' : linkNotice);
+      else showAuthMessage(linkNotice, !linkFailed);
+    }
+    if (currentUser) {
       if (!await autoOpenFromUrl()) await showProductionScreen();
     } else {
       showScreen('auth-screen');
