@@ -733,6 +733,11 @@ class AppDatabase extends _$AppDatabase {
           ))
           .getSingleOrNull();
 
+  Future<int> setJoinCode(String id, String joinCode) =>
+      (update(productions)..where((p) => p.id.equals(id))).write(
+        ProductionsCompanion(joinCode: Value(joinCode)),
+      );
+
   /// Whether any account on this device has the production.
   Future<bool> hasProduction(String id) async =>
       await (select(

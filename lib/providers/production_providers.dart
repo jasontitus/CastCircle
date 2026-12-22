@@ -113,6 +113,21 @@ final connectivityChangesProvider = Provider<Stream<List<ConnectivityResult>>>(
   (ref) => Connectivity().onConnectivityChanged,
 );
 
+/// Creates a production in the cloud and returns its row there. Null while
+/// signed out.
+final productionCreatorProvider =
+    Provider<Future<Map<String, dynamic>> Function(Production)? Function()>(
+      (ref) => () {
+        final cloud = SupabaseService.instance;
+        if (!cloud.isSignedIn) return null;
+        return (production) => cloud.createProduction(
+          title: production.title,
+          id: production.id,
+          joinCode: production.joinCode,
+        );
+      },
+    );
+
 final productionCloudCreationProvider =
     StateNotifierProvider<
       ProductionCloudCreationNotifier,
@@ -126,6 +141,9 @@ final productionCloudCreationProvider =
         return ProductionCloudCreationNotifier(
           repository,
           ref.read(connectivityChangesProvider),
+          creator: ref.read(productionCreatorProvider),
+          onJoinCodeChanged: (id, joinCode) =>
+              _showJoinCode(container, id, joinCode),
           stopWork: (id) =>
               _stopWork(container, repository, id, forEveryone: true),
         );
@@ -145,6 +163,19 @@ final productionsProvider =
             _stopWork(container, repo, id, forEveryone: forEveryone),
       );
     });
+
+/// Show the join code that the cloud chose for a production.
+Future<void> _showJoinCode(
+  ProviderContainer container,
+  String productionId,
+  String joinCode,
+) {
+  final open = container.read(currentProductionProvider.notifier);
+  if (open.state case final production? when production.id == productionId) {
+    open.state = production.copyWith(joinCode: joinCode);
+  }
+  return container.read(productionsProvider.notifier).reload();
+}
 
 /// End what still runs for a production before it is removed: its uploads would
 /// find no file, and an edit would store its script again.
@@ -277,12 +308,19 @@ class ProductionCloudCreationNotifier
   ProductionCloudCreationNotifier(
     this._repo,
     this._connectivityChanges, {
+    required Future<Map<String, dynamic>> Function(Production)? Function()
+    creator,
+    Future<void> Function(String id, String joinCode)? onJoinCodeChanged,
     Future<void> Function(String id)? stopWork,
-  }) : _stopWork = stopWork,
+  }) : _creator = creator,
+       _onJoinCodeChanged = onJoinCodeChanged,
+       _stopWork = stopWork,
        super({}) {
     unawaited(_initialize());
   }
 
+  final Future<Map<String, dynamic>> Function(Production)? Function() _creator;
+  final Future<void> Function(String id, String joinCode)? _onJoinCodeChanged;
   final Future<void> Function(String id)? _stopWork;
 
   final ProductionRepository _repo;
@@ -347,7 +385,8 @@ class ProductionCloudCreationNotifier
     }
   }
 
-  /// Returns true only after the server confirms the original id and join code.
+  /// Returns true only after the server confirms the original id. It may have
+  /// chosen another join code, when this one was taken.
   Future<bool> retry(String productionId) {
     if (_deleting.contains(productionId)) return Future.value(false);
     final active = _inFlight[productionId];
@@ -401,20 +440,21 @@ class ProductionCloudCreationNotifier
     if (!mounted || _deleting.contains(productionId)) return false;
     if (!state.containsKey(productionId)) return true;
     if (state[productionId]?.status == 'deleting') return false;
-    if (!SupabaseService.instance.isSignedIn) return false;
+    final create = _creator();
+    if (create == null) return false;
     final production = await _repo.getProduction(productionId);
     if (production == null) return false;
     try {
-      final confirmed = await SupabaseService.instance.createProduction(
-        title: production.title,
-        id: production.id,
-        joinCode: production.joinCode,
-      );
+      final confirmed = await create(production);
+      final joinCode = confirmed['join_code'];
       if (confirmed['id'] != production.id ||
-          confirmed['join_code'] != production.joinCode) {
-        throw StateError(
-          'Cloud create confirmed different production identity/code',
-        );
+          joinCode is! String ||
+          joinCode.isEmpty) {
+        throw StateError('Cloud create confirmed a different production');
+      }
+      if (joinCode != production.joinCode) {
+        await _repo.setJoinCode(productionId, joinCode);
+        if (mounted) await _onJoinCodeChanged?.call(productionId, joinCode);
       }
       await _repo.markProductionCloudCreateSynced(productionId);
       if (!mounted) return true;

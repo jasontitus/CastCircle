@@ -152,6 +152,9 @@ class ProductionRepository {
     Object error,
   ) => _db.markProductionCloudCreateFailed(productionId, error);
 
+  Future<void> setJoinCode(String productionId, String joinCode) =>
+      _db.setJoinCode(productionId, joinCode);
+
   Future<void> markProductionCloudCreateSynced(String productionId) =>
       _db.markProductionCloudCreateSynced(productionId);
 

@@ -95,7 +95,11 @@ void main() {
   });
 
   /// The app, reduced to the ref that its screens and account handling use.
-  Future<WidgetRef> launch(WidgetTester tester, {Widget? home}) async {
+  Future<WidgetRef> launch(
+    WidgetTester tester, {
+    Widget? home,
+    Future<Map<String, dynamic>> Function(Production)? create,
+  }) async {
     late WidgetRef captured;
     final preferences = await SharedPreferences.getInstance();
     await tester.pumpWidget(
@@ -105,6 +109,7 @@ void main() {
           sharedPreferencesProvider.overrideWithValue(preferences),
           scriptCloudProvider.overrideWithValue(server),
           connectivityChangesProvider.overrideWithValue(counted()),
+          productionCreatorProvider.overrideWithValue(() => create),
           scriptIssuePresenterProvider.overrideWithValue((_) => null),
           syncQueueProvider.overrideWithValue(
             SyncQueue.forTesting(
@@ -395,6 +400,54 @@ void main() {
       await signOut(ref);
       expect(await takesOf('ben'), ['bens']);
     });
+  });
+
+  group('a production whose join code was taken', () {
+    late Production production;
+    late Map<String, dynamic> reply;
+
+    Future<WidgetRef> createIt(WidgetTester tester) async {
+      final ref = await launch(tester, create: (_) async => reply);
+      await real(tester, () async {
+        await signIn(ref, 'anna');
+        production = _production(
+          'p',
+          organizer: 'anna',
+        ).copyWith(joinCode: 'TAKEN2');
+        ref.read(currentProductionProvider.notifier).state = production;
+        await ref
+            .read(productionsProvider.notifier)
+            .addPendingCloudCreation(production);
+        await pumpEventQueue();
+        await ref.read(productionCloudCreationProvider.notifier).retry('p');
+      });
+      return ref;
+    }
+
+    testWidgets('gets the one the cloud chose', (tester) async {
+      reply = {'id': 'p', 'join_code': 'FRESH3'};
+      final ref = await createIt(tester);
+      expect(ref.read(productionCloudCreationProvider), isEmpty);
+      expect(ref.read(currentProductionProvider)!.joinCode, 'FRESH3');
+      expect(ref.read(productionsProvider).single.joinCode, 'FRESH3');
+      final repository = ProductionRepository(db, accountNamespace: 'anna');
+      await real(tester, () async {
+        expect((await repository.getProduction('p'))!.joinCode, 'FRESH3');
+        expect(await repository.getProductionCloudCreates(), isEmpty);
+      });
+    });
+
+    for (final wrong in [
+      {'id': 'other', 'join_code': 'FRESH3'},
+      {'id': 'p', 'join_code': null},
+    ]) {
+      testWidgets('stays waiting after the reply $wrong', (tester) async {
+        reply = wrong;
+        final ref = await createIt(tester);
+        expect(ref.read(productionCloudCreationProvider), contains('p'));
+        expect(ref.read(currentProductionProvider)!.joinCode, 'TAKEN2');
+      });
+    }
   });
 
   testWidgets('upload problems are told once, with their number, until an '
