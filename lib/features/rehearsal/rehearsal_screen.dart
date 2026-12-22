@@ -28,6 +28,7 @@ import '../../data/services/stt_adaptation_service.dart';
 import '../../data/services/stt_vocabulary_service.dart';
 import '../../data/services/analytics_service.dart';
 import '../../data/services/media_control_service.dart';
+import '../../data/services/memory_pressure_service.dart';
 import '../../data/services/model_download_service.dart';
 import '../../data/services/sync_queue.dart';
 import '../../data/services/voice_config_service.dart';
@@ -36,7 +37,13 @@ import '../../data/services/playback_session.dart';
 import '../../providers/production_providers.dart';
 import '../../main.dart' show databaseProvider;
 import '../../features/settings/settings_screen.dart';
+import 'rehearsal_controls.dart';
 import 'rehearsal_history_screen.dart';
+import 'rehearsal_labels.dart';
+import 'rehearsal_settings.dart';
+import 'rehearsal_summary.dart';
+import 'rehearsal_takes.dart';
+import 'save_takes_dialog.dart';
 import '../../core/toast.dart';
 
 /// Rehearsal state machine.
@@ -44,6 +51,7 @@ enum RehearsalState {
   ready, // waiting to start or between lines
   playingOther, // playing another character's recording/TTS
   listeningForMe, // STT active, waiting for actor to speak
+  prompting, // reading the actor's own line to them after "Line?"
   paused, // user paused
   sceneComplete, // all lines done
 }
@@ -56,8 +64,33 @@ final rehearsalStateProvider = StateProvider<RehearsalState>(
 /// Current line index within the scene.
 final currentLineIndexProvider = StateProvider<int>((ref) => 0);
 
+/// How much of a hidden line the actor has asked to see.
+enum _LineHelp { none, opening, whole }
+
+/// What Restart cleared, for Undo.
+typedef _BeforeRestart = ({
+  int lineIndex,
+  String sessionId,
+  DateTime startedAt,
+  List<LineAttempt> attempts,
+  Set<String> linesHeard,
+});
+
+/// A recording the native side has open, or is being asked to open.
+class _OpenCapture {
+  const _OpenCapture(this.lineId, this.path, this.sequence);
+  final String lineId;
+  final String path;
+  final int sequence;
+}
+
 class RehearsalScreen extends ConsumerStatefulWidget {
   const RehearsalScreen({super.key});
+
+  /// Overrides which way the actor's line is captured (see
+  /// [_RehearsalScreenState._usesRecordOnlyCapture]).
+  @visibleForTesting
+  static bool? debugRecordOnlyCapture;
 
   @override
   ConsumerState<RehearsalScreen> createState() => _RehearsalScreenState();
@@ -93,10 +126,34 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
   bool _showJumpBackHint =
       false; // Set in initState based on how many times shown
 
-  // Rehearsal audio capture: record the user's lines for later use
-  final Map<String, _CapturedLine> _capturedAudio = {};
-  bool _isCapturingAudio = false;
-  bool _hasPromptedUpload = false; // only prompt once per session
+  // Rehearsal audio capture: the actor's lines, kept if they choose to
+  final Map<String, RehearsalTake> _takes = {};
+  final ValueNotifier<int> _takeCount = ValueNotifier(0);
+  _OpenCapture? _capture;
+  int _captureSequence = 0;
+
+  /// Captures that are being written out.
+  final Set<Future<void>> _finalizing = {};
+  bool _offeredToSave = false; // only ask unprompted once per session
+  bool _saveDialogOpen = false;
+  bool _leaving = false;
+
+  /// Something above the silence threshold was heard during this attempt.
+  bool _heardVoice = false;
+
+  // Help with the current line
+  final ValueNotifier<_LineHelp> _lineHelp = ValueNotifier(_LineHelp.none);
+  bool _linePrompted = false;
+  bool _quietPromptShown = false;
+
+  /// Nothing is listening on the actor's line: they say it and tap Next line.
+  final ValueNotifier<bool> _manualAdvance = ValueNotifier(false);
+  final ValueNotifier<RehearsalNotice?> _notice = ValueNotifier(null);
+
+  final ValueNotifier<_BeforeRestart?> _undoRestart = ValueNotifier(null);
+  Timer? _undoTimer;
+
+  AndroidAudioInterruptions? _androidInterruptions;
   // Android: "download the live-matching model" tip, once per rehearsal
   bool _liveAsrNoticeShown = false;
   // Android: whether live word-matching is driving the CURRENT line. A field
@@ -130,6 +187,9 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
   // Silence timeout — auto-advance when no new STT results for a while
   Timer? _silenceTimer;
   static const _silenceTimeout = Duration(seconds: 5);
+
+  /// How much longer to wait once a prompt has been shown.
+  static const _promptedSilenceTimeout = Duration(seconds: 8);
 
   /// When listening for the current actor line began. The silence timeout's
   /// "still audibly speaking" re-arm defers advancing while the mic hears
@@ -186,7 +246,11 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
   static const int _fastConfirmMs = 200;
 
   // Session tracking
+  /// One history entry per run through the scene, however often it ends.
+  String _sessionId = const Uuid().v4();
   late DateTime _sessionStartedAt;
+  DateTime? _sessionEndedAt;
+  final Set<String> _linesHeard = {};
   final List<LineAttempt> _lineAttempts = [];
   int _currentAttemptCount = 0;
   double _currentBestScore = 0.0;
@@ -213,10 +277,10 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
   int? _pendingResumeLine; // surfaced as a snackbar once the screen is built
 
   // STT failed to init (permission denied / recognizer unavailable): skip the
-  // per-line wait-for-init poll and tell the actor once instead of silently
-  // doing nothing on every one of their lines.
+  // per-line wait-for-init poll and let the actor advance by hand.
   bool _sttInitFailed = false;
-  bool _sttUnavailableNoticeShown = false;
+  bool _sttInitStarted = false;
+  String _sttLocale = 'en-US';
   String? _voiceConfigurationWarning;
 
   @override
@@ -227,6 +291,8 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
     WidgetsBinding.instance.addObserver(this);
 
     _sessionStartedAt = DateTime.now();
+    MemoryPressureService.instance.rehearsalStarted(this);
+    unawaited(_sweepOldCaptures());
 
     // Reset to beginning
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -247,6 +313,18 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
         }
       }
     });
+  }
+
+  static bool _sweptOldCaptures = false;
+
+  Future<void> _sweepOldCaptures() async {
+    if (_sweptOldCaptures) return;
+    _sweptOldCaptures = true;
+    try {
+      await RehearsalTake.sweepLeftovers(await getTemporaryDirectory());
+    } catch (e) {
+      _dlog.logError(LogCategory.rehearsal, 'Old captures not cleared', e);
+    }
   }
 
   final _dlog = DebugLogService.instance;
@@ -273,8 +351,9 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
     // controls AFTER dispose() deactivated them, leaving lock-screen controls
     // hijacked app-wide. Same bug class as the fixed _persistProgress crash.
     if (!mounted) return;
+    // Android has no media-button support yet, so nothing to hint at there.
     final hintCount = prefs.getInt('jumpback_hint_shown') ?? 0;
-    if (hintCount < 5) {
+    if (Platform.isIOS && hintCount < 5) {
       setState(() => _showJumpBackHint = true);
       prefs.setInt('jumpback_hint_shown', hintCount + 1);
     }
@@ -285,8 +364,18 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
       onSkip: _handleRemoteSkip,
       onPlayPause: _handleRemotePlayPause,
     );
-    await _tts.init();
+    // Loading the voices again (they are unloaded when memory runs low) takes
+    // several seconds. Say so rather than sit there.
+    final slowVoices = Timer(const Duration(milliseconds: 300), () {
+      if (mounted) _preparingVoices.value = (0, 0);
+    });
+    try {
+      await _tts.init();
+    } finally {
+      slowVoices.cancel();
+    }
     if (!mounted) return;
+    _preparingVoices.value = null;
     _maybeWarnSystemVoiceFallback();
 
     final production = ref.read(currentProductionProvider);
@@ -330,6 +419,24 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
       if (!mounted) return;
       _pauseForInterruption('Headphones disconnected');
     };
+
+    if (Platform.isAndroid) {
+      // The events only arrive while the app holds audio focus.
+      await PlaybackSession.ensurePlayback();
+      final interruptions = await AndroidAudioInterruptions.listen(
+        onInterrupted: () {
+          if (mounted) _pauseForInterruption('Audio was interrupted');
+        },
+        onRouteLost: () {
+          if (mounted) _pauseForInterruption('Headphones disconnected');
+        },
+      );
+      if (!mounted) {
+        unawaited(interruptions.cancel());
+        return;
+      }
+      _androidInterruptions = interruptions;
+    }
 
     // Decide the starting line: a saved checkpoint (resume where they left off)
     // takes precedence; otherwise Cue Practice jumps a few lines before the
@@ -389,24 +496,40 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
     // turn to speak, not for TTS playback of other characters' lines.
     // Skip entirely in readthrough mode (no character, no STT needed).
     if (mode != RehearsalMode.readthrough) {
-      // The recognizer listens to the ACTOR's speech, so it follows the
-      // DEVICE locale — never the production's dialect. A British-dialect
-      // P&P handed en-GB to SFSpeechRecognizer, which heard an American
-      // actor as "I feels your" / "Bennel" and starved endpointing of
-      // results. The dialect keeps shaping TTS voices above.
-      final device = ui.PlatformDispatcher.instance.locale;
-      final sttLocale =
-          device.languageCode == 'en' && device.countryCode != null
-          ? '${device.languageCode}-${device.countryCode}'
-          : 'en-US';
-      _initSttDeferred(production, myCharacter, script, sttLocale);
+      _startSpeechRecognition();
     }
+  }
+
+  void _startSpeechRecognition() {
+    if (_sttInitStarted) return;
+    _sttInitStarted = true;
+    // The recognizer listens to the ACTOR's speech, so it follows the
+    // DEVICE locale — never the production's dialect. A British-dialect
+    // P&P handed en-GB to SFSpeechRecognizer, which heard an American
+    // actor as "I feels your" / "Bennel" and starved endpointing of
+    // results. The dialect keeps shaping TTS voices.
+    final device = ui.PlatformDispatcher.instance.locale;
+    _sttLocale = device.languageCode == 'en' && device.countryCode != null
+        ? '${device.languageCode}-${device.countryCode}'
+        : 'en-US';
+    unawaited(
+      _initSttDeferred(
+        ref.read(currentProductionProvider),
+        ref.read(rehearsalCharacterProvider),
+        ref.read(currentScriptProvider),
+        _sttLocale,
+      ),
+    );
   }
 
   /// Kokoro (AI voices) silently degrading to robotic system voices was a
   /// real user complaint — say it out loud, once per app session, with the
   /// reason.
   static bool _systemVoiceNoticeShown = false;
+
+  /// Lifts a toast clear of the controls, which must stay usable under it.
+  static const _toastMargin = EdgeInsets.fromLTRB(16, 0, 16, 120);
+
   Future<void> _maybeWarnSystemVoiceFallback() async {
     if (_systemVoiceNoticeShown) return;
     if (_tts.activeEngine != TtsEngine.system) return;
@@ -430,6 +553,8 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
     ScaffoldMessenger.of(context).showAutoToast(
       SnackBar(
         content: Text('Using system voices — $reason.'),
+        behavior: SnackBarBehavior.floating,
+        margin: _toastMargin,
         duration: const Duration(seconds: 6),
       ),
     );
@@ -450,22 +575,11 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
       unawaited(LiveAsrService.instance.ensureStarted());
     }
     if (!sttOk && !Platform.isAndroid) {
-      // The core feature (line matching) is dead without STT — say so instead
-      // of leaving the actor wondering why nothing reacts to their voice.
+      // Said on the actor's first line, where they can act on it.
       _sttInitFailed = true;
       _dlog.logError(
         LogCategory.stt,
         'Rehearsal: STT init failed — line matching disabled this session',
-      );
-      ScaffoldMessenger.of(context).showAutoToast(
-        const SnackBar(
-          content: Text(
-            'Speech recognition unavailable — your lines won\'t be '
-            'matched automatically. Check microphone & speech recognition '
-            'permissions in Settings, then restart rehearsal.',
-          ),
-          duration: Duration(seconds: 10),
-        ),
       );
     }
 
@@ -606,7 +720,7 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
         SnackBar(
           content: Text('Resumed at line ${idx + 1}'),
           behavior: SnackBarBehavior.floating,
-          margin: const EdgeInsets.fromLTRB(16, 0, 16, 24),
+          margin: _toastMargin,
           duration: const Duration(seconds: 3),
         ),
       );
@@ -618,7 +732,7 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
     });
   }
 
-  void _invalidateLineSession() {
+  void _cancelLineTimers() {
     _lineGeneration++;
     _deferredProcess?.cancel();
     _deferredProcess = null;
@@ -630,8 +744,24 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
     _strongMatchDeadline = null;
   }
 
+  void _invalidateLineSession() {
+    _cancelLineTimers();
+    _manualAdvance.value = false;
+    _notice.value = null;
+  }
+
   bool _isCurrentLineSession(int generation) =>
       mounted && generation == _lineGeneration;
+
+  /// Silence everything and drop an unfinished capture. The capture goes
+  /// first: `stop` on its own would leave it open.
+  void _stopAudio(String reason) {
+    _abandonCapture();
+    unawaited(_tts.stop(reason: reason));
+    unawaited(_stt.stop(discard: true));
+    unawaited(_player.stop().catchError((_) {}));
+  }
+
   void _releasePrefetchedAudio() {
     for (final preparedChunks in _ttsPrefetch.values) {
       unawaited(_tts.releasePreparedKokoro(preparedChunks));
@@ -641,6 +771,7 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) unawaited(_recheckMicrophone());
     // Backgrounding is the most likely moment before a force-quit — checkpoint now.
     if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.inactive ||
@@ -649,8 +780,33 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
     }
   }
 
+  /// The actor may be back from allowing the microphone in Settings.
+  Future<void> _recheckMicrophone() async {
+    if (!_usesRecordOnlyCapture && _sttInitFailed) {
+      final ok = await _stt.init(locale: _sttLocale);
+      if (!mounted || !ok) return;
+      _sttInitFailed = false;
+    }
+    if (_manualAdvance.value) _processCurrentLine(sameLine: true);
+  }
+
+  Future<void> _openSystemSettings() async {
+    final messenger = ScaffoldMessenger.of(context);
+    if (await _stt.openAppSettings()) return;
+    messenger.showAutoToast(
+      const SnackBar(
+        content: Text(
+          "Open your device's Settings, find CastCircle, and allow the "
+          'microphone and speech recognition.',
+        ),
+        duration: Duration(seconds: 8),
+      ),
+    );
+  }
+
   @override
   void dispose() {
+    MemoryPressureService.instance.rehearsalEnded(this);
     WidgetsBinding.instance.removeObserver(this);
     // Stop listening + debouncing first so nothing reads `ref` during teardown,
     // then persist the final position from the cached key/index (no `ref`).
@@ -662,16 +818,30 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
     WakelockPlus.disable(); // Allow screen to sleep again
     _dlog.stopMemoryMonitoring();
     _dlog.log(LogCategory.rehearsal, 'Rehearsal ended');
-    _invalidateLineSession();
+    _cancelLineTimers();
     _toastTimer?.cancel();
+    _undoTimer?.cancel();
+    unawaited(_androidInterruptions?.cancel());
+    // Before _stt.stop() below, which does not close a capture.
+    _abandonCapture();
+    _deleteTakes();
     _releasePrefetchedAudio();
+    _takeCount.dispose();
+    _lineHelp.dispose();
+    _manualAdvance.dispose();
+    _notice.dispose();
+    _undoRestart.dispose();
     _micLevel.dispose();
     _recognizedText.dispose();
     _matchScore.dispose();
     _showMatchFeedback.dispose();
     _scrollController.dispose();
     _playerSub?.cancel();
-    _player.dispose();
+    unawaited(
+      _player.dispose().catchError((Object e) {
+        _dlog.logError(LogCategory.rehearsal, 'Player close failed', e);
+      }),
+    );
     // Clear the completion handler so the singleton TtsService doesn't retain
     // this disposed State (and its ref) until the next rehearsal.
     _tts.setCompletionHandler(() {});
@@ -684,10 +854,11 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
       // Detach callbacks but keep the recognizer engine WARM: stopping it
       // here orphaned the in-flight load of the next rehearsal (scene switch
       // = dispose + immediate restart), which then ran its first lines with
-      // live matching dead. The isolate holds ~150 MB and reloads in ~8 s —
-      // keeping it resident across rehearsals is the better trade.
+      // live matching dead. It holds ~150 MB and takes ~8 s to load, so it
+      // goes only once no rehearsal has wanted it for a while.
       SttChannel.instance.onPcm = null;
       LiveAsrService.instance.onPartial = null;
+      LiveAsrService.instance.stopWhenIdle();
     }
     _mediaControl.deactivate();
     // Note: the production-level recording subscription is owned by the
@@ -823,7 +994,7 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
       return dialogueLines[idx].isForCharacter(myCharacter);
     }
 
-    return Scaffold(
+    final screen = Scaffold(
       backgroundColor: Colors.black,
       body: SafeArea(
         child: Column(
@@ -843,6 +1014,7 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
                       progress,
                       rehearsalState,
                       mode,
+                      isMyLineAt(currentIdx),
                     ),
                     LinearProgressIndicator(
                       value: progress,
@@ -880,9 +1052,16 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
                         ),
                       ),
                       const SizedBox(width: 12),
-                      Text(
-                        'Preparing voices… $done of $total',
-                        style: TextStyle(color: Colors.grey[300], fontSize: 13),
+                      Expanded(
+                        child: Text(
+                          total == 0
+                              ? 'Preparing voices…'
+                              : 'Preparing voices… $done of $total',
+                          style: TextStyle(
+                            color: Colors.grey[300],
+                            fontSize: 13,
+                          ),
+                        ),
                       ),
                     ],
                   ),
@@ -916,7 +1095,8 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
                       ? _buildCompletionView(
                           context,
                           scene,
-                          dialogueLines.length,
+                          dialogueLines,
+                          myCharacter,
                         )
                       : _buildScriptView(
                           context,
@@ -944,7 +1124,7 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
               },
             ),
             // AirPods / Action Button hint
-            if (_showJumpBackHint)
+            if (_showJumpBackHint && MediaQuery.sizeOf(context).height >= 480)
               Consumer(
                 builder: (context, ref, _) {
                   final isComplete = ref.watch(
@@ -957,18 +1137,26 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
                       : _buildJumpBackHint(context);
                 },
               ),
+            _buildNoticeStrip(),
             Consumer(
               builder: (context, ref, _) {
                 final currentIdx = ref.watch(currentLineIndexProvider);
                 final rehearsalState = ref.watch(rehearsalStateProvider);
-                return _buildControls(
-                  context,
-                  rehearsalState,
-                  isMyLineAt(currentIdx),
-                  currentIdx >= dialogueLines.length,
-                  currentIdx,
-                  dialogueLines.length,
-                  jumpBackLines,
+                return ValueListenableBuilder<bool>(
+                  valueListenable: _manualAdvance,
+                  builder: (context, manual, _) => _buildControls(
+                    rehearsalState,
+                    isMyLine: isMyLineAt(currentIdx),
+                    manualAdvance: manual,
+                    currentIdx: currentIdx,
+                    totalLines: dialogueLines.length,
+                    jumpBackLines: mode == RehearsalMode.cuePractice
+                        ? 2
+                        : jumpBackLines,
+                    hasOwnLines:
+                        mode != RehearsalMode.readthrough &&
+                        myCharacter != null,
+                  ),
                 );
               },
             ),
@@ -976,7 +1164,41 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
         ),
       ),
     );
+
+    return ValueListenableBuilder<int>(
+      valueListenable: _takeCount,
+      // The system back gesture must ask about takes just as the X does.
+      builder: (context, takes, child) => PopScope(
+        canPop: takes == 0,
+        onPopInvokedWithResult: (didPop, _) {
+          if (didPop) {
+            _savePartialSession();
+          } else {
+            unawaited(_leave());
+          }
+        },
+        child: child!,
+      ),
+      child: screen,
+    );
   }
+
+  /// One strip at a time above the controls: Undo while it is offered, else
+  /// whatever the current line needs.
+  Widget _buildNoticeStrip() => ListenableBuilder(
+    listenable: Listenable.merge([_undoRestart, _notice]),
+    builder: (context, _) {
+      final notice = _undoRestart.value != null
+          ? RehearsalNotice(
+              'Back to the top',
+              actionLabel: 'Undo',
+              onAction: _undoLastRestart,
+            )
+          : _notice.value;
+      if (notice == null) return const SizedBox.shrink();
+      return RehearsalNoticeStrip(notice: notice);
+    },
+  );
 
   Widget _buildTopBar(
     BuildContext context,
@@ -984,253 +1206,63 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
     double progress,
     RehearsalState rehearsalState,
     RehearsalMode mode,
-  ) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-      child: Row(
-        children: [
-          IconButton(
-            icon: const Icon(Icons.close, color: Colors.white70),
-            onPressed: () {
-              _tts.stop(reason: 'closeButton');
-              _stt.stop();
-              _player.stop();
-              context.pop();
-            },
-          ),
-          // The controls to the right are inflexible and, on a phone, take
-          // nearly the whole row — so this Expanded gets ~60dp. Without a
-          // line limit the scene name wrapped one word-fragment per line
-          // ("ACT / I, Sc / ene / 1") and inflated the header to a third of
-          // the screen. Ellipsise instead, and drop the location subtitle
-          // where there's no room for it.
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  scene.sceneName,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    color: Colors.white,
-                    fontWeight: FontWeight.bold,
-                    fontSize: 14,
-                  ),
-                ),
-                if (scene.location.isNotEmpty &&
-                    MediaQuery.sizeOf(context).width >= 600)
-                  Text(
-                    scene.location,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(color: Colors.grey[500], fontSize: 12),
-                  ),
-              ],
-            ),
-          ),
-          // Text size +/- (useful on iPad)
-          IconButton(
-            icon: const Icon(
-              Icons.text_decrease,
-              color: Colors.white54,
-              size: 18,
-            ),
-            padding: EdgeInsets.zero,
-            constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
-            tooltip: 'Smaller text',
-            onPressed: () {
-              final current = ref.read(rehearsalFontSizeProvider);
-              if (current > 12) {
-                ref.read(rehearsalFontSizeProvider.notifier).state =
-                    current - 2;
-              }
-            },
-          ),
-          IconButton(
-            icon: const Icon(
-              Icons.text_increase,
-              color: Colors.white54,
-              size: 18,
-            ),
-            padding: EdgeInsets.zero,
-            constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
-            tooltip: 'Larger text',
-            onPressed: () {
-              final current = ref.read(rehearsalFontSizeProvider);
-              if (current < 36) {
-                ref.read(rehearsalFontSizeProvider.notifier).state =
-                    current + 2;
-              }
-            },
-          ),
-          // Fast mode toggle
-          GestureDetector(
-            onTap: () {
-              ref.read(fastModeEnabledProvider.notifier).state = !ref.read(
-                fastModeEnabledProvider,
-              );
-            },
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-              margin: const EdgeInsets.only(right: 4),
-              decoration: BoxDecoration(
-                color: ref.watch(fastModeEnabledProvider)
-                    ? Colors.amber.withValues(alpha: 0.2)
-                    : Colors.white.withValues(alpha: 0.05),
-                borderRadius: BorderRadius.circular(8),
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(
-                    Icons.bolt,
-                    color: ref.watch(fastModeEnabledProvider)
-                        ? Colors.amber
-                        : Colors.white30,
-                    size: 14,
-                  ),
-                  const SizedBox(width: 2),
-                  Text(
-                    'FAST',
-                    style: TextStyle(
-                      color: ref.watch(fastModeEnabledProvider)
-                          ? Colors.amber
-                          : Colors.white30,
-                      fontSize: 9,
-                      fontWeight: FontWeight.bold,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-          // Mode badge
-          if (mode == RehearsalMode.readthrough)
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-              margin: const EdgeInsets.only(right: 4),
-              decoration: BoxDecoration(
-                color: Colors.teal.withValues(alpha: 0.2),
-                borderRadius: BorderRadius.circular(8),
-              ),
-              child: const Text(
-                'READ',
-                style: TextStyle(
-                  color: Colors.teal,
-                  fontSize: 9,
-                  fontWeight: FontWeight.bold,
-                ),
-              ),
-            ),
-          if (mode == RehearsalMode.cuePractice)
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-              margin: const EdgeInsets.only(right: 4),
-              decoration: BoxDecoration(
-                color: Colors.blue.withValues(alpha: 0.2),
-                borderRadius: BorderRadius.circular(8),
-              ),
-              child: const Text(
-                'CUE',
-                style: TextStyle(
-                  color: Colors.blue,
-                  fontSize: 9,
-                  fontWeight: FontWeight.bold,
-                ),
-              ),
-            ),
-          // Blind rehearsal badge
-          if (ref.watch(hideMyLinesProvider))
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-              margin: const EdgeInsets.only(right: 4),
-              decoration: BoxDecoration(
-                color: Colors.purple.withValues(alpha: 0.2),
-                borderRadius: BorderRadius.circular(8),
-              ),
-              child: const Text(
-                'BLIND',
-                style: TextStyle(
-                  color: Colors.purple,
-                  fontSize: 9,
-                  fontWeight: FontWeight.bold,
-                ),
-              ),
-            ),
-          // Adapted STT badge
-          if (_activeAdapter != null)
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-              margin: const EdgeInsets.only(right: 4),
-              decoration: BoxDecoration(
-                color: Colors.green.withValues(alpha: 0.2),
-                borderRadius: BorderRadius.circular(8),
-              ),
-              child: const Text(
-                'AI',
-                style: TextStyle(
-                  color: Colors.green,
-                  fontSize: 9,
-                  fontWeight: FontWeight.bold,
-                ),
-              ),
-            ),
-          // State indicator
-          _buildStateChip(rehearsalState),
-          const SizedBox(width: 8),
-          Text(
-            '${(progress * 100).toInt()}%',
-            style: TextStyle(color: Colors.grey[500], fontSize: 12),
-          ),
-        ],
-      ),
-    );
-  }
+    bool isMyLine,
+  ) => RehearsalTopBar(
+    sceneName: scene.sceneName,
+    modeLabel: rehearsalModeLabel(mode),
+    linesHidden:
+        ref.watch(hideMyLinesProvider) && mode != RehearsalMode.readthrough,
+    turn: _buildStateChip(rehearsalState, isMyLine),
+    progress: progress,
+    onClose: _leave,
+    onDisplayOptions: () => RehearsalOptionsSheet.show(
+      context,
+      showQuietSetting: mode != RehearsalMode.readthrough,
+      recognitionIsPersonal: _activeAdapter != null,
+    ),
+  );
 
-  Widget _buildStateChip(RehearsalState state) {
-    String label;
-    Color color;
-    IconData icon;
-
-    switch (state) {
-      case RehearsalState.playingOther:
-        label = 'Playing';
-        color = Colors.green;
-        icon = Icons.volume_up;
-      case RehearsalState.listeningForMe:
-        label = 'Listening';
-        color = Colors.orange;
-        icon = Icons.mic;
-      case RehearsalState.paused:
-        label = 'Paused';
-        color = Colors.grey;
-        icon = Icons.pause;
-      case RehearsalState.sceneComplete:
-        label = 'Done';
-        color = Colors.blue;
-        icon = Icons.check;
-      case RehearsalState.ready:
-        label = 'Ready';
-        color = Colors.grey;
-        icon = Icons.hourglass_empty;
-    }
-
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-      decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.2),
-        borderRadius: BorderRadius.circular(12),
+  Widget _buildStateChip(RehearsalState state, bool isMyLine) {
+    final grey = Colors.grey[400]!;
+    return switch (state) {
+      RehearsalState.playingOther => TurnChip(
+        label: 'Playing',
+        icon: Icons.volume_up,
+        color: Colors.green[300]!,
       ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(icon, size: 12, color: color),
-          const SizedBox(width: 4),
-          Text(label, style: TextStyle(color: color, fontSize: 10)),
-        ],
+      RehearsalState.listeningForMe => TurnChip(
+        label: 'Listening',
+        icon: Icons.mic,
+        color: Colors.orange[300]!,
+        announce: true,
       ),
-    );
+      RehearsalState.prompting => TurnChip(
+        label: 'Prompt',
+        icon: Icons.record_voice_over,
+        color: Colors.lightBlue[200]!,
+      ),
+      RehearsalState.paused => TurnChip(
+        label: 'Paused',
+        icon: Icons.pause,
+        color: grey,
+      ),
+      RehearsalState.sceneComplete => TurnChip(
+        label: 'Done',
+        icon: Icons.check,
+        color: Colors.lightBlue[200]!,
+      ),
+      RehearsalState.ready when isMyLine => TurnChip(
+        label: 'Your line',
+        icon: Icons.mic,
+        color: Colors.orange[300]!,
+        announce: true,
+      ),
+      RehearsalState.ready => TurnChip(
+        label: 'Ready',
+        icon: Icons.hourglass_empty,
+        color: grey,
+      ),
+    };
   }
 
   Widget _buildScriptView(
@@ -1348,40 +1380,36 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
                         ),
                       ),
                       const SizedBox(width: 8),
-                      Text(
-                        isMe ? 'YOU (${line.character})' : line.character,
-                        style: TextStyle(
-                          color: dim(color),
-                          fontWeight: FontWeight.bold,
-                          fontSize: 12,
+                      Expanded(
+                        child: Text(
+                          isMe ? 'YOU (${line.character})' : line.character,
+                          style: TextStyle(
+                            color: dim(color),
+                            fontWeight: FontWeight.bold,
+                            fontSize: 12,
+                          ),
                         ),
                       ),
                       if (isCurrent && isMe) ...[
-                        const Spacer(),
-                        if (rehearsalState ==
-                            RehearsalState.listeningForMe) ...[
-                          _pulsingMic(context),
-                        ] else ...[
-                          Icon(
-                            Icons.mic,
-                            size: 16,
-                            color: Theme.of(context).colorScheme.primary,
-                          ),
-                          const SizedBox(width: 4),
-                          Text(
-                            'YOUR LINE',
-                            style: TextStyle(
-                              color: Theme.of(context).colorScheme.primary,
-                              fontSize: 10,
-                              fontWeight: FontWeight.bold,
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Align(
+                            alignment: Alignment.centerRight,
+                            child: FittedBox(
+                              fit: BoxFit.scaleDown,
+                              child:
+                                  rehearsalState ==
+                                      RehearsalState.listeningForMe
+                                  ? _pulsingMic(context)
+                                  : _yourLineTag(context),
                             ),
                           ),
-                        ],
+                        ),
                       ],
                       if (isCurrent &&
                           !isMe &&
                           rehearsalState == RehearsalState.playingOther) ...[
-                        const Spacer(),
+                        const SizedBox(width: 8),
                         Icon(
                           Icons.volume_up,
                           size: 14,
@@ -1403,16 +1431,32 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
                         ),
                       ),
                     ),
-                  // Hide the actor's upcoming lines in blind mode
+                  // Hide the actor's upcoming lines in blind mode, apart
+                  // from what they asked to see of the current one.
                   if (hideMyLines && isMe && !isPast)
-                    Text(
-                      'Say your line...',
-                      style: TextStyle(
-                        color: dim(Colors.grey[600]!),
-                        fontSize: fontSize,
-                        height: 1.4,
-                        fontStyle: FontStyle.italic,
-                      ),
+                    ValueListenableBuilder<_LineHelp>(
+                      valueListenable: _lineHelp,
+                      builder: (context, help, _) {
+                        final shown = isCurrent ? help : _LineHelp.none;
+                        final hidden = shown == _LineHelp.none;
+                        return Text(
+                          switch (shown) {
+                            _LineHelp.none => 'Say your line...',
+                            _LineHelp.opening => _openingWords(line),
+                            _LineHelp.whole => line.text,
+                          },
+                          style: TextStyle(
+                            color: dim(
+                              hidden ? Colors.grey[400]! : Colors.white,
+                            ),
+                            fontSize: fontSize,
+                            height: 1.4,
+                            fontStyle: hidden
+                                ? FontStyle.italic
+                                : FontStyle.normal,
+                          ),
+                        );
+                      },
                     )
                   else
                     Text(
@@ -1455,6 +1499,25 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
     return ContentConstraint(maxWidth: 760, child: list);
   }
 
+  Widget _yourLineTag(BuildContext context) {
+    final color = Theme.of(context).colorScheme.primary;
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Icon(Icons.mic, size: 16, color: color),
+        const SizedBox(width: 4),
+        Text(
+          'YOUR LINE',
+          style: TextStyle(
+            color: color,
+            fontSize: 12,
+            fontWeight: FontWeight.bold,
+          ),
+        ),
+      ],
+    );
+  }
+
   Widget _pulsingMic(BuildContext context) {
     // Mic glow follows the actor's actual voice level (smoothed RMS from
     // the native tap) instead of a fixed animation — speaking visibly
@@ -1488,7 +1551,7 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
                 'LISTENING...',
                 style: TextStyle(
                   color: Colors.orange[400],
-                  fontSize: 10,
+                  fontSize: 12,
                   fontWeight: FontWeight.bold,
                 ),
               ),
@@ -1518,15 +1581,17 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
             children: [
               Icon(
                 matched ? Icons.check_circle : Icons.info_outline,
-                color: matched ? Colors.green : Colors.orange,
+                color: matched ? Colors.green[300] : Colors.orange[300],
                 size: 18,
               ),
               const SizedBox(width: 8),
-              Text(
-                matched ? 'Match! $percentage%' : '$percentage% — keep going',
-                style: TextStyle(
-                  color: matched ? Colors.green : Colors.orange,
-                  fontSize: 13,
+              Expanded(
+                child: Text(
+                  matched ? 'Match! $percentage%' : '$percentage% — keep going',
+                  style: TextStyle(
+                    color: matched ? Colors.green[300] : Colors.orange[300],
+                    fontSize: 13,
+                  ),
                 ),
               ),
             ],
@@ -1539,213 +1604,55 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
   Widget _buildCompletionView(
     BuildContext context,
     ScriptScene scene,
-    int totalLines,
-  ) {
-    final completedLines = _lineAttempts.where((a) => !a.skipped).length;
-    final avgScore = _lineAttempts.isEmpty
-        ? 0.0
-        : _lineAttempts.fold<double>(0, (s, a) => s + a.bestScore) /
-              _lineAttempts.length;
-    final struggled = _lineAttempts.where((a) => a.bestScore < 0.7).toList();
-    final duration = DateTime.now().difference(_sessionStartedAt);
-
-    return Center(
-      child: SingleChildScrollView(
-        padding: const EdgeInsets.all(32),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(
-              avgScore >= 0.8 ? Icons.emoji_events : Icons.check_circle_outline,
-              size: 80,
-              color: avgScore >= 0.8
-                  ? Colors.amber
-                  : Theme.of(context).colorScheme.primary,
-            ),
-            const SizedBox(height: 24),
-            const Text(
-              'Scene Complete!',
-              style: TextStyle(
-                color: Colors.white,
-                fontSize: 24,
-                fontWeight: FontWeight.bold,
-              ),
-            ),
-            const SizedBox(height: 8),
-            Text(
-              scene.sceneName,
-              textAlign: TextAlign.center,
-              style: TextStyle(color: Colors.grey[500], fontSize: 16),
-            ),
-            const SizedBox(height: 16),
-            // Stats row
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-              children: [
-                _completionStat(
-                  '${(avgScore * 100).toInt()}%',
-                  'Score',
-                  avgScore >= 0.8 ? Colors.green : Colors.orange,
-                ),
-                _completionStat(
-                  '$completedLines/$totalLines',
-                  'Lines',
-                  Colors.white70,
-                ),
-                _completionStat(
-                  '${duration.inMinutes}m ${duration.inSeconds.remainder(60)}s',
-                  'Time',
-                  Colors.white70,
-                ),
-              ],
-            ),
-            // Struggled lines
-            if (struggled.isNotEmpty) ...[
-              const SizedBox(height: 20),
-              Container(
-                padding: const EdgeInsets.all(12),
-                decoration: BoxDecoration(
-                  color: Colors.orange.withValues(alpha: 0.1),
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(
-                    color: Colors.orange.withValues(alpha: 0.3),
-                  ),
-                ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    const Text(
-                      'Lines to practice:',
-                      style: TextStyle(
-                        color: Colors.orange,
-                        fontWeight: FontWeight.bold,
-                        fontSize: 13,
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    ...struggled
-                        .take(5)
-                        .map(
-                          (a) => Padding(
-                            padding: const EdgeInsets.only(bottom: 4),
-                            child: Text(
-                              '- ${a.lineText}',
-                              maxLines: 2,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                color: Colors.grey[400],
-                                fontSize: 12,
-                              ),
-                            ),
-                          ),
-                        ),
-                  ],
-                ),
-              ),
-            ],
-            if (_capturedAudio.isNotEmpty && _hasPromptedUpload) ...[
-              const SizedBox(height: 24),
-              FilledButton.icon(
-                onPressed: () {
-                  final character = ref.read(rehearsalCharacterProvider) ?? '';
-                  _saveRehearsalCaptures(character);
-                },
-                icon: const Icon(Icons.upload),
-                label: Text('Save ${_capturedAudio.length} Recorded Lines'),
-                style: FilledButton.styleFrom(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 32,
-                    vertical: 16,
-                  ),
-                  textStyle: const TextStyle(fontSize: 16),
-                  backgroundColor: Colors.green,
-                ),
-              ),
-            ],
-            const SizedBox(height: 32),
-            FilledButton.icon(
-              onPressed: _restartScene,
-              icon: const Icon(Icons.replay),
-              label: const Text('Run Again'),
-              style: FilledButton.styleFrom(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 32,
-                  vertical: 16,
-                ),
-                textStyle: const TextStyle(fontSize: 18),
-              ),
-            ),
-            const SizedBox(height: 12),
-            OutlinedButton.icon(
-              onPressed: () => context.push('/history'),
-              icon: const Icon(Icons.history),
-              label: const Text('View History'),
-            ),
-            const SizedBox(height: 12),
-            OutlinedButton(
-              onPressed: () {
-                _tts.stop(reason: 'chooseAnotherScene');
-                _stt.stop();
-                _player.stop();
-                context.pop();
-              },
-              child: const Text('Choose Another Scene'),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _completionStat(String value, String label, Color color) {
-    return Column(
-      children: [
-        Text(
-          value,
-          style: TextStyle(
-            color: color,
-            fontSize: 22,
-            fontWeight: FontWeight.bold,
-          ),
-        ),
-        const SizedBox(height: 4),
-        Text(label, style: TextStyle(color: Colors.grey[600], fontSize: 12)),
-      ],
-    );
-  }
+    List<ScriptLine> dialogueLines,
+    String? myCharacter,
+  ) => RehearsalSummaryView(
+    sceneName: scene.sceneName,
+    score: RehearsalScore.of(
+      _lineAttempts,
+      ownLines: myCharacter == null
+          ? 0
+          : dialogueLines.where((l) => l.isForCharacter(myCharacter)).length,
+    ),
+    duration: (_sessionEndedAt ?? DateTime.now()).difference(_sessionStartedAt),
+    linesHeard: _linesHeard.length,
+    hasPart: myCharacter != null,
+    unsavedTakes: _takeCount,
+    onSaveTakes: _offerToSaveTakes,
+    onRehearse: _rehearseNow,
+    onRunAgain: _restartScene,
+    onHistory: () => context.push('/history'),
+    onLeave: _leave,
+  );
 
   Widget _buildJumpBackHint(BuildContext context) {
     return Container(
       color: Colors.blueGrey[900],
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+      padding: const EdgeInsets.only(left: 16),
       child: Row(
         children: [
-          Icon(Icons.headphones, size: 16, color: Colors.blueGrey[300]),
+          Icon(Icons.headphones, size: 16, color: Colors.blueGrey[100]),
           const SizedBox(width: 8),
           Expanded(
             child: Text.rich(
               TextSpan(
-                style: TextStyle(color: Colors.blueGrey[300], fontSize: 12),
+                style: TextStyle(color: Colors.blueGrey[100], fontSize: 12),
                 children: [
                   const TextSpan(
                     text: 'Tip: ',
                     style: TextStyle(fontWeight: FontWeight.bold),
                   ),
-                  // Android has no AirPods: the same gesture arrives from
-                  // whatever headset the OS routes media keys from.
-                  TextSpan(
-                    text: Platform.isIOS
-                        ? 'Tap your AirPods to jump back to your last cue'
-                        : 'Tap your headset button to jump back to your last cue',
+                  const TextSpan(
+                    text: 'Tap your AirPods to jump back to your last cue',
                   ),
                 ],
               ),
             ),
           ),
-          const SizedBox(width: 8),
-          GestureDetector(
-            onTap: () => setState(() => _showJumpBackHint = false),
-            child: Icon(Icons.close, size: 16, color: Colors.blueGrey[500]),
+          IconButton(
+            icon: Icon(Icons.close, size: 18, color: Colors.blueGrey[100]),
+            tooltip: 'Hide tip',
+            onPressed: () => setState(() => _showJumpBackHint = false),
           ),
         ],
       ),
@@ -1753,149 +1660,103 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
   }
 
   Widget _buildControls(
-    BuildContext context,
+    RehearsalState state, {
+    required bool isMyLine,
+    required bool manualAdvance,
+    required int currentIdx,
+    required int totalLines,
+    required int jumpBackLines,
+    required bool hasOwnLines,
+  }) {
+    if (currentIdx >= totalLines) return const SizedBox.shrink();
+    final paused = state == RehearsalState.paused;
+    final canAskForLine =
+        isMyLine && (state == RehearsalState.listeningForMe || manualAdvance);
+
+    // Restart is kept apart from the main button: it clears the most.
+    return RehearsalControlBar(
+      buttons: [
+        RehearsalControlButton(
+          icon: Icons.restart_alt,
+          label: 'Restart',
+          onTap: () => _restartScene(undoable: true),
+        ),
+        RehearsalControlButton(
+          icon: Icons.replay,
+          label: 'Back $jumpBackLines',
+          onTap: currentIdx > 0
+              ? () => _jumpBack(jumpBackLines, totalLines)
+              : null,
+        ),
+        _buildMainButton(state, isMyLine, manualAdvance, totalLines),
+        if (hasOwnLines)
+          RehearsalControlButton(
+            icon: Icons.contact_support_outlined,
+            label: 'Line?',
+            onTap: canAskForLine ? _askForLine : null,
+          ),
+        RehearsalControlButton(
+          icon: paused ? Icons.skip_next : Icons.pause,
+          label: paused ? 'Next' : 'Pause',
+          onTap: paused ? () => _skipLine(totalLines) : _togglePause,
+        ),
+      ],
+    );
+  }
+
+  Widget _buildMainButton(
     RehearsalState state,
     bool isMyLine,
-    bool isComplete,
-    int currentIdx,
+    bool manualAdvance,
     int totalLines,
-    int jumpBackLines,
   ) {
-    if (isComplete) return const SizedBox.shrink();
-
-    return Container(
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: Colors.grey[900],
-        borderRadius: const BorderRadius.vertical(top: Radius.circular(16)),
+    void skip() => _skipLine(totalLines);
+    final (icon, label, VoidCallback onTap) = switch (state) {
+      RehearsalState.paused => (Icons.play_arrow, 'Resume', _togglePause),
+      RehearsalState.ready when manualAdvance => (
+        Icons.skip_next,
+        'Next line',
+        skip,
       ),
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-        children: [
-          _controlButton(
-            context,
-            icon: Icons.replay,
-            label: ref.read(rehearsalModeProvider) == RehearsalMode.cuePractice
-                ? 'Back 2'
-                : 'Back $jumpBackLines',
-            onTap: currentIdx > 0
-                ? () => _jumpBack(
-                    ref.read(rehearsalModeProvider) == RehearsalMode.cuePractice
-                        ? 2
-                        : jumpBackLines,
-                    totalLines,
-                  )
-                : null,
-          ),
-          _controlButton(
-            context,
-            icon: Icons.restart_alt,
-            label: 'Restart',
-            onTap: _restartScene,
-          ),
-          // Main action button changes based on state
-          _controlButton(
-            context,
-            icon: _mainActionIcon(state, isMyLine),
-            label: _mainActionLabel(state, isMyLine),
-            onTap: () => _mainAction(state, isMyLine, totalLines),
-            primary: true,
-          ),
-          _controlButton(
-            context,
-            icon: state == RehearsalState.paused
-                ? Icons.play_arrow
-                : Icons.pause,
-            label: state == RehearsalState.paused ? 'Resume' : 'Pause',
-            onTap: () => _togglePause(totalLines),
-          ),
-        ],
+      RehearsalState.ready => (
+        isMyLine ? Icons.mic : Icons.play_arrow,
+        isMyLine ? 'Speak' : 'Play',
+        _processCurrentLine,
       ),
-    );
-  }
-
-  IconData _mainActionIcon(RehearsalState state, bool isMyLine) {
-    if (state == RehearsalState.ready && isMyLine) return Icons.mic;
-    if (state == RehearsalState.listeningForMe) return Icons.skip_next;
-    if (state == RehearsalState.ready) return Icons.play_arrow;
-    return Icons.skip_next;
-  }
-
-  String _mainActionLabel(RehearsalState state, bool isMyLine) {
-    if (state == RehearsalState.ready && isMyLine) return 'Speak';
-    if (state == RehearsalState.listeningForMe) return 'Skip';
-    if (state == RehearsalState.ready) return 'Play';
-    return 'Next';
-  }
-
-  void _mainAction(RehearsalState state, bool isMyLine, int totalLines) {
-    switch (state) {
-      case RehearsalState.ready:
-        _processCurrentLine();
-      case RehearsalState.playingOther:
-        // Mark state as ready BEFORE stopping TTS so the completion handler
-        // sees we're no longer in playingOther and won't double-advance.
-        ref.read(rehearsalStateProvider.notifier).state = RehearsalState.ready;
-        _tts.stop(reason: 'skipOtherLine');
-        try {
-          _player.stop();
-        } catch (_) {}
-        _advanceLine(totalLines);
-      case RehearsalState.listeningForMe:
-        // Accept whatever was said and advance (manual skip)
-        // Discard pending transcription to avoid delayed callbacks
-        _stt.stop(discard: true);
-        _recordCurrentLineAttempt(
-          skipped:
-              _matchScore.value < (ref.read(matchThresholdProvider) / 100.0),
-        );
-        _advanceLine(totalLines);
-      case RehearsalState.paused:
-      case RehearsalState.sceneComplete:
-        break;
-    }
-  }
-
-  Widget _controlButton(
-    BuildContext context, {
-    required IconData icon,
-    required String label,
-    VoidCallback? onTap,
-    bool primary = false,
-  }) {
-    final color = onTap == null
-        ? Colors.grey[700]
-        : primary
-        ? Theme.of(context).colorScheme.primary
-        : Colors.white70;
-
-    return GestureDetector(
+      RehearsalState.prompting => (Icons.mic, 'My turn', _endPrompt),
+      RehearsalState.listeningForMe => (Icons.skip_next, 'Skip', skip),
+      RehearsalState.playingOther ||
+      RehearsalState.sceneComplete => (Icons.skip_next, 'Next', skip),
+    };
+    return RehearsalControlButton(
+      icon: icon,
+      label: label,
       onTap: onTap,
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Container(
-            width: primary ? 56 : 44,
-            height: primary ? 56 : 44,
-            decoration: BoxDecoration(
-              color: primary
-                  ? Theme.of(context).colorScheme.primary.withValues(alpha: 0.2)
-                  : Colors.grey[850],
-              shape: BoxShape.circle,
-              border: primary
-                  ? Border.all(
-                      color: Theme.of(context).colorScheme.primary,
-                      width: 2,
-                    )
-                  : null,
-            ),
-            child: Icon(icon, color: color, size: primary ? 28 : 22),
-          ),
-          const SizedBox(height: 4),
-          Text(label, style: TextStyle(color: color, fontSize: 10)),
-        ],
-      ),
+      primary: true,
     );
+  }
+
+  /// Move on from the current line by hand, whoever's it is.
+  void _skipLine(int totalLines) {
+    if (_myCurrentLine != null) {
+      final threshold = ref.read(matchThresholdProvider) / 100.0;
+      // Tapped after saying it, before the app had moved on: keep the take.
+      if (_wordsAreChecked && _matchScore.value >= threshold) {
+        _closeCapture(matched: true);
+      }
+      _recordCurrentLineAttempt();
+    }
+    // Mark state as ready BEFORE stopping TTS so the completion handler
+    // sees we're no longer in playingOther and won't double-advance.
+    ref.read(rehearsalStateProvider.notifier).state = RehearsalState.ready;
+    _advanceLine(totalLines);
+  }
+
+  /// Heard enough of the prompt.
+  void _endPrompt() {
+    ref.read(rehearsalStateProvider.notifier).state = RehearsalState.ready;
+    _stopAudio('endPrompt');
+    _listenAgain();
   }
 
   // ── Cue-to-Cue Filtering ─────────────────────────────
@@ -1955,7 +1816,10 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
   // ── Engine Logic ──────────────────────────────────────
 
   /// Process the current line: play audio/TTS for others, or start listening for me.
-  void _processCurrentLine() {
+  ///
+  /// [sameLine] carries on with the line the actor is already on (after a
+  /// pause or a prompt), so its attempts and any help they had still count.
+  void _processCurrentLine({bool sameLine = false}) {
     // A delayed autoplay request must not restart an already active attempt.
     if (!mounted || ref.read(rehearsalStateProvider) != RehearsalState.ready) {
       return;
@@ -1970,7 +1834,9 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
       final generation = _lineGeneration;
       _deferredProcess ??= Timer(const Duration(milliseconds: 60), () {
         _deferredProcess = null;
-        if (_isCurrentLineSession(generation)) _processCurrentLine();
+        if (_isCurrentLineSession(generation)) {
+          _processCurrentLine(sameLine: sameLine);
+        }
       });
       return;
     }
@@ -2015,6 +1881,8 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
 
     // Claim this attempt, invalidating other delayed starts for the same line.
     _invalidateLineSession();
+    _abandonCapture();
+    _releaseSkippedPrefetches(dialogueLines, currentIdx);
 
     final line = dialogueLines[currentIdx];
     final mode = ref.read(rehearsalModeProvider);
@@ -2036,8 +1904,11 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
     _scrollToCurrentLine();
 
     // Reset attempt tracking for new line
-    _currentAttemptCount = 0;
-    _currentBestScore = 0.0;
+    if (!sameLine) {
+      _currentAttemptCount = 0;
+      _currentBestScore = 0.0;
+      _resetLineHelp();
+    }
 
     if (isMyLine) {
       _dlog.log(
@@ -2067,10 +1938,34 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
     ref.read(rehearsalStateProvider.notifier).state =
         RehearsalState.sceneComplete;
     WakelockPlus.disable(); // Allow screen to sleep at scene end
+    _sessionEndedAt = DateTime.now();
     if (dialogueLines.isNotEmpty) _saveSession(dialogueLines);
     _progressSaveTimer?.cancel(); // don't let a late debounce re-checkpoint
     _clearProgressCheckpoint(); // finished the scene — nothing to resume
-    _offerToSaveRehearsalRecordings();
+    unawaited(_offerToSaveAtEnd());
+  }
+
+  void _resetLineHelp() {
+    _linePrompted = false;
+    _lineHelp.value = _LineHelp.none;
+  }
+
+  bool get _sceneIsComplete =>
+      ref.read(rehearsalStateProvider) == RehearsalState.sceneComplete;
+
+  /// The line the actor is on, if it is theirs to say.
+  ScriptLine? get _myCurrentLine {
+    final script = ref.read(currentScriptProvider);
+    final scene = ref.read(selectedSceneProvider);
+    final character = ref.read(rehearsalCharacterProvider);
+    if (script == null || scene == null || character == null) return null;
+    if (ref.read(rehearsalModeProvider) == RehearsalMode.readthrough) {
+      return null;
+    }
+    final lines = _getRehearsalLines(script, scene, character);
+    final index = ref.read(currentLineIndexProvider);
+    if (index >= lines.length) return null;
+    return lines[index].isForCharacter(character) ? lines[index] : null;
   }
 
   /// Return the next dialogue line after [currentIdx] that is NOT the actor's
@@ -2185,6 +2080,8 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
     if (mounted) {
       ScaffoldMessenger.of(context).showAutoToast(
         SnackBar(
+          behavior: SnackBarBehavior.floating,
+          margin: _toastMargin,
           duration: const Duration(seconds: 6),
           content: Text(
             "$orphaned shared recording(s) don't match this script version — "
@@ -2279,19 +2176,48 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
     if (mounted) _preparingVoices.value = null;
   }
 
+  /// Plays [recording] and returns once it has finished or been stopped.
+  /// Does nothing if the line changed while it was being loaded.
+  Future<void> _playRecording(
+    Recording recording,
+    double speed,
+    int generation,
+  ) async {
+    // The actor's own line was just captured under the .record category;
+    // force a playback session or the castmate's recording plays silently.
+    await PlaybackSession.ensurePlayback();
+    if (!_isCurrentLineSession(generation)) return;
+    await _player.setFilePath(recording.localPath);
+    if (!_isCurrentLineSession(generation)) return;
+    await _player.setSpeed(speed);
+    // Normalize loudness so castmates' recordings don't jump in volume.
+    final volume = await AudioLevelService.instance.volumeFor(
+      recording.localPath,
+    );
+    if (!_isCurrentLineSession(generation)) return;
+    await _player.setVolume(volume);
+    if (!_isCurrentLineSession(generation)) return;
+    // play() returns when the recording ends, so this is the moment to get
+    // the voices for the following lines ready, as speak() does.
+    _prefetchUpcomingOtherLines();
+    await _player.play();
+  }
+
   Future<void> _playOtherLine(ScriptLine line) async {
+    final generation = _lineGeneration;
     ref.read(rehearsalStateProvider.notifier).state =
         RehearsalState.playingOther;
     _clearMatchFeedback();
 
+    // Every await below can outlive this line: the actor may skip, jump or
+    // pause meanwhile, and the next line may be another one to play. The
+    // state alone cannot tell the two apart.
     if (!_didPreRoll) {
       _didPreRoll = true;
       await _preRollVoices(line);
-      if (!mounted ||
-          ref.read(rehearsalStateProvider) != RehearsalState.playingOther) {
-        return; // closed or state changed while preparing
-      }
+      if (!_isCurrentLineSession(generation)) return;
     }
+    _linesHeard.add(line.id);
 
     _maybeWarnOrphanedRecordings();
 
@@ -2311,18 +2237,11 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
 
     if (recording != null) {
       try {
-        // The actor's own line was just captured under the .record category;
-        // force a playback session or the castmate's recording plays silently.
-        await PlaybackSession.ensurePlayback();
-        await _player.setFilePath(recording.localPath);
-        await _player.setSpeed(speed);
-        // Normalize loudness so castmates' recordings don't jump in volume.
-        await _player.setVolume(
-          await AudioLevelService.instance.volumeFor(recording.localPath),
-        );
-        await _player.play();
+        await _playRecording(recording, speed, generation);
         return;
       } catch (e) {
+        // Stopping the player for the next line also lands here.
+        if (!_isCurrentLineSession(generation)) return;
         // Fall through to understudy — but leave a trace: a corrupt file or
         // session error here is why an actor hears TTS instead of their
         // castmate, and it was undiagnosable without a log.
@@ -2341,17 +2260,10 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
       final understudyRecording = understudyRecordings[line.id];
       if (understudyRecording != null) {
         try {
-          await PlaybackSession.ensurePlayback();
-          await _player.setFilePath(understudyRecording.localPath);
-          await _player.setSpeed(speed);
-          await _player.setVolume(
-            await AudioLevelService.instance.volumeFor(
-              understudyRecording.localPath,
-            ),
-          );
-          await _player.play();
+          await _playRecording(understudyRecording, speed, generation);
           return;
         } catch (e) {
+          if (!_isCurrentLineSession(generation)) return;
           // Fall through to TTS (logged for the same reason as above).
           _dlog.logError(
             LogCategory.rehearsal,
@@ -2386,6 +2298,7 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
     } else {
       await _tts.speak(line.text, character: voiceCharacter);
     }
+    if (!_isCurrentLineSession(generation)) return;
     // Safety net only — the real prefetch trigger is onPlaybackStarted
     // (speak() returns after playback COMPLETES, far too late to overlap).
     _prefetchUpcomingOtherLines();
@@ -2414,26 +2327,69 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
     if (script == null || scene == null) return;
     final dialogueLines = _getRehearsalLines(script, scene, myCharacter);
     final currentIdx = ref.read(currentLineIndexProvider);
+    _upcomingOtherLines(
+      dialogueLines,
+      currentIdx,
+      myCharacter,
+      mode,
+    ).forEach(_prefetchLineAudio);
+  }
+
+  /// The lines worth having ready while [currentIdx] plays.
+  List<ScriptLine> _upcomingOtherLines(
+    List<ScriptLine> dialogueLines,
+    int currentIdx,
+    String? myCharacter,
+    RehearsalMode mode,
+  ) {
     // Read-through is wall-to-wall TTS and on-device synthesis runs near
     // realtime (RTF ~0.9 on Android), so the pipe needs more lookahead to
     // build a lead during long lines; with user lines interleaved a deep
     // queue would mostly get cancelled, so keep it shallow there.
     final depth = mode == RehearsalMode.readthrough ? 4 : 2;
+    final upcoming = <ScriptLine>[];
     var idx = currentIdx;
-    for (var n = 0; n < depth; n++) {
+    while (upcoming.length < depth) {
       final next = _nextOtherLine(dialogueLines, idx, myCharacter, mode);
       if (next == null) break;
-      _prefetchLineAudio(next);
-      final nextIdx = dialogueLines.indexOf(next);
-      if (nextIdx < 0) break;
-      idx = nextIdx;
+      upcoming.add(next);
+      idx = dialogueLines.indexOf(next, idx + 1);
     }
+    return upcoming;
+  }
+
+  /// Let go of audio prepared for lines a jump left behind. Each holds a file
+  /// (and on iPhone its samples) that nothing would play or free.
+  void _releaseSkippedPrefetches(
+    List<ScriptLine> dialogueLines,
+    int currentIdx,
+  ) {
+    if (_ttsPrefetch.isEmpty) return;
+    final wanted = {
+      dialogueLines[currentIdx].id,
+      for (final line in _upcomingOtherLines(
+        dialogueLines,
+        currentIdx,
+        ref.read(rehearsalCharacterProvider),
+        ref.read(rehearsalModeProvider),
+      ))
+        line.id,
+    };
+    _ttsPrefetch.removeWhere((lineId, chunks) {
+      if (wanted.contains(lineId)) return false;
+      unawaited(_tts.releasePreparedKokoro(chunks));
+      return true;
+    });
   }
 
   /// Called when another character's line finishes playing.
   void _onOtherLineFinished() {
     if (!mounted) return;
     final rehearsalState = ref.read(rehearsalStateProvider);
+    if (rehearsalState == RehearsalState.prompting) {
+      _listenAgain();
+      return;
+    }
     // Only advance if we were actually playing another character's line.
     // This prevents double-advance when _tts.stop() is called explicitly
     // (e.g., during skip/advance) from triggering this handler.
@@ -2464,6 +2420,7 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
     }
 
     // Advance and process next
+    _resetLineHelp();
     ref.read(currentLineIndexProvider.notifier).state = currentIdx + 1;
     _scrollToCurrentLine();
 
@@ -2492,12 +2449,53 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
     }
   }
 
+  /// Forget everything the previous attempt heard. Runs before the first
+  /// await of a new one: a score or "ending heard" left over from the line
+  /// before would otherwise count for this one until recognition starts.
+  void _beginAttempt() {
+    _currentAttemptCount++;
+    _matchConfirmed = false;
+    _lineEndingHeard = false;
+    _loggedFirstResultForLine = false;
+    _lastRecognizedRaw = '';
+    _quietStreak = 0;
+    _heardVoice = false;
+    _quietPromptShown = false;
+    _liveMatchingActive = false;
+    _listeningStartedAt = DateTime.now();
+    _matchScore.value = 0.0;
+    _micLevel.value = 0.0;
+    _clearMatchFeedback();
+  }
+
+  /// Android can't run SpeechRecognizer and the audio recorder on the mic at
+  /// the same time, so there the app records and does its own matching.
+  bool get _usesRecordOnlyCapture =>
+      RehearsalScreen.debugRecordOnlyCapture ?? Platform.isAndroid;
+
+  /// Whether anything is comparing what the actor says with the script.
+  bool get _wordsAreChecked => !_usesRecordOnlyCapture || _liveMatchingActive;
+
+  /// Nothing can listen to this line. Leave the actor in charge: they say it
+  /// and tap Next line.
+  void _waitForManualAdvance(RehearsalNotice notice) {
+    _manualAdvance.value = true;
+    _notice.value = notice;
+    ref.read(rehearsalStateProvider.notifier).state = RehearsalState.ready;
+  }
+
+  RehearsalNotice get _cannotHearNotice => RehearsalNotice(
+    "Can't hear you. Say your line, then tap Next line.",
+    actionLabel: 'Fix in Settings',
+    onAction: _openSystemSettings,
+  );
+
   /// Start STT listening for the actor's line.
   Future<void> _startListeningForMyLine(ScriptLine line) async {
     final generation = _lineGeneration;
+    _beginAttempt();
     ref.read(rehearsalStateProvider.notifier).state =
         RehearsalState.listeningForMe;
-    _clearMatchFeedback();
 
     // Release TTS audio session so STT can acquire the microphone.
     // Without this, the audioPlayer holds the session in playback mode
@@ -2508,11 +2506,9 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
     // Haptic feedback: it's your turn
     HapticFeedback.mediumImpact();
 
-    // Android can't run SpeechRecognizer and the audio recorder on the mic at
-    // the same time. Rehearsal always captures the actor's lines (to share with
-    // castmates), so on Android we record the line and advance on mic-silence
-    // instead of live word-matching.
-    if (Platform.isAndroid) {
+    // Rehearsal always captures the actor's lines (to share with castmates),
+    // so on Android we record the line and match it ourselves.
+    if (_usesRecordOnlyCapture) {
       await _startRecordOnlyCapture(line, generation);
       return;
     }
@@ -2535,36 +2531,14 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
 
     final available = _stt.isAvailable;
     if (!available) {
-      // STT truly not available — wait for manual advance, and tell the actor
-      // why nothing is listening (once per rehearsal, not per line).
       _dlog.log(LogCategory.rehearsal, 'STT not available, manual advance');
-      if (!_sttUnavailableNoticeShown) {
-        _sttUnavailableNoticeShown = true;
-        ScaffoldMessenger.of(context).showAutoToast(
-          const SnackBar(
-            content: Text(
-              'Speech recognition isn\'t available — tap the '
-              'forward arrow to advance past your lines.',
-            ),
-            duration: Duration(seconds: 6),
-          ),
-        );
-      }
-      ref.read(rehearsalStateProvider.notifier).state = RehearsalState.ready;
+      _waitForManualAdvance(_cannotHearNotice);
       return;
     }
 
     final threshold = ref.read(matchThresholdProvider) / 100.0;
 
-    _currentAttemptCount++;
-    _matchConfirmed = false;
-    _lastRecognizedRaw = '';
-    _loggedFirstResultForLine = false;
-    _lineEndingHeard = false;
-    _strongMatchDeadline?.cancel();
-    _strongMatchDeadline = null;
     _listeningStartedAt = DateTime.now();
-    _micLevel.value = 0.0;
 
     // Build vocabulary hints: the expected line as a phrase + its individual
     // words. Keep hints focused — flooding with script-wide vocabulary
@@ -2597,6 +2571,7 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
       }
       _micLevel.value = level;
       if (level >= SttService.silenceThreshold) {
+        _heardVoice = true;
         _resetSilenceTimer(line, generation);
       }
     };
@@ -2622,16 +2597,26 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
           _handleRecognizedForLine(line, recognized, generation),
       onDone: () {
         if (!_isCurrentLineSession(generation)) return;
-        // Listening ended but no match — stay on this line, let user retry or skip
-        if (ref.read(rehearsalStateProvider) == RehearsalState.listeningForMe) {
-          // A failed start/restart must not leave a recording running, or let
-          // the pending listen() continuation start one after recognition ended.
-          _invalidateLineSession();
-          _stopCaptureForLine(line);
-          _stt.stop(discard: true);
-          ref.read(rehearsalStateProvider.notifier).state =
-              RehearsalState.ready;
+        if (ref.read(rehearsalStateProvider) != RehearsalState.listeningForMe) {
+          return;
         }
+        if (_matchScore.value >= threshold) {
+          _confirmLineMatch(line);
+          return;
+        }
+        // Listening ended without a match. A failed start or restart must not
+        // leave a recording running, or let the pending listen() continuation
+        // start one after recognition ended.
+        _invalidateLineSession();
+        _closeCapture(matched: false);
+        unawaited(_stt.stop(discard: true));
+        _waitForManualAdvance(
+          RehearsalNotice(
+            'Stopped listening. Say your line, then tap Next line.',
+            actionLabel: 'Listen again',
+            onAction: _listenAgain,
+          ),
+        );
       },
       vocabularyHints: vocabHints,
     );
@@ -2890,8 +2875,11 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
     _strongMatchDeadline?.cancel();
     _strongMatchDeadline = null;
     _silenceTimer?.cancel();
-    _stopCaptureForLine(line);
-    _stt.stop();
+    // Without live matching the line ends on silence alone, so the words
+    // were never compared with the script.
+    final checked = _wordsAreChecked;
+    _closeCapture(matched: checked);
+    unawaited(_stt.stop());
     HapticFeedback.lightImpact();
 
     // Learn from this successful attempt
@@ -2909,7 +2897,7 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
     }
 
     // Record the attempt
-    _recordAttempt(line, skipped: false);
+    _recordAttempt(line, skipped: false, scored: checked);
 
     // Advance
     final s = ref.read(currentScriptProvider);
@@ -2919,12 +2907,13 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
     _advanceLine(dialogueLines.length);
   }
 
-  /// Reset the silence timer. When no new STT results arrive for
-  /// [_silenceTimeout], auto-advance with whatever score we have.
+  /// Reset the silence timer. When no new STT results arrive for a while,
+  /// do what the actor chose for "If I go quiet".
   void _resetSilenceTimer(ScriptLine line, int generation) {
     if (!_isCurrentLineSession(generation)) return;
     _silenceTimer?.cancel();
-    _silenceTimer = Timer(_silenceTimeout, () {
+    final wait = _quietPromptShown ? _promptedSilenceTimeout : _silenceTimeout;
+    _silenceTimer = Timer(wait, () {
       if (!_isCurrentLineSession(generation)) return;
       final state = ref.read(rehearsalStateProvider);
       if (state != RehearsalState.listeningForMe) return;
@@ -2934,11 +2923,12 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
       // But only up to the per-line ceiling: steady background noise sits
       // above the threshold too, and an unbounded re-arm loop left the
       // actor stranded with no fallback at all.
+      final noisy = _stt.inputLevel >= SttService.silenceThreshold;
       final started = _listenStartedAt;
       final pastCeiling =
           started != null &&
           DateTime.now().difference(started) > _listenMaxWait;
-      if (!pastCeiling && _stt.inputLevel >= SttService.silenceThreshold) {
+      if (!pastCeiling && noisy) {
         _silenceTimer = Timer(const Duration(milliseconds: 500), () {
           if (_isCurrentLineSession(generation)) {
             _resetSilenceTimer(line, generation);
@@ -2947,27 +2937,45 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
         return;
       }
 
-      if (pastCeiling && mounted) {
+      final threshold = ref.read(matchThresholdProvider) / 100.0;
+      final matched = _wordsAreChecked && _matchScore.value >= threshold;
+      if (!matched && !_lineEndingHeard) {
+        // They have not said it yet. Forgetting a line is what rehearsal is
+        // for, so by default help before moving on.
+        switch (ref.read(quietBehaviorProvider)) {
+          case QuietBehavior.waitForMe:
+            return; // still listening; speech starts this timer again
+          case QuietBehavior.promptMe when !_quietPromptShown && !noisy:
+            _offerPrompt(line);
+            _resetSilenceTimer(line, generation);
+            return;
+          case QuietBehavior.promptMe:
+          case QuietBehavior.moveOn:
+            break;
+        }
+      }
+
+      if (pastCeiling && noisy) {
         // Make the rescue visible — a silent advance after a long noisy
         // wait reads as random. (never-silently-fail)
         ScaffoldMessenger.of(context).showAutoToast(
           const SnackBar(
             content: Text(
-              "Couldn't confirm your line — advancing. If this "
-              'keeps happening, the room may be too noisy for line '
-              'matching.',
+              "Couldn't make out your line, so we moved on. If this keeps "
+              'happening, try somewhere quieter.',
             ),
+            behavior: SnackBarBehavior.floating,
+            margin: _toastMargin,
             duration: Duration(seconds: 5),
           ),
         );
       }
       _logLineOutcome(pastCeiling ? 'noise-capped timeout' : 'silence timeout');
-      _stopCaptureForLine(line);
-      _stt.stop();
+      _closeCapture(matched: matched);
+      unawaited(_stt.stop());
 
       // Record the attempt with whatever score was achieved
-      final threshold = ref.read(matchThresholdProvider) / 100.0;
-      _recordAttempt(line, skipped: _matchScore.value < threshold);
+      _recordAttempt(line, skipped: !matched, scored: _wordsAreChecked);
 
       // Advance to next line
       final script = ref.read(currentScriptProvider);
@@ -2979,18 +2987,82 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
     });
   }
 
-  void _advanceLine(int totalLines) {
-    _invalidateLineSession();
-    // Stop any in-progress audio capture before advancing
-    if (_isCapturingAudio) {
-      _stt.stopRecording(); // fire-and-forget, file will be finalized
-      _isCapturingAudio = false;
+  // ── Help with a line ──────────────────────────────────
+
+  /// The actor has gone quiet without saying the line.
+  void _offerPrompt(ScriptLine line) {
+    _quietPromptShown = true;
+    if (ref.read(hideMyLinesProvider) && _lineHelp.value == _LineHelp.none) {
+      _showOpening();
+      return;
     }
-    _tts.stop(reason: 'advanceLine');
-    _stt.stop(discard: true);
-    try {
-      _player.stop();
-    } catch (_) {}
+    _notice.value = const RehearsalNotice(
+      'Need a prompt? Tap Line? to hear your line.',
+    );
+  }
+
+  void _showOpening() {
+    _linePrompted = true;
+    _quietPromptShown = true;
+    _lineHelp.value = _LineHelp.opening;
+    _notice.value = const RehearsalNotice(
+      "That's how it starts. Tap Line? to hear all of it.",
+    );
+  }
+
+  /// "Line?": first how it starts, then all of it, read aloud. When the line
+  /// is on screen anyway there is nothing to reveal, so it is read at once.
+  void _askForLine() {
+    final line = _myCurrentLine;
+    if (line == null) return;
+    final state = ref.read(rehearsalStateProvider);
+    final listening = state == RehearsalState.listeningForMe;
+    if (!listening && !_manualAdvance.value) return;
+    HapticFeedback.selectionClick();
+    if (ref.read(hideMyLinesProvider) && _lineHelp.value == _LineHelp.none) {
+      _showOpening();
+      if (listening) _resetSilenceTimer(line, _lineGeneration);
+      return;
+    }
+    unawaited(_readLineAloud(line));
+  }
+
+  Future<void> _readLineAloud(ScriptLine line) async {
+    _invalidateLineSession();
+    final generation = _lineGeneration;
+    _linePrompted = true;
+    _lineHelp.value = _LineHelp.whole;
+    ref.read(rehearsalStateProvider.notifier).state = RehearsalState.prompting;
+    _clearMatchFeedback();
+    _abandonCapture();
+    // The microphone has to be let go before the voice can be heard.
+    await _stt.stop(discard: true);
+    if (!_isCurrentLineSession(generation)) return;
+    final voice = line.multiCharacters.isNotEmpty
+        ? line.multiCharacters.first
+        : line.character;
+    await _tts.speak(line.text, character: voice);
+    // The completion handler goes back to listening.
+  }
+
+  /// Have the actor say the line they are on (again).
+  void _listenAgain() {
+    ref.read(rehearsalStateProvider.notifier).state = RehearsalState.ready;
+    _processCurrentLine(sameLine: true);
+  }
+
+  /// The first words of [line], as a prompter would give them.
+  static String _openingWords(ScriptLine line) {
+    final spoken = TtsService.stripStageDirections(line.text);
+    final words = spoken.split(RegExp(r'\s+')).where((w) => w.isNotEmpty);
+    return words.length <= 3 ? words.join(' ') : '${words.take(3).join(' ')}…';
+  }
+
+  void _advanceLine(int totalLines) {
+    if (_sceneIsComplete) return; // e.g. a headset button on the summary
+    _invalidateLineSession();
+    _stopAudio('advanceLine');
+    _resetLineHelp();
 
     final current = ref.read(currentLineIndexProvider);
     if (current + 1 >= totalLines) {
@@ -3025,13 +3097,15 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
   }
 
   void _jumpBack(int jumpCount, int totalLines) {
-    if (totalLines <= 0) return;
+    if (totalLines <= 0 || _saveDialogOpen) return;
+    if (_sceneIsComplete) {
+      // Back into the scene from its end: keep the screen on again.
+      WakelockPlus.enable();
+      _sessionEndedAt = null;
+    }
     _invalidateLineSession();
-    _tts.stop(reason: 'jumpBack');
-    _stt.stop(discard: true);
-    try {
-      _player.stop();
-    } catch (_) {}
+    _stopAudio('jumpBack');
+    _resetLineHelp();
 
     final current = ref.read(currentLineIndexProvider);
     final newIdx = (current - jumpCount).clamp(0, totalLines - 1);
@@ -3052,34 +3126,63 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
     }
   }
 
-  void _restartScene() {
-    _invalidateLineSession();
-    _tts.stop(reason: 'restartScene');
-    _stt.stop(discard: true);
-    try {
-      _player.stop();
-    } catch (_) {}
+  /// Go back to the top. With [undoable] the actor gets a few seconds to
+  /// change their mind, since this clears where they were and their scores.
+  void _restartScene({bool undoable = false}) {
+    _undoTimer?.cancel();
+    _undoRestart.value = undoable
+        ? (
+            lineIndex: ref.read(currentLineIndexProvider),
+            sessionId: _sessionId,
+            startedAt: _sessionStartedAt,
+            attempts: List.of(_lineAttempts),
+            linesHeard: Set.of(_linesHeard),
+          )
+        : null;
+    if (undoable) {
+      _undoTimer = Timer(const Duration(seconds: 8), () {
+        _undoRestart.value = null;
+      });
+    }
 
-    ref.read(currentLineIndexProvider.notifier).state = 0;
-    ref.read(rehearsalStateProvider.notifier).state = RehearsalState.ready;
     _clearProgressCheckpoint(); // starting over — drop any saved position
+    // Reset session tracking
+    _sessionId = const Uuid().v4();
+    _sessionStartedAt = DateTime.now();
+    _lineAttempts.clear();
+    _linesHeard.clear();
+    _playFrom(0);
+  }
+
+  void _undoLastRestart() {
+    final before = _undoRestart.value;
+    if (before == null) return;
+    _undoTimer?.cancel();
+    _undoRestart.value = null;
+    _sessionId = before.sessionId;
+    _sessionStartedAt = before.startedAt;
+    _lineAttempts
+      ..clear()
+      ..addAll(before.attempts);
+    _linesHeard
+      ..clear()
+      ..addAll(before.linesHeard);
+    _playFrom(before.lineIndex);
+  }
+
+  void _playFrom(int lineIndex) {
+    _invalidateLineSession();
+    _stopAudio('playFrom');
+    _resetLineHelp();
+    _sessionEndedAt = null;
+
+    ref.read(currentLineIndexProvider.notifier).state = lineIndex;
+    ref.read(rehearsalStateProvider.notifier).state = RehearsalState.ready;
     // Scene completion released the wakelock — "Run Again" needs it back or
     // the screen sleeps (and iOS suspends the mic) mid-rehearsal.
     WakelockPlus.enable();
-
-    // Reset session tracking
-    _sessionStartedAt = DateTime.now();
-    _lineAttempts.clear();
-    _currentAttemptCount = 0;
-    _currentBestScore = 0.0;
-
     _clearMatchFeedback();
-
-    _scrollController.animateTo(
-      0,
-      duration: const Duration(milliseconds: 300),
-      curve: Curves.easeOut,
-    );
+    _scrollToCurrentLine();
 
     if (_autoPlay) {
       final generation = _lineGeneration;
@@ -3089,6 +3192,14 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
     }
   }
 
+  /// From "listen" to rehearsing the same scene.
+  void _rehearseNow() {
+    ref.read(rehearsalModeProvider.notifier).state =
+        RehearsalMode.sceneReadthrough;
+    _startSpeechRecognition();
+    _restartScene();
+  }
+
   /// Pause the rehearsal because the OS took the audio away (interruption or
   /// route loss). Mirrors _togglePause's pause branch, plus tells the actor
   /// why — a rehearsal that just stops with no explanation reads as a hang.
@@ -3096,41 +3207,32 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
     final state = ref.read(rehearsalStateProvider);
     if (state != RehearsalState.playingOther &&
         state != RehearsalState.listeningForMe &&
+        state != RehearsalState.prompting &&
         state != RehearsalState.ready) {
       return; // not mid-rehearsal (complete/paused) — nothing to pause
     }
     _invalidateLineSession();
-    if (_isCapturingAudio) {
-      _stt.stopRecording(); // finalize whatever was captured
-      _isCapturingAudio = false;
-    }
-    _tts.stop(reason: 'audioInterruption');
-    _stt.stop(discard: true);
-    try {
-      _player.pause();
-    } catch (_) {}
+    // Stopped, not paused: on Android just_audio starts a paused player again
+    // by itself when the call ends, while the screen still says Paused.
+    _stopAudio('audioInterruption');
     ref.read(rehearsalStateProvider.notifier).state = RehearsalState.paused;
     _dlog.log(LogCategory.rehearsal, 'Rehearsal paused: $reason');
-    ScaffoldMessenger.of(context).showAutoToast(
-      SnackBar(
-        content: Text('$reason — rehearsal paused. Tap Resume to continue.'),
-        duration: const Duration(seconds: 5),
-      ),
-    );
+    // A strip rather than a SnackBar, which would cover the Resume button.
+    _notice.value = RehearsalNotice('$reason. Tap Resume to carry on.');
   }
 
-  void _togglePause(int totalLines) {
-    _invalidateLineSession();
+  void _togglePause() {
     final current = ref.read(rehearsalStateProvider);
+    if (current == RehearsalState.sceneComplete) return;
+    _invalidateLineSession();
     if (current == RehearsalState.paused) {
+      // A call takes audio focus away for good on Android; without it the
+      // next interruption would go unnoticed.
+      if (Platform.isAndroid) unawaited(PlaybackSession.ensurePlayback());
       ref.read(rehearsalStateProvider.notifier).state = RehearsalState.ready;
-      if (_autoPlay) _processCurrentLine();
+      if (_autoPlay) _processCurrentLine(sameLine: true);
     } else {
-      _tts.stop(reason: 'pause');
-      _stt.stop(discard: true);
-      try {
-        _player.pause();
-      } catch (_) {}
+      _stopAudio('pause');
       ref.read(rehearsalStateProvider.notifier).state = RehearsalState.paused;
     }
   }
@@ -3214,17 +3316,16 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
   }
 
   void _handleRemotePlayPause() {
-    if (!mounted) return;
-    final script = ref.read(currentScriptProvider);
-    final scene = ref.read(selectedSceneProvider);
-    final mc = ref.read(rehearsalCharacterProvider);
-    if (script == null || scene == null) return;
-    final dialogueLines = _getRehearsalLines(script, scene, mc);
-    _togglePause(dialogueLines.length);
+    if (!mounted || _saveDialogOpen) return;
+    _togglePause();
   }
 
   /// Record an attempt for the given line.
-  void _recordAttempt(ScriptLine line, {required bool skipped}) {
+  void _recordAttempt(
+    ScriptLine line, {
+    required bool skipped,
+    required bool scored,
+  }) {
     _lineAttempts.add(
       LineAttempt(
         lineId: line.id,
@@ -3234,25 +3335,26 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
         attemptCount: _currentAttemptCount,
         bestScore: _currentBestScore,
         skipped: skipped,
+        prompted: _linePrompted,
+        scored: scored,
       ),
     );
   }
 
-  /// Record attempt for the current line (used when manually advancing).
-  void _recordCurrentLineAttempt({required bool skipped}) {
-    final script = ref.read(currentScriptProvider);
-    final scene = ref.read(selectedSceneProvider);
-    final myCharacter = ref.read(rehearsalCharacterProvider);
-    final currentIdx = ref.read(currentLineIndexProvider);
-    if (script == null || scene == null) return;
-
-    final dialogueLines = _getRehearsalLines(script, scene, myCharacter);
-    if (currentIdx < dialogueLines.length) {
-      final line = dialogueLines[currentIdx];
-      if (myCharacter != null && line.isForCharacter(myCharacter)) {
-        _recordAttempt(line, skipped: skipped);
-      }
-    }
+  /// Record what came of the actor's line when they move on by hand.
+  void _recordCurrentLineAttempt() {
+    final line = _myCurrentLine;
+    if (line == null) return;
+    final threshold = ref.read(matchThresholdProvider) / 100.0;
+    final wasListening =
+        ref.read(rehearsalStateProvider) == RehearsalState.listeningForMe;
+    _recordAttempt(
+      line,
+      skipped: _currentBestScore < threshold,
+      // Moving on by hand because nothing was listening says nothing about
+      // how well they knew it. Skipping a line while it was heard does.
+      scored: _currentBestScore > 0 || (wasListening && _wordsAreChecked),
+    );
   }
 
   // ── Rehearsal Audio Capture ──────────────────────────
@@ -3267,13 +3369,6 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
   /// actor has spoken and gone quiet.
   Future<void> _startRecordOnlyCapture(ScriptLine line, int generation) async {
     if (!_isCurrentLineSession(generation)) return;
-    _currentAttemptCount++;
-    _matchConfirmed = false;
-    _matchScore.value = 0.0;
-    _micLevel.value = 0.0;
-    _lastRecognizedRaw = '';
-    _loggedFirstResultForLine = false;
-    _listeningStartedAt = DateTime.now();
 
     // Instant when already running (warmed at rehearsal start). When it's
     // still loading — e.g. resuming straight into the actor's line — do NOT
@@ -3301,20 +3396,10 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
     // while it's merely still loading.
     if (asrStarted == false && !_liveAsrNoticeShown) {
       _liveAsrNoticeShown = true;
-      ScaffoldMessenger.of(context).showAutoToast(
-        SnackBar(
-          content: const Text(
-            'Download "Live Line Matching" and rehearsal '
-            'will follow your lines as you speak them.',
-          ),
-          duration: const Duration(seconds: 8),
-          action: SnackBarAction(
-            label: 'Download',
-            onPressed: () {
-              if (mounted) context.push('/ai-models');
-            },
-          ),
-        ),
+      _notice.value = RehearsalNotice(
+        'Download "Live Line Matching" and rehearsal will follow your words.',
+        actionLabel: 'Download',
+        onAction: () => context.push('/ai-models'),
       );
     }
 
@@ -3328,6 +3413,7 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
       }
       _micLevel.value = level;
       if (level >= SttService.silenceThreshold) {
+        _heardVoice = true;
         _resetSilenceTimer(line, generation);
       }
     };
@@ -3371,7 +3457,7 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
         asrFuture.then((_) {
           if (asrStarted != true ||
               !_isCurrentLineSession(generation) ||
-              !_isCapturingAudio) {
+              _capture == null) {
             return;
           }
           if (ref.read(rehearsalStateProvider) !=
@@ -3386,16 +3472,16 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
     }
 
     final dir = await getTemporaryDirectory();
-    final path = p.join(dir.path, 'rehearsal_${line.id}.m4a');
+    if (!_isCurrentLineSession(generation)) return;
     _dlog.log(
       LogCategory.rehearsal,
-      'Capture(Android): starting for ${line.id.substring(0, 8)}... '
+      'Capture(Android): starting for ${line.id} '
       '(live matching: $liveMatching)',
     );
-    final started = await _stt.startLineCapture(path);
-    if (!_isCurrentLineSession(generation)) return;
+    final capture = _openCapture(line, dir);
+    final started = await _stt.startLineCapture(capture.path);
+    if (_captureWasOvertaken(capture, generation, started: started)) return;
     if (started) {
-      _isCapturingAudio = true;
       // Hard fallback so a silent/never-ending mic still advances.
       // Stamp the ceiling here too — this is Android's listen start, and a
       // stale stamp from the previous line would trip pastCeiling instantly.
@@ -3403,256 +3489,324 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
       _listenMaxWait = _maxListenFor(line);
       _resetSilenceTimer(line, generation);
     } else {
-      // Never silent: tell the user recording didn't happen.
       _dlog.logError(
         LogCategory.error,
         'Capture(Android): recording failed to start',
       );
-      if (mounted) {
-        ScaffoldMessenger.of(context).showAutoToast(
-          const SnackBar(
-            content: Text(
-              "Couldn't record your line — check microphone permission in Settings.",
-            ),
-          ),
-        );
-      }
-      ref.read(rehearsalStateProvider.notifier).state = RehearsalState.ready;
+      _abandonCapture();
+      _waitForManualAdvance(_cannotHearNotice);
     }
   }
 
   Future<void> _startCaptureForLine(ScriptLine line, int generation) async {
+    var started = false;
     try {
       final dir = await getTemporaryDirectory();
       if (!_isCurrentLineSession(generation)) return;
-      final path = p.join(dir.path, 'rehearsal_${line.id}.m4a');
-      _dlog.log(
-        LogCategory.rehearsal,
-        'Capture: starting for ${line.id.substring(0, 8)}...',
-      );
-      final ok = await _stt.startRecording(path);
-      if (!_isCurrentLineSession(generation)) return;
-      _dlog.log(LogCategory.rehearsal, 'Capture: startRecording returned $ok');
-      if (ok) {
-        _isCapturingAudio = true;
-      } else {
-        // Never silent: recording didn't start, so the actor isn't being
-        // captured — surface it instead of carrying on as if we are.
-        _dlog.logError(
-          LogCategory.error,
-          'Capture: startRecording returned false',
-        );
-        if (mounted) {
-          ScaffoldMessenger.of(context).showAutoToast(
-            const SnackBar(
-              content: Text(
-                "Couldn't record your line — check microphone access.",
-              ),
-            ),
-          );
-        }
-      }
+      final capture = _openCapture(line, dir);
+      started = await _stt.startRecording(capture.path);
+      if (_captureWasOvertaken(capture, generation, started: started)) return;
     } catch (e) {
       _dlog.logError(LogCategory.error, 'Capture: start exception', e);
-      if (mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showAutoToast(SnackBar(content: Text('Recording error: $e')));
-      }
+      if (!_isCurrentLineSession(generation)) return;
     }
+    _dlog.log(LogCategory.rehearsal, 'Capture: started=$started');
+    if (started) return;
+    // Never silent: the actor isn't being recorded — say so instead of
+    // carrying on as if they are. Matching still works.
+    _capture = null;
+    _notice.value = const RehearsalNotice(
+      "This line isn't being recorded. Rehearsal still follows your words.",
+    );
   }
 
-  Future<void> _stopCaptureForLine(ScriptLine line) async {
-    if (!_isCapturingAudio) {
-      _dlog.log(LogCategory.rehearsal, 'Capture: stop skipped (not capturing)');
-      return;
-    }
-    _isCapturingAudio = false;
+  _OpenCapture _openCapture(ScriptLine line, Directory directory) =>
+      _capture = _OpenCapture(
+        line.id,
+        p.join(directory.path, RehearsalTake.temporaryFileName(line.id)),
+        ++_captureSequence,
+      );
 
-    // Android live matching: stop feeding the recognizer and flush the
-    // utterance. Any final words it emits are dropped by the stale-line guard
-    // in _handleRecognizedForLine once the state moves on — harmless.
-    if (Platform.isAndroid) {
+  /// True when the actor moved on while [capture] was starting. Whoever moved
+  /// on has closed it, but if the start was still on its way at that moment
+  /// it opened afterwards, so close it again unless a newer one is open.
+  bool _captureWasOvertaken(
+    _OpenCapture capture,
+    int generation, {
+    required bool started,
+  }) {
+    if (identical(_capture, capture)) {
+      if (_isCurrentLineSession(generation)) return false;
+      _abandonCapture();
+    } else if (started && _capture == null) {
+      unawaited(_stt.discardRecording());
+    }
+    return true;
+  }
+
+  /// Hands over the open capture, if any, for the caller to close.
+  _OpenCapture? _detachCapture() {
+    if (_usesRecordOnlyCapture) {
+      // Stop feeding the recognizer and flush the utterance. Any final words
+      // it emits are dropped by the generation guard: harmless.
       SttChannel.instance.onPcm = null;
       LiveAsrService.instance.endUtterance();
     }
-
-    try {
-      _dlog.log(LogCategory.rehearsal, 'Capture: stopping...');
-      final result = await _stt.stopRecording();
-      if (result != null) {
-        final path = result['path'] as String?;
-        final durationMs = result['durationMs'] as int? ?? 0;
-        final fileExists = path != null && File(path).existsSync();
-        final fileSize = fileExists ? File(path).lengthSync() : 0;
-        _dlog.log(
-          LogCategory.rehearsal,
-          'Capture: stopped — ${durationMs}ms, ${fileSize}B, exists=$fileExists',
-        );
-        if (path != null && durationMs > 500 && fileExists && fileSize > 100) {
-          _capturedAudio[line.id] = _CapturedLine(
-            path: path,
-            durationMs: durationMs,
-          );
-          _dlog.log(
-            LogCategory.rehearsal,
-            'Capture: saved ${line.id.substring(0, 8)}... (${durationMs}ms, ${fileSize ~/ 1024}KB)',
-          );
-        } else {
-          _dlog.log(
-            LogCategory.rehearsal,
-            'Capture: DISCARDED (too short or empty)',
-          );
-        }
-      } else {
-        _dlog.log(
-          LogCategory.rehearsal,
-          'Capture: stopRecording returned null',
-        );
-      }
-    } catch (e) {
-      _dlog.logError(LogCategory.error, 'Capture: stop exception', e);
-    }
+    final capture = _capture;
+    _capture = null;
+    return capture;
   }
 
-  /// Show prompt to save captured rehearsal audio as recordings.
-  void _offerToSaveRehearsalRecordings() {
-    // Delay slightly — the last capture's async stopRecording may still
-    // be in flight when scene-complete fires synchronously.
-    Future.delayed(const Duration(milliseconds: 500), () {
-      if (!mounted) return;
-      _showSaveRecordingsPrompt();
-    });
+  /// End the capture and throw it away.
+  void _abandonCapture() {
+    if (_detachCapture() == null) return;
+    unawaited(_stt.discardRecording());
   }
 
-  void _showSaveRecordingsPrompt() {
-    if (_capturedAudio.isEmpty) return;
-
-    final character = ref.read(rehearsalCharacterProvider) ?? '';
-
-    if (!_hasPromptedUpload) {
-      _hasPromptedUpload = true;
-      // First run: show dialog
-      showDialog(
-        context: context,
-        builder: (ctx) => AlertDialog(
-          icon: const Icon(Icons.mic, size: 40),
-          title: const Text('Save Your Performance?'),
-          content: const Text(
-            'We captured your lines during rehearsal. '
-            'Save them as your recorded lines so other cast members '
-            'can hear your voice during their rehearsals?\n\n'
-            'You can review and re-record individual lines later.',
-          ),
-          actions: [
-            TextButton(
-              onPressed: () {
-                Navigator.pop(ctx);
-                _purgeRehearsalCaptures();
-              },
-              child: const Text('Discard'),
-            ),
-            FilledButton.icon(
-              onPressed: () {
-                Navigator.pop(ctx);
-                _saveRehearsalCaptures(character);
-              },
-              icon: const Icon(Icons.upload),
-              label: const Text('Save Recordings'),
-            ),
-          ],
-        ),
-      );
-    }
-    // After first prompt, the button is shown in the completion UI
-  }
-
-  Future<void> _saveRehearsalCaptures(String character) async {
-    final production = ref.read(currentProductionProvider);
-    if (production == null) return;
-    if (character.isEmpty) {
-      // Without a character the cloud storage path would be malformed
-      // ({prod}//{line}.m4a) and other devices couldn't resolve it.
-      _dlog.log(
-        LogCategory.rehearsal,
-        'Save captures skipped: no rehearsal character set',
-      );
+  /// End the capture and keep what the actor said, if they said anything.
+  /// [matched] is whether it matched the script.
+  void _closeCapture({required bool matched}) {
+    if (!_heardVoice && _recognizedText.value.isEmpty) {
+      _abandonCapture();
       return;
     }
+    final capture = _detachCapture();
+    if (capture == null) return;
+    late final Future<void> finalizing;
+    finalizing = _keepCapture(
+      capture,
+      matched: matched,
+    ).whenComplete(() => _finalizing.remove(finalizing));
+    _finalizing.add(finalizing);
+  }
 
-    final docsDir = await getApplicationDocumentsDirectory();
-    final recordingsDir = Directory(p.join(docsDir.path, 'recordings'));
-    if (!recordingsDir.existsSync()) {
-      recordingsDir.createSync(recursive: true);
+  Future<void> _keepCapture(
+    _OpenCapture capture, {
+    required bool matched,
+  }) async {
+    final result = await _stt.stopRecording();
+    final path = result?['path'] as String?;
+    final durationMs = result?['durationMs'] as int? ?? 0;
+    final file = path == null ? null : File(path);
+    final size = file != null && file.existsSync() ? file.lengthSync() : 0;
+    _dlog.log(
+      LogCategory.rehearsal,
+      'Capture: stopped for ${capture.lineId}: ${durationMs}ms, ${size}B',
+    );
+    if (path == null || durationMs <= 500 || size <= 100) {
+      await RehearsalTake.deleteTemporaryFile(path ?? capture.path);
+      return;
+    }
+    final take = RehearsalTake(
+      lineId: capture.lineId,
+      path: path,
+      durationMs: durationMs,
+      matched: matched,
+      sequence: capture.sequence,
+    );
+    if (!mounted) {
+      await take.deleteFile(); // the actor left without keeping any
+      return;
+    }
+    final existing = _takes[take.lineId];
+    if (existing != null && !take.isBetterThan(existing)) {
+      await take.deleteFile();
+      return;
+    }
+    _takes[take.lineId] = take;
+    _takeCount.value = _takes.length;
+    await existing?.deleteFile();
+  }
+
+  // ── Keeping takes ─────────────────────────────────────
+
+  /// Wait for captures still being written, so none is missing from the list.
+  Future<void> _settleTakes() async {
+    if (_finalizing.isEmpty) return;
+    await Future.wait(
+      _finalizing.toList(),
+    ).timeout(const Duration(seconds: 3), onTimeout: () => const []);
+  }
+
+  Future<void> _offerToSaveAtEnd() async {
+    if (_offeredToSave) return; // the summary has a button for it
+    await _settleTakes();
+    if (!mounted || !_sceneIsComplete || _takes.isEmpty) return;
+    _offeredToSave = true;
+    await _offerToSaveTakes();
+  }
+
+  /// Asks what to do with the takes, and does it. Returns false if the actor
+  /// closed the question without answering; the takes are then still there.
+  Future<bool> _offerToSaveTakes({bool leaving = false}) async {
+    if (_takes.isEmpty) return true;
+    if (_saveDialogOpen) return false;
+    final production = ref.read(currentProductionProvider);
+    final character = ref.read(rehearsalCharacterProvider) ?? '';
+    if (production == null || character.isEmpty) {
+      // Without a character the cloud storage path would be malformed
+      // ({prod}//{line}.m4a) and other devices couldn't resolve it.
+      _dlog.log(LogCategory.rehearsal, 'No production or part to save into');
+      return true;
     }
 
-    int saved = 0;
-    for (final entry in _capturedAudio.entries) {
-      final lineId = entry.key;
-      final captured = entry.value;
-      final tempFile = File(captured.path);
-      if (!tempFile.existsSync()) continue;
+    // Everything the save needs is read now. It carries on after the actor
+    // has left this screen, or even opened another production.
+    final container = ProviderScope.containerOf(context, listen: false);
+    final repository = ref.read(productionRepositoryProvider);
+    final messenger = ScaffoldMessenger.of(context);
+    final router = GoRouter.maybeOf(context);
+    bool stillOpen() =>
+        container.read(currentProductionProvider)?.id == production.id;
+    final saver = RehearsalTakeSaver(
+      character: character,
+      previousRecording: (lineId) =>
+          stillOpen() ? container.read(recordingsProvider)[lineId] : null,
+      saveRow: (recording) async {
+        await repository.saveRecording(production.id, recording);
+        if (!stillOpen()) return;
+        container.read(recordingsProvider.notifier).loadFromMap({
+          recording.scriptLineId: recording,
+        });
+      },
+      enqueueUpload: (recording) => SyncQueue.instance.enqueue(
+        productionId: production.id,
+        characterName: character,
+        lineId: recording.scriptLineId,
+        recordingId: recording.id,
+        localPath: recording.localPath,
+        durationMs: recording.durationMs,
+        recordedAt: recording.recordedAt,
+      ),
+      isFileInUse: (path) =>
+          [
+            ...SyncQueue.instance.pending,
+            ...SyncQueue.instance.failed,
+          ].any((job) => job.localPath == path) ||
+          container
+              .read(understudyRecordingsProvider)
+              .values
+              .any((recording) => recording.localPath == path),
+    );
 
-      // Move from temp to permanent recordings directory
-      final destPath = p.join(recordingsDir.path, '$lineId.m4a');
-      try {
-        await tempFile.copy(destPath);
-        await tempFile.delete();
-
-        final recording = Recording(
-          id: const Uuid().v4(),
-          scriptLineId: lineId,
-          character: character,
-          localPath: destPath,
-          durationMs: captured.durationMs,
-          recordedAt: DateTime.now(),
-        );
-        ref.read(recordingsProvider.notifier).add(recording);
-
-        // Enqueue for cloud upload
-        SyncQueue.instance.enqueue(
-          productionId: production.id,
-          characterName: character,
-          lineId: lineId,
-          recordingId: recording.id,
-          localPath: destPath,
-          durationMs: captured.durationMs,
-          recordedAt: recording.recordedAt,
-        );
-
-        saved++;
-      } catch (e) {
-        _dlog.logError(LogCategory.error, 'Save capture failed for $lineId', e);
-      }
-    }
-
-    _capturedAudio.clear();
-    if (mounted) {
-      ScaffoldMessenger.of(context).showAutoToast(
-        SnackBar(
-          content: Text('Saved $saved rehearsal recordings'),
-          action: SnackBarAction(
-            label: 'Review',
-            onPressed: () => context.push('/recordings'),
-          ),
-          duration: const Duration(seconds: 3),
+    _saveDialogOpen = true;
+    final SaveTakesDecision? decision;
+    try {
+      decision = await SaveTakesDialog.show(
+        context,
+        leaving: leaving,
+        plan: SaveTakesPlan(
+          _takes.values,
+          hasRecording: ref.read(recordingsProvider).containsKey,
         ),
       );
+    } finally {
+      _saveDialogOpen = false;
     }
-    _dlog.log(LogCategory.rehearsal, 'Saved $saved rehearsal recordings');
+    switch (decision) {
+      case null:
+        return false;
+      case DiscardTakes():
+        _deleteTakes();
+      case SaveTakes(:final takes):
+        // From here the saver owns these files; closing the screen must not
+        // delete them.
+        takes.forEach(_forgetTake);
+        _deleteTakes();
+        unawaited(_saveTakes(saver, takes, messenger, router));
+    }
+    return true;
   }
 
-  void _purgeRehearsalCaptures() {
-    for (final captured in _capturedAudio.values) {
-      try {
-        File(captured.path).deleteSync();
-      } catch (_) {}
+  Future<void> _saveTakes(
+    RehearsalTakeSaver saver,
+    List<RehearsalTake> takes,
+    ScaffoldMessengerState messenger,
+    GoRouter? router,
+  ) async {
+    final failed = await saver.save(takes);
+    final saved = takes.length - failed.length;
+    _dlog.log(
+      LogCategory.rehearsal,
+      'Saved $saved rehearsal recordings, ${failed.length} failed',
+    );
+    // Once the screen is gone there is no button left to try again with.
+    final canRetry = mounted;
+    if (canRetry) {
+      for (final take in failed) {
+        _takes.putIfAbsent(take.lineId, () => take);
+      }
+      _takeCount.value = _takes.length;
     }
-    _capturedAudio.clear();
+    String count(int n) => n == 1 ? '1 recording' : '$n recordings';
+    messenger.showAutoToast(
+      SnackBar(
+        content: Text(
+          failed.isEmpty
+              ? 'Saved ${count(saved)}'
+              : "Couldn't save ${count(failed.length)}. Check your device has "
+                    'free space, then '
+                    '${canRetry ? 'try again' : 'record them again'}.',
+        ),
+        action: saved == 0 || router == null
+            ? null
+            : SnackBarAction(
+                label: 'Review',
+                onPressed: () => router.push('/recordings'),
+              ),
+        duration: Duration(seconds: failed.isEmpty ? 3 : 6),
+      ),
+    );
   }
 
-  /// Save the completed rehearsal session to history.
-  void _saveSession(List<ScriptLine> dialogueLines) {
+  void _forgetTake(RehearsalTake take) => _takes.remove(take.lineId);
+
+  void _deleteTakes() {
+    for (final take in _takes.values) {
+      unawaited(take.deleteFile());
+    }
+    _takes.clear();
+    _takeCount.value = 0;
+  }
+
+  /// Leave, after asking about takes that would otherwise be lost.
+  Future<void> _leave() async {
+    if (_leaving) return;
+    _leaving = true;
+    try {
+      final wasComplete = _sceneIsComplete;
+      _invalidateLineSession();
+      _stopAudio('leave');
+      if (!wasComplete) {
+        ref.read(rehearsalStateProvider.notifier).state = RehearsalState.paused;
+      }
+      await _settleTakes();
+      if (!mounted) return;
+      final decided = await _offerToSaveTakes(leaving: true);
+      if (!mounted || !decided) return;
+      context.pop();
+    } finally {
+      _leaving = false;
+    }
+  }
+
+  /// Leaving mid-scene still counts as practice.
+  void _savePartialSession() {
+    if (_sceneIsComplete || _lineAttempts.isEmpty) return;
+    final script = ref.read(currentScriptProvider);
+    final scene = ref.read(selectedSceneProvider);
+    if (script == null || scene == null) return;
+    final lines = _getRehearsalLines(
+      script,
+      scene,
+      ref.read(rehearsalCharacterProvider),
+    );
+    final index = ref.read(currentLineIndexProvider);
+    if (index < lines.length) _saveSession(lines, stoppedAtLine: index + 1);
+  }
+
+  /// Save the rehearsal session to history.
+  void _saveSession(List<ScriptLine> dialogueLines, {int? stoppedAtLine}) {
     final scene = ref.read(selectedSceneProvider);
     final myCharacter = ref.read(rehearsalCharacterProvider);
     final production = ref.read(currentProductionProvider);
@@ -3660,16 +3814,12 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
     if (scene == null || myCharacter == null) return;
 
     final myLines = dialogueLines
-        .where((l) => myCharacter != null && l.isForCharacter(myCharacter))
+        .where((l) => l.isForCharacter(myCharacter))
         .length;
-    final completedLines = _lineAttempts.where((a) => !a.skipped).length;
-    final avgScore = _lineAttempts.isEmpty
-        ? 0.0
-        : _lineAttempts.fold<double>(0, (s, a) => s + a.bestScore) /
-              _lineAttempts.length;
+    final score = RehearsalScore.of(_lineAttempts, ownLines: myLines);
 
     final session = RehearsalSession(
-      id: DateTime.now().millisecondsSinceEpoch.toString(),
+      id: _sessionId,
       productionId: production?.id ?? '',
       sceneId: scene.sceneName,
       sceneName: scene.displayLabel,
@@ -3677,10 +3827,12 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
       startedAt: _sessionStartedAt,
       endedAt: DateTime.now(),
       totalLines: myLines,
-      completedLines: completedLines,
-      averageMatchScore: avgScore,
+      completedLines: score.matched,
+      averageMatchScore: score.average ?? 0.0,
       lineAttempts: List.from(_lineAttempts),
       rehearsalMode: mode.name,
+      stoppedAtLine: stoppedAtLine,
+      sceneLineCount: stoppedAtLine == null ? null : dialogueLines.length,
     );
 
     ref.read(rehearsalHistoryProvider.notifier).add(session);
@@ -3716,10 +3868,4 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
       }
     });
   }
-}
-
-class _CapturedLine {
-  final String path;
-  final int durationMs;
-  const _CapturedLine({required this.path, required this.durationMs});
 }

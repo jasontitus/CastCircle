@@ -391,6 +391,9 @@ class AppleSttPlugin: NSObject {
     private var recordingStartTime: Date?
     private var recordingPath: String?
     private var tapFormat: AVAudioFormat?
+    /// Bumped by every listen/stop, so a listen that had to wait for an open
+    /// capture to close does not turn the microphone on after a stop.
+    private var listenRequest: UInt64 = 0
 
     init(messenger: FlutterBinaryMessenger) {
         channel = FlutterMethodChannel(
@@ -492,6 +495,8 @@ class AppleSttPlugin: NSObject {
             stopRecording(result: result)
         case "isAvailable":
             result(recognizer?.isAvailable ?? false)
+        case "openAppSettings":
+            openAppSettings(result: result)
         case "dispose":
             stopListening(result: result)
         default:
@@ -543,6 +548,8 @@ class AppleSttPlugin: NSObject {
         result: @escaping FlutterResult
     ) {
         stopCurrentSession()
+        listenRequest &+= 1
+        let thisRequest = listenRequest
 
         if let locale = locale,
            let newRecognizer = SFSpeechRecognizer(
@@ -614,6 +621,27 @@ class AppleSttPlugin: NSObject {
             format: recordingFormat,
             frameCapacity: 4_096
         ) else {
+            // The input format changed (AirPods connected) under an open
+            // capture. One file cannot hold two formats: give up that take so
+            // the actor can still be heard, then try once more.
+            if recordingPath != nil {
+                NSLog("AppleStt: input format changed, discarding open capture")
+                discardOpenCapture { [weak self] in
+                    guard let self = self,
+                          self.listenRequest == thisRequest else {
+                        result(false)
+                        return
+                    }
+                    self.listen(
+                        contextualStrings: contextualStrings,
+                        onDevice: onDevice,
+                        locale: nil,
+                        sessionId: sessionId,
+                        result: result
+                    )
+                }
+                return
+            }
             result(FlutterError(
                 code: "RECORDING_BUSY",
                 message: "Active recording format cannot be replaced",
@@ -766,9 +794,30 @@ class AppleSttPlugin: NSObject {
         ])
     }
 
+    /// The public stop. It also discards a capture nobody finished: Dart
+    /// calls `stopRecording` first when it wants to keep one. This must not
+    /// move into `stopCurrentSession`, which also runs when the recognizer
+    /// restarts itself mid-line and the capture has to continue across that.
     private func stopListening(result: @escaping FlutterResult) {
+        listenRequest &+= 1
         stopCurrentSession()
+        discardOpenCapture()
         result(nil)
+    }
+
+    /// Opens this app's page in Settings (microphone and speech permissions).
+    private func openAppSettings(result: @escaping FlutterResult) {
+        #if os(iOS)
+        guard let url = URL(string: UIApplication.openSettingsURLString) else {
+            result(false)
+            return
+        }
+        UIApplication.shared.open(url, options: [:]) { opened in
+            result(opened)
+        }
+        #else
+        result(false)
+        #endif
     }
 
     // MARK: - Concurrent Recording
@@ -795,6 +844,19 @@ class AppleSttPlugin: NSObject {
             return
         }
 
+        // A capture that was never finished must not block this one, or every
+        // later line would go unrecorded until the app is relaunched.
+        if recordingPath != nil {
+            NSLog("AppleStt: startRecording discarding a leftover capture")
+            discardOpenCapture { [weak self] in
+                guard let self = self else {
+                    result(false)
+                    return
+                }
+                self.startRecording(path: path, result: result)
+            }
+            return
+        }
 
         let destinationURL = URL(fileURLWithPath: path)
         let cafURL = destinationURL
@@ -834,6 +896,25 @@ class AppleSttPlugin: NSObject {
                 message: error.localizedDescription,
                 details: nil
             ))
+        }
+    }
+
+    /// Closes an open capture and deletes its audio. Does nothing when none is
+    /// open, including while a finished one is still being converted.
+    /// [completion] runs on the main queue once the writer is free again.
+    private func discardOpenCapture(completion: (() -> Void)? = nil) {
+        guard recordingPath != nil else {
+            completion?()
+            return
+        }
+        recordingPath = nil
+        recordingStartTime = nil
+        let closing = recordingPipeline.finish { capture in
+            try? FileManager.default.removeItem(at: capture.cafURL)
+            completion?()
+        }
+        if !closing {
+            completion?()
         }
     }
 

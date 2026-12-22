@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -30,6 +31,9 @@ class SttService {
 
   bool get isListening => _isListening;
   bool get isAvailable => _sttChannel.isInitialized;
+
+  /// Open this app's page in the system settings (permissions).
+  Future<bool> openAppSettings() => _sttChannel.openAppSettings();
   String get locale => _locale;
 
   /// Initialize the STT engine.
@@ -503,9 +507,11 @@ class SttService {
       LogCategory.rehearsal,
       'STT.stopRecording: calling...',
     );
+    // Cleared before the await: finalizing takes a moment, and the next line's
+    // recording may have set its own id by the time it returns.
     final recordingSessionId = _recordingLevelSessionId;
-    final result = await _sttChannel.stopRecording();
     _recordingLevelSessionId = null;
+    final result = await _sttChannel.stopRecording();
     if (!_isListening && _currentLevelSessionId == recordingSessionId) {
       _currentLevelSessionId = null;
     }
@@ -521,6 +527,20 @@ class SttService {
       );
     }
     return result;
+  }
+
+  /// End an open recording and delete what it captured. The native side has
+  /// one recording at a time and keeps it open across [stop], so every path
+  /// that leaves a line unfinished must call this (or [stopRecording]) first.
+  Future<void> discardRecording() async {
+    final result = await stopRecording();
+    final path = result?['path'] as String?;
+    if (path == null) return;
+    try {
+      await File(path).delete();
+    } on FileSystemException {
+      // Already gone.
+    }
   }
 
   // ── Helpers ───────────────────────────────────────────

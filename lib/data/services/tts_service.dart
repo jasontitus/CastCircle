@@ -78,12 +78,26 @@ class TtsService {
   // Kokoro MLX state
   bool _kokoroLoaded = false;
 
+  void _setKokoroLoaded(bool loaded) {
+    _kokoroLoaded = loaded;
+    _kokoroLoadedNotifier.value = loaded;
+  }
+
+  /// Unload in progress. A load waits for it: the native side would otherwise
+  /// answer "already loaded" for an engine that is about to be dropped.
+  Future<void>? _unloading;
+
+  /// True after the model was unloaded only to free memory. It is still on
+  /// disk, so the next [init] or [speak] loads it again.
+  bool _reloadOnDemand = false;
+
   /// Listenable mirror of [_kokoroLoaded] for screens that rebuild when the
   /// on-device model becomes (or stops being) ready.
   final ValueNotifier<bool> _kokoroLoadedNotifier = ValueNotifier<bool>(false);
   ValueListenable<bool> get kokoroLoadedListenable => _kokoroLoadedNotifier;
   var _nextSynthesisGroup = 0;
   final Set<String> _ownedMlxDeliveries = {};
+  final Set<String> _prefetchedMlxDeliveries = {};
   var _deliveryEpoch = 0;
 
   /// Fired the moment a line's FIRST audio actually starts playing.
@@ -139,13 +153,14 @@ class TtsService {
   /// Try to load Kokoro after model files are downloaded.
   /// Call this when the model download completes post-init.
   Future<bool> tryLoadKokoro() async {
+    await _unloading;
     if (_kokoroLoaded) return true;
+    _reloadOnDemand = false;
     final dlog = DebugLogService.instance;
     dlog.log(LogCategory.tts, 'tryLoadKokoro: attempting post-download load');
 
     // Try MLX first (iOS)
-    _kokoroLoaded = await _initKokoroMlx();
-    _kokoroLoadedNotifier.value = _kokoroLoaded;
+    _setKokoroLoaded(await _initKokoroMlx());
     if (_kokoroLoaded) {
       _activeEngine = TtsEngine.kokoroMlx;
       dlog.log(
@@ -158,7 +173,7 @@ class TtsService {
     // Android: sherpa-onnx engine
     if (Platform.isAndroid &&
         await KokoroOnnxService.instance.ensureStarted()) {
-      _kokoroLoaded = true;
+      _setKokoroLoaded(true);
       _activeEngine = TtsEngine.kokoroOnnx;
       dlog.log(
         LogCategory.tts,
@@ -191,19 +206,21 @@ class TtsService {
   ];
 
   Future<void> init() async {
-    if (_initialized) return;
+    if (_initialized) {
+      if (_reloadOnDemand) await tryLoadKokoro();
+      return;
+    }
 
     // Try to load Kokoro on device: MLX on Apple platforms, sherpa-onnx on
     // Android.
     final dlog = DebugLogService.instance;
-    _kokoroLoaded = await _initKokoroMlx();
-    _kokoroLoadedNotifier.value = _kokoroLoaded;
+    _setKokoroLoaded(await _initKokoroMlx());
     if (_kokoroLoaded) {
       _activeEngine = TtsEngine.kokoroMlx;
       dlog.log(LogCategory.tts, 'Kokoro MLX loaded successfully');
     } else if (Platform.isAndroid &&
         await KokoroOnnxService.instance.ensureStarted()) {
-      _kokoroLoaded = true;
+      _setKokoroLoaded(true);
       _activeEngine = TtsEngine.kokoroOnnx;
       dlog.log(LogCategory.tts, 'Kokoro ONNX loaded successfully');
     } else {
@@ -528,6 +545,17 @@ class TtsService {
       return;
     }
 
+    if (!_kokoroLoaded && _reloadOnDemand) {
+      final gen = _speakGen;
+      await tryLoadKokoro();
+      if (gen != _speakGen) {
+        if (precomputedChunks != null) {
+          unawaited(releasePreparedKokoro(precomputedChunks));
+        }
+        return;
+      }
+    }
+
     // Try Kokoro MLX first (iOS only)
     if (_kokoroLoaded) {
       final gen = _speakGen;
@@ -548,6 +576,8 @@ class TtsService {
         LogCategory.tts,
         'Kokoro MLX failed, falling back to system TTS',
       );
+    } else if (precomputedChunks != null) {
+      unawaited(releasePreparedKokoro(precomputedChunks));
     }
 
     // Fall back to system TTS.
@@ -610,7 +640,6 @@ class TtsService {
   /// "Mr." off as its own one-word chunk, multiplying per-chunk playback
   /// gaps: the "slow playthrough" complaint). Expanding to the full word
   /// removes the false boundary at every layer and pins the pronunciation.
-  @visibleForTesting
   static final _abbrevRe = RegExp(
     r'\b(Mr|Mrs|Ms|Dr|Prof|Rev|Capt|Col|Lt|Sgt|Jr|Sr|St)\.',
   );
@@ -739,6 +768,7 @@ class TtsService {
     required double speed,
     required String requestGroup,
     bool urgent = false,
+    bool callerOwned = false,
   }) {
     if (KokoroOnnxService.speakerIdForVoice(voice) == null) {
       DebugLogService.instance.logError(
@@ -765,15 +795,23 @@ class TtsService {
         'urgent': urgent,
       }),
       deliveryEpoch,
+      callerOwned: callerOwned,
     );
   }
 
   Future<String?> _trackMlxDelivery(
     Future<String?> synthesis,
-    int deliveryEpoch,
-  ) async {
+    int deliveryEpoch, {
+    bool callerOwned = false,
+  }) async {
     final path = await synthesis;
     if (path == null || path.isEmpty) return path;
+    if (callerOwned) {
+      // Prefetched for a LATER line: stop() must not reclaim it. Released by
+      // speak() after playback or by releasePreparedKokoro().
+      _prefetchedMlxDeliveries.add(path);
+      return path;
+    }
     if (deliveryEpoch != _deliveryEpoch) {
       _ownedMlxDeliveries.add(path);
       await _releaseSynthesizedPath(path);
@@ -798,9 +836,14 @@ class TtsService {
   }
 
   Future<void> _releaseSynthesizedPath(String? path) async {
-    if (path == null || !_ownedMlxDeliveries.contains(path)) return;
+    if (path == null ||
+        !(_ownedMlxDeliveries.contains(path) ||
+            _prefetchedMlxDeliveries.contains(path))) {
+      return;
+    }
     if (await _releaseNativeDelivery(path)) {
       _ownedMlxDeliveries.remove(path);
+      _prefetchedMlxDeliveries.remove(path);
     }
   }
 
@@ -887,7 +930,7 @@ class TtsService {
         String? audioPath;
         if (usePrecomputed) {
           consumedPrecomputed = i + 1;
-          audioPath = await precomputedChunks![i];
+          audioPath = await precomputedChunks[i];
         } else {
           audioPath =
               await (nextOnDemand ??
@@ -1073,9 +1116,7 @@ class TtsService {
       if (queued != null) {
         unawaited(releasePreparedKokoro([queued]));
       }
-      if (usePrecomputed &&
-          precomputedChunks != null &&
-          consumedPrecomputed < precomputedChunks.length) {
+      if (usePrecomputed && consumedPrecomputed < precomputedChunks.length) {
         unawaited(
           releasePreparedKokoro(precomputedChunks.sublist(consumedPrecomputed)),
         );
@@ -1114,6 +1155,7 @@ class TtsService {
           voice: voice,
           speed: speed,
           requestGroup: requestGroup,
+          callerOwned: true,
         ).catchError((Object e) {
           DebugLogService.instance.logError(
             LogCategory.tts,
@@ -1197,27 +1239,51 @@ class TtsService {
     // _fireCompletion which provides the _isSpeaking guard.
   }
 
-  /// Unload the Kokoro MLX model from memory (keeps the files on disk),
-  /// clearing its MLX/Metal buffers. Used to free RAM before a heavy operation
-  /// like on-device LLM script cleanup, where Kokoro + a multi-GB LLM can't
-  /// both be resident. Falls back to system TTS until [tryLoadKokoro] reloads.
-  Future<void> unloadKokoro() async {
+  /// Unload the Kokoro model from memory (keeps the files on disk). Falls back
+  /// to system TTS until [tryLoadKokoro] loads it again.
+  ///
+  /// [reloadOnDemand] is for freeing memory while the voice is still wanted:
+  /// the next [init] or [speak] loads it again.
+  Future<void> unloadKokoro({bool reloadOnDemand = false}) async {
+    if (!reloadOnDemand) _reloadOnDemand = false;
+    final running = _unloading;
+    if (running != null) return running;
     if (!_kokoroLoaded) return;
+    final engine = _activeEngine;
+    // Before the await, so nothing new is sent to an engine on its way out.
+    _setKokoroLoaded(false);
+    _activeEngine = TtsEngine.system;
+    _reloadOnDemand = reloadOnDemand;
+    final unloading = _unloadEngine(engine);
+    _unloading = unloading;
     try {
-      await _channel.invokeMethod('unloadModel');
+      await unloading;
+    } finally {
+      _unloading = null;
+    }
+  }
+
+  Future<void> _unloadEngine(TtsEngine engine) async {
+    try {
+      if (engine == TtsEngine.kokoroOnnx) {
+        await KokoroOnnxService.instance.stop();
+      } else {
+        await _channel.invokeMethod('unloadModel');
+      }
+      DebugLogService.instance.log(LogCategory.tts, 'Kokoro unloaded');
     } catch (e) {
-      debugPrint('Kokoro MLX: unload failed: $e');
-      _kokoroLoaded = false;
-      _kokoroLoadedNotifier.value = false;
-      _activeEngine = TtsEngine.system;
+      DebugLogService.instance.logError(
+        LogCategory.tts,
+        'Kokoro unload failed',
+        e,
+      );
     }
   }
 
   /// Delete the on-device Kokoro model to free storage.
   Future<void> deleteModel() async {
     try {
-      _kokoroLoaded = false;
-      _kokoroLoadedNotifier.value = false;
+      _setKokoroLoaded(false);
       _activeEngine = TtsEngine.system;
     } catch (e) {
       debugPrint('Kokoro MLX: delete failed: $e');

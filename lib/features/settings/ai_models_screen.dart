@@ -113,11 +113,11 @@ class _AiModelsScreenState extends State<AiModelsScreen> {
       if (mounted) {
         setState(() {
           _onnxDownloading = false;
-          _onnxError = 'Download failed: $error';
+          _onnxError = _downloadFailed;
         });
         ScaffoldMessenger.of(context).showAutoToast(
-          SnackBar(
-            content: Text('Download failed: $error'),
+          const SnackBar(
+            content: Text(_downloadFailed),
             backgroundColor: Colors.red,
           ),
         );
@@ -152,13 +152,11 @@ class _AiModelsScreenState extends State<AiModelsScreen> {
       if (mounted) {
         setState(() {
           _onnxReady = false;
-          _onnxError =
-              'Model downloaded, but the voice engine could not load: '
-              '$error';
+          _onnxError = _loadFailed;
         });
         ScaffoldMessenger.of(context).showAutoToast(
-          SnackBar(
-            content: Text('Model downloaded, but loading failed: $error'),
+          const SnackBar(
+            content: Text(_loadFailed),
             backgroundColor: Colors.red,
           ),
         );
@@ -167,6 +165,12 @@ class _AiModelsScreenState extends State<AiModelsScreen> {
       if (mounted) setState(() => _onnxDownloading = false);
     }
   }
+
+  static const _downloadFailed =
+      'Download failed. Check your connection and free space, then try again.';
+  static const _loadFailed =
+      "The voices downloaded but wouldn't start. Close and reopen the app, "
+      'then try again.';
 
   Future<void> _deleteOnnxKokoro() async {
     try {
@@ -566,7 +570,7 @@ class _AiModelsScreenState extends State<AiModelsScreen> {
     } catch (error, stack) {
       _reportActionError(
         'Deleted $deleted of ${models.length} live line-matching files; '
-        'the remaining files could not be deleted',
+        'the rest could not be deleted',
         error,
         stack,
       );
@@ -575,7 +579,7 @@ class _AiModelsScreenState extends State<AiModelsScreen> {
 
   void _reportActionError(String action, Object error, [StackTrace? stack]) {
     DebugLogService.instance.logError(LogCategory.ai, action, error, stack);
-    _showErrorToast('$action: $error');
+    _showErrorToast('$action. Please try again.');
   }
 
   void _showErrorToast(String message) {

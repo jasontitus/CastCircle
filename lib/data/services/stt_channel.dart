@@ -292,6 +292,23 @@ class SttChannel {
     }
   }
 
+  /// Open this app's page in the system settings, where a denied microphone or
+  /// speech permission can be turned on. False when that is not possible.
+  Future<bool> openAppSettings() async {
+    try {
+      return await _channel.invokeMethod<bool>('openAppSettings') ?? false;
+    } on PlatformException catch (e) {
+      DebugLogService.instance.logError(
+        LogCategory.stt,
+        'Could not open system settings',
+        e,
+      );
+      return false;
+    } on MissingPluginException {
+      return false;
+    }
+  }
+
   Future<void> dispose() async {
     await stop();
     _onResult = null;

@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:isolate';
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:sherpa_onnx/sherpa_onnx.dart' as sherpa;
 
 import 'debug_log_service.dart';
@@ -46,6 +47,8 @@ class LiveAsrService {
   /// repeatedly; concurrent calls share one startup. Returns false (loudly,
   /// via debug log) when the model isn't downloaded or failed to load.
   Future<bool> ensureStarted() {
+    _idleTimer?.cancel();
+    _idleTimer = null;
     if (isRunning) return Future.value(true);
     final stopping = _stopping;
     if (stopping != null) {
@@ -189,9 +192,30 @@ class LiveAsrService {
   /// final words are emitted through [onPartial].
   void endUtterance() => _readyPort?.send(const {'cmd': 'end'});
 
+  Timer? _idleTimer;
+
+  /// Stop the recognizer once nobody has needed it for [after]. Any
+  /// [ensureStarted] before then keeps it: leaving one scene for the next is
+  /// a dispose followed at once by a start, and reloading the model takes
+  /// several seconds of the actor's first line.
+  void stopWhenIdle({Duration after = const Duration(minutes: 2)}) {
+    _idleTimer?.cancel();
+    _idleTimer = Timer(after, () {
+      _idleTimer = null;
+      if (_session == null) return;
+      _dlog.log(LogCategory.stt, 'LiveASR: idle — unloading the recognizer');
+      unawaited(stop());
+    });
+  }
+
+  @visibleForTesting
+  bool get stopIsScheduled => _idleTimer != null;
+
   /// Tear down the isolate after it explicitly frees its native handles.
   /// A force-kill is only the timeout fallback.
   Future<void> stop() {
+    _idleTimer?.cancel();
+    _idleTimer = null;
     if (_stopping != null) return _stopping!;
     late final Future<void> future;
     future = _stop().whenComplete(() {
