@@ -99,14 +99,18 @@ class CloudUploader extends FakeUploader {
   }
 }
 
-/// The upload of line-1 takes until [arrival].
+/// The first upload of line-1 takes until [arrival].
 class _StuckUploader extends FakeUploader {
   _StuckUploader(this.arrival);
   final Future<String> arrival;
+  bool _started = false;
 
   @override
-  Future<String> upload(SyncJob job) =>
-      job.lineId == 'line-1' ? arrival : super.upload(job);
+  Future<String> upload(SyncJob job) {
+    if (job.lineId != 'line-1' || _started) return super.upload(job);
+    _started = true;
+    return arrival;
+  }
 }
 
 class FlakyPersistence implements SyncQueuePersistence {
@@ -788,25 +792,73 @@ void main() {
       expect(deletedBefore['line-3'], 1);
     });
 
-    test('an upload that never ends does not hold up the others', () async {
-      final slow = Completer<String>();
-      final stuck = _StuckUploader(slow.future);
-      queue = SyncQueue.forTesting(
+    group('an upload that never ends', () {
+      const late = 'https://x/recordings/late.m4a';
+      late Completer<String> slow;
+      late _StuckUploader stuck;
+
+      SyncQueue launch() => SyncQueue.forTesting(
         stuck,
         database: db,
+        persistence: SyncQueue.databasePersistence(db),
         currentUserId: () => me,
         timeLimit: const Duration(milliseconds: 50),
       );
-      await enqueue();
-      await enqueue('line-2');
-      await queue.processQueue();
-      expect(stuck.uploads.single.lineId, 'line-2');
-      expect(queue.failed.single.lineId, 'line-1');
 
-      // Nobody uses the file when it does arrive.
-      slow.complete('https://x/recordings/late.m4a');
-      await pumpEventQueue();
-      expect(stuck.discardedUrls, ['https://x/recordings/late.m4a']);
+      setUp(() async {
+        slow = Completer();
+        stuck = _StuckUploader(slow.future);
+        queue = launch();
+        await enqueue();
+        await enqueue('line-2');
+        await queue.processQueue();
+      });
+
+      test('does not hold up the others', () {
+        expect(stuck.uploads.single.lineId, 'line-2');
+        expect(queue.failed.single.lineId, 'line-1');
+      });
+
+      for (final deleted in [false, true]) {
+        test('is discarded when it does arrive, even after a restart '
+            '(take deleted meanwhile: $deleted)', () async {
+          if (deleted) await queue.cancel('prod-1', 'line-1');
+          stuck.failDiscard = true;
+          slow.complete(late);
+          await pumpEventQueue();
+          await queue.flushPersistence();
+          queue.stop();
+
+          queue = launch();
+          stuck.failDiscard = false;
+          await queue.processQueue();
+          await queue.retryNow();
+          expect(stuck.discardedUrls, [late]);
+          expect(stuck.uploads, hasLength(deleted ? 1 : 2));
+          expect(queue.pendingCount, 0);
+        });
+      }
+    });
+
+    test('a long take gets more time', () async {
+      final path = await makeAudioFile('line-1');
+      await File(path).writeAsBytes(List.filled(4000, 7));
+      final stuck = _StuckUploader(
+        Future.delayed(const Duration(milliseconds: 300), () => 'https://x/a'),
+      );
+      queue = SyncQueue.forTesting(
+        stuck,
+        timeLimit: const Duration(milliseconds: 50),
+      );
+      queue.enqueue(
+        productionId: 'prod-1',
+        characterName: 'HAMLET',
+        lineId: 'line-1',
+        localPath: path,
+        durationMs: 1000,
+      );
+      await queue.processQueue();
+      expect(stuck.savedUrls, ['https://x/a']);
     });
 
     test('cancel drops a waiting upload', () async {
@@ -1277,8 +1329,9 @@ void main() {
         });
 
         for (final (name, recorded, queued, other, latest) in [
-          ('is the latest', 10, 10, 60, true),
-          ('may be older than what came meanwhile', 10, 10, 5, false),
+          ('a minute is the latest', 1, 1, 60, true),
+          ('about as long as the clock is off may be older', 1, 1, 1, false),
+          ('longer may be older, however slow the clock', 10, 10, 60, false),
           ('is not when it was queued late', 10, 1, 60, false),
         ]) {
           test('a take that waited in the queue $name', () async {
