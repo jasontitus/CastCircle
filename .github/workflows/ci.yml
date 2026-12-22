@@ -46,4 +46,7 @@ jobs:
       - name: Install the pinned Flutter
         run: scripts/ci/install-flutter.sh
       - run: flutter pub get --enforce-lockfile
+      # download.onnxruntime.ai presents a wrong certificate to CI runners.
+      - name: Get ONNX Runtime from its other official sources
+        run: echo "CASTCIRCLE_ORT_PODS=$(scripts/ci/prepare-ort-pods.sh "$RUNNER_TEMP/ort-pods")" >> "$GITHUB_ENV"
       - run: flutter build ios --release --no-codesign
