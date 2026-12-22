@@ -418,7 +418,10 @@ async function retype(page, index, text) {
 }
 
 const select = (page, index) => page.click(`.script-line[data-index="${index}"] .line-number`);
-const lineText = (page, index) => page.innerText(`.line-text[data-line-index="${index}"]`);
+// Not innerText: rows use content-visibility, so one that has just been redrawn
+// has no rendered text until the next frame.
+const lineText = async (page, index) =>
+  (await page.textContent(`.line-text[data-line-index="${index}"]`)).trim();
 const waitForToast = (page, text) => page.waitForFunction(
   t => document.getElementById('toast').textContent.includes(t), text);
 const waitForSaved = page => page.waitForSelector('#save-indicator.saved');
