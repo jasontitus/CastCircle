@@ -44,15 +44,16 @@ class KokoroOnnxService {
 
   final _dlog = DebugLogService.instance;
 
-  Isolate? _isolate;
   SendPort? _toIsolate;
-  StreamSubscription? _sub;
   Future<bool>? _starting;
 
-  /// Ports the VM signals when the isolate ends or throws. The data port says
-  /// nothing: a ReceivePort stays open when the isolate at the other end dies.
-  ReceivePort? _exitPort;
-  ReceivePort? _errorPort;
+  /// Completes when the current isolate, or the last one, has ended. Only then
+  /// is its model out of memory.
+  Future<void>? _ended;
+
+  /// How long to wait for that: the sentence being synthesized is finished
+  /// first.
+  static const _endTimeout = Duration(seconds: 10);
 
   /// Restarts since the last finished synthesis. Capped, so a model that
   /// kills its isolate every time cannot loop.
@@ -165,8 +166,6 @@ class KokoroOnnxService {
     final wasReady = ready.isCompleted;
     _epoch++; // late messages from the dead isolate no longer count
     _toIsolate = null;
-    _isolate = null;
-    _closePorts();
     _failPending();
     if (!ready.isCompleted) ready.complete(false);
     if (!wasReady || _restarts >= _maxRestarts) return;
@@ -176,17 +175,22 @@ class KokoroOnnxService {
     unawaited(ensureStarted().whenComplete(() => _recovering = false));
   }
 
-  void _closePorts() {
-    unawaited(_sub?.cancel());
-    _sub = null;
-    _exitPort?.close();
-    _exitPort = null;
-    _errorPort?.close();
-    _errorPort = null;
+  /// False when the isolate is still busy after [_endTimeout]. It then ends by
+  /// itself later.
+  Future<bool> _waitForEnd() async {
+    try {
+      await _ended?.timeout(_endTimeout);
+      return true;
+    } on TimeoutException {
+      return false;
+    }
   }
 
   Future<bool> _start() async {
     final epoch = _epoch;
+    // Two models in memory at once is more than a small phone has.
+    await _waitForEnd();
+    if (epoch != _epoch) return false;
     final spawn = _spawnForTesting ?? await _modelSpawner();
     if (epoch != _epoch) return false;
     if (spawn == null) {
@@ -198,31 +202,15 @@ class KokoroOnnxService {
     final exitPort = ReceivePort();
     final errorPort = ReceivePort();
     final ready = Completer<bool>();
-    late final Isolate spawned;
-    try {
-      spawned = await spawn(
-        fromIsolate.sendPort,
-        onExit: exitPort.sendPort,
-        onError: errorPort.sendPort,
-      );
-    } catch (e) {
-      _dlog.logError(LogCategory.tts, 'KokoroOnnx: isolate spawn failed', e);
+    final ended = Completer<void>();
+    _ended = ended.future;
+    void end() {
       fromIsolate.close();
       exitPort.close();
       errorPort.close();
-      return false;
+      ended.complete();
     }
-    if (epoch != _epoch) {
-      // stop() ran while we were loading — this instance is orphaned.
-      spawned.kill(priority: Isolate.immediate);
-      fromIsolate.close();
-      exitPort.close();
-      errorPort.close();
-      return false;
-    }
-    _isolate = spawned;
-    _exitPort = exitPort;
-    _errorPort = errorPort;
+
     errorPort.listen(
       (error) => _dlog.logError(
         LogCategory.tts,
@@ -230,11 +218,21 @@ class KokoroOnnxService {
         error is List && error.isNotEmpty ? error.first : error,
       ),
     );
-    exitPort.listen((_) => _onIsolateDied(epoch, ready));
+    // The data port says nothing: it stays open when the isolate at the other
+    // end dies.
+    exitPort.listen((_) {
+      end();
+      _onIsolateDied(epoch, ready);
+      if (!ready.isCompleted) ready.complete(false);
+    });
 
-    _sub = fromIsolate.listen(
+    fromIsolate.listen(
       (msg) {
-        if (epoch != _epoch) return; // stopped since — ignore everything
+        if (epoch != _epoch) {
+          // Stopped before it could be told to end.
+          if (msg is SendPort) msg.send(_dispose);
+          return;
+        }
         if (msg is SendPort) {
           _toIsolate = msg;
         } else if (msg is Map) {
@@ -265,6 +263,18 @@ class KokoroOnnxService {
         }
       },
     );
+
+    try {
+      await spawn(
+        fromIsolate.sendPort,
+        onExit: exitPort.sendPort,
+        onError: errorPort.sendPort,
+      );
+    } catch (e) {
+      _dlog.logError(LogCategory.tts, 'KokoroOnnx: isolate spawn failed', e);
+      end();
+      return false;
+    }
 
     // Model load reads ~180 MB from disk — allow a slow first open (cold
     // flash on a low-end phone, or an emulator's qcow, can exceed a minute).
@@ -470,20 +480,31 @@ class KokoroOnnxService {
     });
   }
 
-  /// Tear down the isolate and fail any in-flight requests.
+  static const _dispose = {'cmd': 'dispose'};
+
+  /// End the isolate and fail any in-flight requests. Returns once the model
+  /// is out of memory.
+  ///
+  /// The isolate frees the model and then ends by itself. It must never be
+  /// killed: that overtakes the request to dispose, and the native memory is
+  /// then lost for as long as the app runs.
   Future<void> stop() async {
     _epoch++;
     _starting = null;
-    _toIsolate?.send(const {'cmd': 'dispose'});
+    _cancelBelow.value = _nextSeq; // nobody will hear the running line
+    _toIsolate?.send(_dispose);
     _toIsolate = null;
     _recovering = false;
     _restarts = 0;
-    _closePorts();
-    _isolate?.kill(priority: Isolate.beforeNextEvent);
-    _isolate = null;
     _failPending();
     // _cancelBelow is intentionally never freed: the singleton lives for the
     // process, and a freed pointer with a live isolate would be a use-after-free.
+    if (!await _waitForEnd()) {
+      _dlog.logError(
+        LogCategory.tts,
+        'KokoroOnnx: the engine is still busy, its memory is freed later',
+      );
+    }
   }
 }
 
@@ -561,6 +582,7 @@ Future<void> _isolateMain(_IsolateArgs args) async {
     );
   } catch (e) {
     args.sendPort.send({'initError': 'OfflineTts init failed: $e'});
+    commands.close(); // or the isolate would never end
     return;
   }
   args.sendPort.send(const {'ready': true});
