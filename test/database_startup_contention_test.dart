@@ -1,8 +1,26 @@
+import 'dart:ffi';
 import 'dart:io';
 
 import 'package:castcircle/data/database/app_database.dart';
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
+
+/// On Linux `flutter test` samples the process with SIGPROF about every
+/// millisecond. Each signal ends a sleep early, so SQLite's busy handler uses
+/// up its 3 seconds in about 40 ms. Shipped apps have no profiler. Ignoring the
+/// signal here lets the real busy_timeout run at its real length.
+void _ignoreProfilerSignal() {
+  if (!Platform.isLinux) return;
+  const sigprof = 27;
+  final ignore = Pointer<Void>.fromAddress(1); // SIG_IGN
+  final signal = DynamicLibrary.process()
+      .lookupFunction<
+        Pointer<Void> Function(Int, Pointer<Void>),
+        Pointer<Void> Function(int, Pointer<Void>)
+      >('signal');
+  final previous = signal(sigprof, ignore);
+  addTearDown(() => signal(sigprof, previous));
+}
 
 void main() {
   test('default database callers share one startup and connection', () {
@@ -12,6 +30,7 @@ void main() {
   });
 
   test('production database setup waits for a transient external lock', () async {
+    _ignoreProfilerSignal();
     final dir = await Directory.systemTemp.createTemp(
       'castcircle-startup-lock',
     );

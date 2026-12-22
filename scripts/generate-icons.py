@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Render every platform's app icon from the single source artwork.
 
-    python3 scripts/generate-icons.py [--src assets/castcircleicon.jpeg]
+    python3 scripts/generate-icons.py [--src branding/castcircleicon.jpeg]
 
 Writes (all of these are checked in, so the diff shows what changed):
 
@@ -278,7 +278,7 @@ def gen_play(src, full=None):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--src', default='assets/castcircleicon.jpeg')
+    ap.add_argument('--src', default='branding/castcircleicon.jpeg')
     ap.add_argument('--crop', type=float, default=CROP,
                     help='fraction of the artwork to keep, from the centre '
                          '(1.0 = the whole frame)')

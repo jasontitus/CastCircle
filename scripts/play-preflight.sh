@@ -121,7 +121,7 @@ fi
 # The store graphics are generated from the source artwork; if that artwork is
 # newer, the listing would ship the previous icon. (This shipped the stock
 # Flutter logo once, because nobody had replaced the placeholder icons.)
-ART=assets/castcircleicon.jpeg
+ART=branding/castcircleicon.jpeg
 if [[ -f "$ART" && -f "$IMG/icon.png" ]] && (( $(stat -f %m "$ART") > $(stat -f %m "$IMG/icon.png") )); then
   bad "$ART is newer than the generated icons — run: python3 scripts/generate-icons.py"
 fi

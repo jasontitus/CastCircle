@@ -134,6 +134,12 @@
       flex: 1;
     }
 
+    /* The buttons sit in the bar; on a phone they fold into a menu. */
+    .topbar-more { display: none; }
+    .topbar-actions { display: contents; }
+
+    .view-only .edit-only { display: none !important; }
+
     /* ── Buttons ────────────────────────────── */
     .btn {
       padding: 7px 16px;
@@ -173,7 +179,7 @@
     .btn-group .btn:last-child { border-radius: 0 var(--radius-sm) var(--radius-sm) 0; border-right-width: 1px; }
 
     /* ── Auth Screen ────────────────────────── */
-    #auth-screen {
+    #auth-screen, #reset-screen {
       display: flex;
       flex-direction: column;
       align-items: center;
@@ -181,6 +187,8 @@
       min-height: 100vh;
       padding: 40px;
     }
+
+    #reset-screen { display: none; }
 
     .auth-box {
       background: var(--surface);
@@ -218,12 +226,31 @@
 
     .auth-box input:focus { border-color: var(--accent); outline: none; }
 
+    .password-field { position: relative; }
+    .password-field input { padding-right: 64px; }
+    .password-field button {
+      position: absolute;
+      right: 0;
+      top: 0;
+      bottom: 0;
+      width: 60px;
+      background: none;
+      border: none;
+      color: var(--text-dim);
+      font: inherit;
+      font-size: 12px;
+      cursor: pointer;
+    }
+
     .auth-error {
       color: var(--accent);
       font-size: 13px;
       margin-top: 8px;
       min-height: 20px;
     }
+
+    .auth-error.notice { color: var(--success); }
+    .auth-note { font-size: 14px; line-height: 1.5; margin-bottom: 16px; }
 
     .auth-toggle {
       text-align: center;
@@ -232,10 +259,26 @@
       color: var(--text-dim);
     }
 
-    .auth-toggle a {
+    .link-btn {
+      background: none;
+      border: none;
+      padding: 4px;
+      font: inherit;
       color: var(--accent);
       cursor: pointer;
       text-decoration: underline;
+    }
+
+    .empty-note { padding: 20px 12px; text-align: center; font-size: 13px; color: var(--text-dim); }
+
+    :focus-visible { outline: 2px solid var(--warning); outline-offset: 1px; }
+
+    /* The page does not scroll, so each screen does. */
+    #auth-screen, #reset-screen, #join-screen, #import-screen {
+      height: 100vh;
+      height: 100dvh;
+      overflow-y: auto;
+      justify-content: safe center;
     }
 
     /* ── Production Picker ──────────────────── */
@@ -243,7 +286,8 @@
       display: none;
       flex-direction: column;
       align-items: center;
-      min-height: 100vh;
+      height: 100vh;
+      height: 100dvh;
       padding: 40px;
       overflow-y: auto;
     }
@@ -424,6 +468,7 @@
       display: none;
       flex-direction: column;
       height: 100vh;
+      height: 100dvh;
     }
 
     .toolbar {
@@ -745,6 +790,9 @@
       min-width: 80px;
     }
 
+    .fp-rec-by { font-weight: 400; font-size: 11px; color: var(--text-dim); }
+    .fp-rec-delete-space { width: 28px; flex-shrink: 0; }
+
     .fp-rec-text {
       flex: 1;
       min-width: 0;
@@ -805,7 +853,8 @@
       transition: all 0.15s ease;
     }
 
-    .fp-rec-item:hover .fp-rec-delete-btn { opacity: 0.6; }
+    .fp-rec-item:hover .fp-rec-delete-btn, .fp-rec-delete-btn:focus-visible { opacity: 0.6; }
+    @media (hover: none) { .fp-rec-delete-btn { opacity: 0.6; } }
     .fp-rec-delete-btn:hover { opacity: 1 !important; color: var(--accent); border-color: var(--accent); }
 
     .fp-rec-progress-bar {
@@ -1001,6 +1050,9 @@
       cursor: pointer;
       min-height: 34px;
       position: relative;
+      /* Lines outside the window are not laid out. */
+      content-visibility: auto;
+      contain-intrinsic-size: auto 40px;
     }
 
     .script-line:hover { background: rgba(255,255,255,0.02); border-color: var(--border); }
@@ -1258,7 +1310,24 @@
     .form-row { display: flex; gap: 10px; }
     .form-row .form-group { flex: 1; }
 
-    .modal-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 18px; }
+    .modal-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; margin-top: 18px; }
+
+    #choice-message { font-size: 14px; line-height: 1.5; }
+    #choice-items { margin: 12px 0 0 18px; font-size: 13px; line-height: 1.6; }
+
+    /* ── Busy ───────────────────────────────── */
+    .busy {
+      display: none;
+      position: fixed;
+      inset: 0;
+      z-index: 190; /* under the dialogs: a save can end in a question */
+      align-items: center;
+      justify-content: center;
+      background: rgba(0,0,0,0.6);
+      font-size: 15px;
+    }
+
+    .busy.open { display: flex; }
 
     /* ── Toast ──────────────────────────────── */
     .toast {
@@ -1282,13 +1351,44 @@
 
     /* ── Responsive ─────────────────────────── */
     @media (max-width: 768px) {
-      .sidebar { display: none; }
-      .sidebar-toggle-btn { display: none; }
+      .editor-layout { position: relative; }
+      .sidebar { position: absolute; top: 0; bottom: 0; left: 0; z-index: 140; box-shadow: 4px 0 24px rgba(0,0,0,0.4); }
+      .topbar { padding: 4px 12px; gap: 8px; height: 54px; }
+      .topbar h1 { flex: 1; min-width: 0; max-width: none; }
+      .topbar .stats, .topbar .user-badge { display: none; }
+      .topbar-more { display: block; }
+      .topbar-actions {
+        display: none;
+        position: absolute;
+        top: 100%;
+        right: 8px;
+        flex-direction: column;
+        gap: 6px;
+        padding: 10px;
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: var(--radius);
+        box-shadow: 0 8px 32px rgba(0,0,0,0.5);
+      }
+      .topbar-actions.open { display: flex; }
+      .topbar-actions .btn-group { display: contents; }
+      .topbar-actions .btn { border-radius: var(--radius-sm) !important; border-width: 1px !important; }
+      .btn, .sidebar-toggle-btn, .nav-pill, .char-item, .link-btn, .toolbar .search-box,
+      .auth-box input, .create-production input, .join-production input { min-height: 44px; }
+      .btn-icon, .fp-rec-play-btn, .fp-rec-delete-btn { min-width: 44px; height: 44px; }
+      .toolbar { flex-wrap: nowrap; overflow-x: auto; }
+      .toolbar > * { flex-shrink: 0; }
+      .script-area { padding: 8px; }
+      .script-line { flex-wrap: wrap; }
+      .line-text { flex-basis: 100%; font-size: 15px; }
+      #auth-screen, #reset-screen, #production-screen, #join-screen { padding: 16px; }
+      .auth-box, .production-box, .join-box { padding: 20px; }
+      .cast-view-header, .scenes-view-header, .recordings-header { flex-wrap: wrap; gap: 8px; padding: 12px; }
       .line-char { min-width: 60px; }
       .recordings-context-pane { display: none; }
       .recordings-body { flex-direction: column; }
       .recordings-list-pane { flex: 1; }
-      .main-nav { overflow-x: auto; gap: 4px; padding: 8px 12px; }
+      .main-nav { flex-wrap: wrap; gap: 4px; padding: 8px 12px; }
       .nav-pill { padding: 6px 14px; font-size: 12px; }
       .fp-rec-text { font-size: 12px; }
       .fp-rec-char { min-width: 60px; font-size: 12px; }
@@ -1333,14 +1433,61 @@
       </div>
       <div class="form-group">
         <label for="auth-password">Password</label>
-        <input type="password" id="auth-password" name="password" autocomplete="current-password" required>
+        <div class="password-field">
+          <input type="password" id="auth-password" name="password" autocomplete="current-password" required>
+          <button type="button" data-toggle-password="auth-password" aria-label="Show password">Show</button>
+        </div>
       </div>
       <button type="submit" class="btn btn-primary" style="width:100%" id="auth-submit">Sign In</button>
     </form>
-    <div class="auth-error" id="auth-error"></div>
-    <div class="auth-toggle">
+    <div class="auth-error" id="auth-error" role="status"></div>
+    <div class="auth-toggle" id="auth-switch">
+      <div id="auth-forgot"><button type="button" class="link-btn" id="btn-forgot-password">Forgot password?</button></div>
       <span id="auth-toggle-text">Don't have an account?</span>
-      <a id="auth-toggle-link">Create Account</a>
+      <button type="button" class="link-btn" id="auth-toggle-link">Create Account</button>
+    </div>
+    <div id="auth-confirm" style="display:none">
+      <p class="auth-note">Check your email. We sent a link to <strong id="confirm-email"></strong>. Open it to confirm your account, then sign in.</p>
+      <button type="button" class="btn" style="width:100%" id="btn-resend-confirm">Resend email</button>
+      <div class="auth-error notice" id="confirm-status" role="status"></div>
+      <div class="auth-toggle"><button type="button" class="link-btn" id="btn-confirm-back">Back to sign in</button></div>
+    </div>
+  </div>
+</div>
+
+<!-- ════════════════════════════════════════════════════════
+     SET A NEW PASSWORD
+     ════════════════════════════════════════════════════════ -->
+<div id="reset-screen">
+  <div class="auth-box">
+    <h2>CastCircle</h2>
+    <div class="auth-subtitle">Choose a new password</div>
+    <form id="reset-form" action="javascript:void(0)" method="post">
+      <div class="form-group">
+        <label for="reset-password">New password (at least 12 characters)</label>
+        <div class="password-field">
+          <input type="password" id="reset-password" autocomplete="new-password" required>
+          <button type="button" data-toggle-password="reset-password" aria-label="Show password">Show</button>
+        </div>
+      </div>
+      <button type="submit" class="btn btn-primary" style="width:100%" id="reset-submit">Save new password</button>
+      <div class="auth-error" id="reset-error" role="alert"></div>
+    </form>
+    <div id="reset-expired" style="display:none">
+      <p class="auth-note">This link has expired or was already used. Enter your email and we'll send a new one.</p>
+      <form id="reset-request-form" action="javascript:void(0)" method="post">
+        <div class="form-group">
+          <label for="reset-email">Email</label>
+          <input type="email" id="reset-email" autocomplete="email" required>
+        </div>
+        <button type="submit" class="btn btn-primary" style="width:100%">Send a new link</button>
+      </form>
+      <div class="auth-error notice" id="reset-email-status" role="status"></div>
+      <div class="auth-toggle"><button type="button" class="link-btn" id="btn-reset-back">Back to sign in</button></div>
+    </div>
+    <div id="reset-done" style="display:none">
+      <p class="auth-note">Your password is changed. Use it to sign in to the CastCircle app.</p>
+      <button type="button" class="btn" style="width:100%" id="btn-reset-continue">Open the script editor</button>
     </div>
   </div>
 </div>
@@ -1376,7 +1523,11 @@
     <div class="subtitle" id="join-subtitle">Choose your character</div>
     <div class="join-production-title" id="join-prod-title"></div>
     <div class="join-character-list" id="join-char-list"></div>
-    <div style="display:flex;gap:8px;justify-content:flex-end">
+    <div class="form-group">
+      <label for="join-name">Your name</label>
+      <input type="text" id="join-name" autocomplete="name">
+    </div>
+    <div style="display:flex;flex-wrap:wrap;gap:8px;justify-content:flex-end">
       <button class="btn" id="btn-join-cancel">Back</button>
       <button class="btn" id="btn-join-no-char">Join without character</button>
       <button class="btn btn-primary" id="btn-join-confirm" disabled>Join as selected</button>
@@ -1391,20 +1542,24 @@
   <div class="topbar">
     <h1>CastCircle Script Editor</h1>
     <span class="user-badge" id="import-user-badge"></span>
-    <button class="btn btn-sm" id="btn-switch-production-import">Switch Production</button>
-    <button class="btn btn-sm" id="btn-signout-import">Sign Out</button>
+    <button class="btn btn-sm topbar-more" aria-expanded="false">More</button>
+    <div class="topbar-actions">
+      <button class="btn btn-sm" id="btn-switch-production-import">Switch Production</button>
+      <button class="btn btn-sm" id="btn-signout-import">Sign Out</button>
+    </div>
   </div>
   <div class="import-content">
     <h2 id="import-production-title">Import Script</h2>
     <p>Drop a .txt or .md file, or click to browse.<br>
        Format: <code>CHARACTER. Dialogue text</code></p>
     <div class="import-options">
-      <div class="drop-zone" id="drop-zone">
+      <div class="drop-zone" id="drop-zone" role="button" tabindex="0">
         <div class="icon">+</div>
         <div>Drop file here or click to browse</div>
         <div style="font-size:11px;color:var(--text-dim);margin-top:8px">.txt or .md</div>
       </div>
       <input type="file" id="file-input" accept=".txt,.md,.markdown" style="display:none">
+      <button class="btn" id="btn-back-to-script" style="display:none">Back to Script</button>
       <button class="btn" id="btn-load-cloud">Load from Cloud</button>
       <button class="btn" id="btn-load-sample">Load Sample Script</button>
     </div>
@@ -1425,15 +1580,18 @@
       <div><span id="stat-scenes">0</span> scenes</div>
       <div id="stat-recorded-wrap" style="display:none;color:var(--success)"><span id="stat-recorded">0</span> recorded</div>
     </div>
-    <button class="btn btn-success btn-sm" id="btn-save-cloud">Save</button>
-    <button class="btn btn-sm" id="btn-import-new">Import</button>
-    <div class="btn-group">
-      <button class="btn btn-sm" id="btn-export-md">Export .md</button>
-      <button class="btn btn-sm" id="btn-export-txt">Export .txt</button>
+    <button class="btn btn-success btn-sm edit-only" id="btn-save-cloud">Save</button>
+    <button class="btn btn-sm topbar-more" aria-expanded="false">More</button>
+    <div class="topbar-actions">
+      <button class="btn btn-sm edit-only" id="btn-import-new">Import</button>
+      <div class="btn-group">
+        <button class="btn btn-sm" id="btn-export-md">Export .md</button>
+        <button class="btn btn-sm" id="btn-export-txt">Export .txt</button>
+      </div>
+      <span class="user-badge" id="editor-user-badge"></span>
+      <button class="btn btn-sm" id="btn-switch-production-editor">Productions</button>
+      <button class="btn btn-sm" id="btn-signout-editor">Sign Out</button>
     </div>
-    <span class="user-badge" id="editor-user-badge"></span>
-    <button class="btn btn-sm" id="btn-switch-production-editor">Productions</button>
-    <button class="btn btn-sm" id="btn-signout-editor">Sign Out</button>
   </div>
 
   <!-- Top Navigation Bar -->
@@ -1442,25 +1600,25 @@
     <button class="nav-pill" data-nav="recordings">Recordings</button>
     <button class="nav-pill" data-nav="cast">Cast</button>
     <button class="nav-pill" data-nav="scenes">Scenes</button>
+    <div class="save-indicator" id="save-indicator" role="status"></div>
   </div>
 
   <!-- Script View: toolbar + sidebar + script area -->
   <div id="script-view" style="display:flex;flex-direction:column;flex:1;overflow:hidden">
     <div class="toolbar" id="editor-toolbar">
-      <button class="sidebar-toggle-btn" id="btn-toggle-sidebar" title="Toggle sidebar">Characters</button>
+      <button class="sidebar-toggle-btn" id="btn-toggle-sidebar" title="Toggle sidebar" aria-expanded="true" aria-controls="editor-sidebar">Characters</button>
       <div class="separator"></div>
-      <input type="text" class="search-box" placeholder="Search lines... (/)" id="search-box">
+      <input type="text" class="search-box" aria-label="Search lines" placeholder="Search lines... (/)" id="search-box">
       <div class="separator"></div>
-      <button class="btn btn-sm" id="btn-add-line">+ Line</button>
-      <button class="btn btn-sm" id="btn-undo" title="Undo (Cmd+Z)" disabled>Undo</button>
-      <button class="btn btn-sm" id="btn-redo" title="Redo (Cmd+Shift+Z)" disabled>Redo</button>
+      <button class="btn btn-sm edit-only" id="btn-add-line">+ Line</button>
+      <button class="btn btn-sm edit-only" id="btn-undo" title="Undo (Cmd+Z)" disabled>Undo</button>
+      <button class="btn btn-sm edit-only" id="btn-redo" title="Redo (Cmd+Shift+Z)" disabled>Redo</button>
       <div class="separator"></div>
-      <button class="btn btn-sm" id="btn-move-up">Up</button>
-      <button class="btn btn-sm" id="btn-move-down">Down</button>
-      <button class="btn btn-sm" id="btn-merge-down">Merge</button>
-      <button class="btn btn-sm" id="btn-split-line">Split</button>
-      <button class="btn btn-sm" id="btn-delete-selected">Delete</button>
-      <div class="save-indicator" id="save-indicator"></div>
+      <button class="btn btn-sm edit-only" id="btn-move-up">Up</button>
+      <button class="btn btn-sm edit-only" id="btn-move-down">Down</button>
+      <button class="btn btn-sm edit-only" id="btn-merge-down">Merge</button>
+      <button class="btn btn-sm edit-only" id="btn-split-line">Split</button>
+      <button class="btn btn-sm edit-only" id="btn-delete-selected">Delete</button>
     </div>
 
     <div class="editor-layout">
@@ -1468,14 +1626,14 @@
         <div class="sidebar-section-title">Characters</div>
         <div class="sidebar-scroll" id="char-list"></div>
         <div class="sidebar-actions">
-          <button class="btn btn-sm" id="btn-rename-char">Rename Character</button>
-          <button class="btn btn-sm" id="btn-merge-chars">Merge Characters</button>
-          <button class="btn btn-sm" id="btn-reassign-char">Reassign Selected</button>
+          <button class="btn btn-sm edit-only" id="btn-rename-char">Rename Character</button>
+          <button class="btn btn-sm edit-only" id="btn-merge-chars">Merge Characters</button>
+          <button class="btn btn-sm edit-only" id="btn-reassign-char">Reassign Selected</button>
           <button class="btn btn-sm" id="btn-show-all">Show All</button>
         </div>
       </div>
 
-      <div class="script-area" id="script-area"></div>
+      <div class="script-area" id="script-area" role="listbox" aria-multiselectable="true" aria-label="Script lines"></div>
     </div>
   </div>
 
@@ -1500,7 +1658,7 @@
   <div class="cast-view" id="cast-view">
     <div class="cast-view-header">
       <h2>Cast</h2>
-      <button class="btn btn-sm" id="btn-add-invitation">+ Add Invitation</button>
+      <button class="btn btn-sm edit-only" id="btn-add-invitation">+ Add Invitation</button>
       <button class="btn btn-sm" id="btn-refresh-cast">Refresh</button>
     </div>
     <div class="cast-view-body">
@@ -1521,10 +1679,10 @@
   <div class="scenes-view" id="scenes-view">
     <div class="scenes-view-header">
       <h2>Scenes</h2>
-      <button class="btn btn-sm" id="btn-rename-scene">Rename Scene</button>
-      <button class="btn btn-sm" id="btn-split-scene">Split Scene</button>
-      <button class="btn btn-sm" id="btn-merge-scenes">Merge Scenes</button>
-      <button class="btn btn-sm" id="btn-set-act-scene">Set Act/Scene</button>
+      <button class="btn btn-sm edit-only" id="btn-rename-scene">Rename Scene</button>
+      <button class="btn btn-sm edit-only" id="btn-split-scene">Split Scene</button>
+      <button class="btn btn-sm edit-only" id="btn-merge-scenes">Merge Scenes</button>
+      <button class="btn btn-sm edit-only" id="btn-set-act-scene">Set Act/Scene</button>
     </div>
     <div class="scenes-view-body">
       <div id="scene-list"></div>
@@ -1536,7 +1694,7 @@
      EDIT LINE MODAL
      ════════════════════════════════════════════════════════ -->
 <div class="modal-overlay" id="edit-modal">
-  <div class="modal">
+  <div class="modal" role="dialog" aria-modal="true">
     <h3>Edit Line</h3>
     <div class="form-row">
       <div class="form-group">
@@ -1585,7 +1743,7 @@
      REASSIGN CHARACTER MODAL
      ════════════════════════════════════════════════════════ -->
 <div class="modal-overlay" id="reassign-modal">
-  <div class="modal">
+  <div class="modal" role="dialog" aria-modal="true">
     <h3 id="reassign-title">Reassign Character</h3>
     <div class="form-group">
       <label>Assign to</label>
@@ -1606,7 +1764,7 @@
      ADD INVITATION MODAL
      ════════════════════════════════════════════════════════ -->
 <div class="modal-overlay" id="invitation-modal">
-  <div class="modal">
+  <div class="modal" role="dialog" aria-modal="true">
     <h3>Add Invitation</h3>
     <div class="form-group">
       <label>Character Name</label>
@@ -1628,7 +1786,7 @@
      SCENE RENAME MODAL
      ════════════════════════════════════════════════════════ -->
 <div class="modal-overlay" id="scene-rename-modal">
-  <div class="modal">
+  <div class="modal" role="dialog" aria-modal="true">
     <h3 id="scene-rename-title">Rename Scene</h3>
     <div class="form-group">
       <label>New Scene Name</label>
@@ -1645,7 +1803,7 @@
      SET ACT/SCENE MODAL
      ════════════════════════════════════════════════════════ -->
 <div class="modal-overlay" id="set-act-scene-modal">
-  <div class="modal">
+  <div class="modal" role="dialog" aria-modal="true">
     <h3>Set Act/Scene on Selected Lines</h3>
     <div class="form-row">
       <div class="form-group">
@@ -1664,11 +1822,24 @@
   </div>
 </div>
 
+<!-- Question with choices -->
+<div class="modal-overlay" id="choice-modal">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="choice-title">
+    <h3 id="choice-title"></h3>
+    <p id="choice-message"></p>
+    <ul id="choice-items"></ul>
+    <div class="modal-actions" id="choice-actions"></div>
+  </div>
+</div>
+
+<!-- Busy -->
+<div class="busy" id="busy" role="status"></div>
+
 <!-- Context Menu -->
 <div class="context-menu" id="context-menu"></div>
 
 <!-- Toast -->
-<div class="toast" id="toast"></div>
+<div class="toast" id="toast" role="status"></div>
 
 <!-- ════════════════════════════════════════════════════════
      JAVASCRIPT
@@ -1677,6 +1848,9 @@
 // ── Supabase ──────────────────────────────────────────
 const SUPABASE_URL = 'https://vngpbmqymdaxxnvqptsk.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_f3YAIMI4GIEIPdDwnvfO3Q_stwSCxXI';
+// Must be listed in the Supabase project's allowed redirect URLs.
+const PASSWORD_RESET_URL = 'https://castcircle-app.web.app/?reset-password=1';
+const MIN_PASSWORD_LENGTH = 12; // same as the app
 
 var sb = null;
 
@@ -1685,21 +1859,29 @@ let currentUser = null;
 let currentProductionId = null;
 let currentProductionTitle = '';
 let currentJoinCode = '';
+let currentRevision = null;   // script_revision the lines below are based on
+let isOrganizer = false;      // only the organizer may change the script
 
 let scriptLines = [];
+let scriptScenes = [];        // {id, act, sceneName, location, description}; lines point here by sceneId
+let savedLines = [];          // the lines as they are in the cloud
 let scriptTitle = 'Untitled';
 let selectedIndices = new Set();
+let focusIndex = 0;           // the one row Tab can reach
 let filterChar = null;
 let filterText = '';
 let editingIndex = -1;
 let isDirty = false;
+let editCount = 0;            // tells a save whether more edits arrived meanwhile
 let activeTab = 'script';
-let activeSceneKey = null;
+let activeSceneId = null;
 
 // Recording playback
-let recordingsByLineId = {}; // lineId → {audio_url, duration_ms}
+let recordings = [];          // one entry per line and person
+let recordingsByLineId = {};  // lineId → the newest of them
+let castNames = {};           // user id → display name
 let currentAudio = null; // HTMLAudioElement
-let playingLineId = null;
+let playingKey = null;
 let playbackProgressRAF = null; // requestAnimationFrame ID
 
 // Undo/Redo
@@ -1710,12 +1892,16 @@ const MAX_UNDO = 30;
 // Auto-save
 let autoSaveTimer = null;
 const AUTO_SAVE_DELAY = 5000;
+const SAVE_RETRY_DELAY = 30000;
+let savePaused = false;       // the person chose "Decide later"; only Save resumes
+let saveInFlight = null;
 
 // Inline editing
 let inlineEditingIndex = -1;
 
 // Join screen
 let joinProductionId = null;
+let joinCode = '';
 let joinSelectedMemberId = null;
 
 // Drag
@@ -1747,40 +1933,111 @@ function toast(msg) {
   el.textContent = msg;
   el.classList.add('show');
   clearTimeout(el._timer);
-  el._timer = setTimeout(() => el.classList.remove('show'), 2500);
+  el._timer = setTimeout(() => el.classList.remove('show'), Math.max(2500, msg.length * 70));
+}
+
+/// An error whose message is already written for the person using the page.
+class UserError extends Error {}
+
+/// One plain sentence for any failure. The detail goes to the console.
+function explain(error, fallback) {
+  console.error(fallback, error);
+  if (error instanceof UserError) return error.message;
+  const text = String(error?.message || error || '');
+  if (/failed to fetch|networkerror|network request failed|load failed/i.test(text)) {
+    return `${fallback} Check your internet connection.`;
+  }
+  if (error?.code === 'PGRST301' || error?.code === 'PGRST303' || /jwt expired/i.test(text)) {
+    return 'Your sign-in has expired. Open this page in a new tab, sign in, then try again here.';
+  }
+  return `${fallback} Please try again.`;
+}
+
+/// Supabase returns errors instead of throwing them.
+function unwrap({ data, error }) {
+  if (error) throw error;
+  return data;
+}
+
+function setBusy(message) {
+  const el = document.getElementById('busy');
+  el.textContent = message || '';
+  el.classList.toggle('open', !!message);
+}
+
+/// Shows a question with one button per choice and returns the chosen value.
+/// Escape picks the last choice, which must be the harmless one.
+function choose({ title, message, items = [], choices }) {
+  return new Promise(resolve => {
+    document.getElementById('choice-title').textContent = title;
+    document.getElementById('choice-message').textContent = message;
+    document.getElementById('choice-items').innerHTML =
+      items.map(item => `<li>${escHtml(item)}</li>`).join('');
+    const actions = document.getElementById('choice-actions');
+    actions.innerHTML = '';
+    const finish = value => {
+      closeModal('choice-modal');
+      choose.cancel = null;
+      resolve(value);
+    };
+    choices.forEach(choice => {
+      const button = document.createElement('button');
+      button.className = `btn ${choice.className || ''}`;
+      button.textContent = choice.label;
+      button.addEventListener('click', () => choice.run ? choice.run() : finish(choice.value));
+      actions.appendChild(button);
+    });
+    choose.cancel = () => finish(choices[choices.length - 1].value);
+    openModal('choice-modal');
+  });
 }
 
 function showScreen(id) {
-  for (const s of ['auth-screen', 'production-screen', 'join-screen', 'import-screen', 'editor-screen']) {
-    const el = document.getElementById(s);
-    if (s === id) {
-      el.style.display = (s === 'editor-screen') ? 'flex' : 'flex';
-    } else {
-      el.style.display = 'none';
-    }
+  for (const s of ['auth-screen', 'reset-screen', 'production-screen', 'join-screen', 'import-screen', 'editor-screen']) {
+    document.getElementById(s).style.display = s === id ? 'flex' : 'none';
   }
+  closeTopbarMenus();
 }
 
-// Deep clone lines for undo
-function cloneLines(lines) {
-  return JSON.parse(JSON.stringify(lines));
+function closeTopbarMenus() {
+  document.querySelectorAll('.topbar-actions.open').forEach(menu => {
+    menu.classList.remove('open');
+    menu.parentElement.querySelector('.topbar-more').setAttribute('aria-expanded', 'false');
+  });
+}
+
+/// Every change to the script goes through this check first.
+function mayEdit() {
+  if (isOrganizer) return true;
+  toast('Only the director can change this script.');
+  return false;
 }
 
 // ══════════════════════════════════════════════════════════
 // UNDO / REDO
 // ══════════════════════════════════════════════════════════
 
+function snapshot() {
+  return JSON.stringify({ lines: scriptLines, scenes: scriptScenes });
+}
+
+function restoreSnapshot(json) {
+  const { lines, scenes } = JSON.parse(json);
+  scriptLines = lines;
+  scriptScenes = scenes;
+}
+
 function pushUndo() {
-  undoStack.push(cloneLines(scriptLines));
+  undoStack.push(snapshot());
   if (undoStack.length > MAX_UNDO) undoStack.shift();
   redoStack.length = 0;
   updateUndoRedoButtons();
 }
 
 function undo() {
-  if (undoStack.length === 0) return;
-  redoStack.push(cloneLines(scriptLines));
-  scriptLines = undoStack.pop();
+  if (undoStack.length === 0 || !mayEdit()) return;
+  redoStack.push(snapshot());
+  restoreSnapshot(undoStack.pop());
   selectedIndices.clear();
   markDirty();
   render();
@@ -1788,9 +2045,9 @@ function undo() {
 }
 
 function redo() {
-  if (redoStack.length === 0) return;
-  undoStack.push(cloneLines(scriptLines));
-  scriptLines = redoStack.pop();
+  if (redoStack.length === 0 || !mayEdit()) return;
+  undoStack.push(snapshot());
+  restoreSnapshot(redoStack.pop());
   selectedIndices.clear();
   markDirty();
   render();
@@ -1798,42 +2055,48 @@ function redo() {
 }
 
 function updateUndoRedoButtons() {
-  const undoBtn = document.getElementById('btn-undo');
-  const redoBtn = document.getElementById('btn-redo');
-  if (undoBtn) undoBtn.disabled = undoStack.length === 0;
-  if (redoBtn) redoBtn.disabled = redoStack.length === 0;
+  document.getElementById('btn-undo').disabled = undoStack.length === 0;
+  document.getElementById('btn-redo').disabled = redoStack.length === 0;
 }
 
 // ══════════════════════════════════════════════════════════
 // AUTO-SAVE
 // ══════════════════════════════════════════════════════════
 
-function scheduleAutoSave() {
-  if (autoSaveTimer) clearTimeout(autoSaveTimer);
+function scheduleAutoSave(delay = AUTO_SAVE_DELAY) {
+  clearTimeout(autoSaveTimer);
   autoSaveTimer = setTimeout(async () => {
-    if (isDirty && currentProductionId && currentUser) {
-      await saveToCloud(true);
+    if (!isDirty || savePaused || !currentProductionId || !currentUser) return;
+    // Never interrupt typing: a save can end in a question.
+    if (inlineEditingIndex >= 0 || document.querySelector('.modal-overlay.open')) {
+      scheduleAutoSave();
+      return;
     }
-  }, AUTO_SAVE_DELAY);
+    await saveToCloud(true);
+  }, delay);
 }
 
 function markDirty() {
+  repairScenes();
   isDirty = true;
+  editCount++;
   updateSaveIndicator('unsaved');
-  scheduleAutoSave();
+  if (!savePaused) scheduleAutoSave();
 }
 
 function updateSaveIndicator(state) {
   const el = document.getElementById('save-indicator');
-  if (!el) return;
-  if (state === 'saved') {
+  if (!isOrganizer) {
+    el.textContent = 'View only';
+    el.className = 'save-indicator';
+  } else if (state === 'saved') {
     el.innerHTML = '<span class="dot"></span> Saved';
     el.className = 'save-indicator saved';
   } else if (state === 'saving') {
     el.innerHTML = '<span class="dot"></span> Saving...';
     el.className = 'save-indicator saving';
   } else if (state === 'unsaved' || isDirty) {
-    el.innerHTML = '<span class="dot"></span> Unsaved';
+    el.innerHTML = `<span class="dot"></span> ${savePaused ? 'Not saved. Press Save when you are ready' : 'Unsaved'}`;
     el.className = 'save-indicator unsaved';
   } else {
     el.innerHTML = '';
@@ -1853,209 +2116,497 @@ function toggleAuthMode() {
   document.getElementById('auth-toggle-text').textContent = isSignUp ? 'Already have an account?' : "Don't have an account?";
   document.getElementById('auth-toggle-link').textContent = isSignUp ? 'Sign In' : 'Create Account';
   document.getElementById('auth-password').autocomplete = isSignUp ? 'new-password' : 'current-password';
-  document.getElementById('auth-error').textContent = '';
+  document.getElementById('auth-forgot').style.display = isSignUp ? 'none' : '';
+  showAuthMessage('');
+}
+
+function showAuthMessage(text, isNotice) {
+  const el = document.getElementById('auth-error');
+  el.textContent = text;
+  el.classList.toggle('notice', !!isNotice);
+}
+
+function togglePassword(button) {
+  const input = document.getElementById(button.dataset.togglePassword);
+  const show = input.type === 'password';
+  input.type = show ? 'text' : 'password';
+  button.textContent = show ? 'Hide' : 'Show';
+  button.setAttribute('aria-label', show ? 'Hide password' : 'Show password');
 }
 
 /// Check URL for ?production=ID and auto-open that production after login.
 async function autoOpenFromUrl() {
-  const params = new URLSearchParams(window.location.search);
-  const prodId = params.get('production');
-  if (!prodId) return false;
+  const id = new URLSearchParams(window.location.search).get('production');
+  if (!id) return false;
+  await selectProduction(id);
+  return true;
+}
 
-  // Fetch the production title
-  const { data: prod } = await sb
-    .from('productions')
-    .select('id, title')
-    .eq('id', prodId)
-    .single();
-
-  if (prod) {
-    await selectProduction(prod.id, prod.title);
-    return true;
+function authErrorMessage(e) {
+  const text = String(e?.message || '');
+  if (e?.code === 'email_not_confirmed' || /not confirmed/i.test(text)) {
+    return 'Confirm your email first. Open the link we sent you, then sign in.';
   }
-  return false;
+  if (e?.code === 'invalid_credentials' || /invalid login/i.test(text)) return 'Wrong email or password.';
+  if (e?.code === 'user_already_exists' || /already registered/i.test(text)) {
+    return 'That email already has an account. Sign in, or use Forgot password.';
+  }
+  if (e?.code === 'weak_password') return 'Choose a longer or less common password.';
+  if (e?.status === 429) return 'Too many tries. Wait a minute, then try again.';
+  return explain(e, isSignUp ? "Couldn't create the account." : "Couldn't sign in.");
 }
 
 async function doAuth() {
   const email = document.getElementById('auth-email').value.trim();
   const password = document.getElementById('auth-password').value;
-  const errEl = document.getElementById('auth-error');
-  errEl.textContent = '';
-  if (!email || !password) { errEl.textContent = 'Email and password required'; return; }
+  showAuthMessage('');
+  if (!email || !password) { showAuthMessage('Enter your email and password.'); return; }
+  if (isSignUp && password.length < MIN_PASSWORD_LENGTH) {
+    showAuthMessage(`Use at least ${MIN_PASSWORD_LENGTH} characters for the password.`);
+    return;
+  }
 
+  const button = document.getElementById('auth-submit');
+  button.disabled = true;
   try {
-    let result;
-    if (isSignUp) {
-      result = await sb.auth.signUp({ email, password });
-    } else {
-      result = await sb.auth.signInWithPassword({ email, password });
+    const { user, session } = unwrap(isSignUp
+      ? await sb.auth.signUp({ email, password })
+      : await sb.auth.signInWithPassword({ email, password }));
+    if (!session) {
+      showCheckEmail(email);
+      return;
     }
-    if (result.error) throw result.error;
-    currentUser = result.data.user;
-    if (!await autoOpenFromUrl()) {
-      showProductionScreen();
-    }
+    currentUser = user;
+    if (!await autoOpenFromUrl()) await showProductionScreen();
   } catch (e) {
-    errEl.textContent = e.message || 'Auth failed';
+    showAuthMessage(authErrorMessage(e));
+  } finally {
+    button.disabled = false;
   }
 }
 
+/// A new account has no session until its email is confirmed.
+function showCheckEmail(email) {
+  document.getElementById('auth-form').style.display = 'none';
+  document.getElementById('auth-switch').style.display = 'none';
+  document.getElementById('confirm-email').textContent = email;
+  document.getElementById('confirm-status').textContent = '';
+  document.getElementById('auth-confirm').style.display = '';
+  document.getElementById('btn-resend-confirm').focus();
+}
+
+function hideCheckEmail() {
+  document.getElementById('auth-form').style.display = '';
+  document.getElementById('auth-switch').style.display = '';
+  document.getElementById('auth-confirm').style.display = 'none';
+  if (isSignUp) toggleAuthMode();
+}
+
+async function resendConfirmation() {
+  const status = document.getElementById('confirm-status');
+  try {
+    unwrap(await sb.auth.resend({ type: 'signup', email: document.getElementById('confirm-email').textContent }));
+    status.textContent = 'Sent again.';
+  } catch (e) {
+    status.textContent = e?.status === 429
+      ? 'Wait a minute before asking for another email.'
+      : explain(e, "Couldn't send the email.");
+  }
+}
+
+/// The reply is the same whether or not the account exists.
+async function requestPasswordReset(email) {
+  if (!email) return { message: 'Enter your email address first.' };
+  try {
+    unwrap(await sb.auth.resetPasswordForEmail(email, { redirectTo: PASSWORD_RESET_URL }));
+    return { sent: true, message: "If that email has an account, we've sent a reset link." };
+  } catch (e) {
+    if (e?.status === 429) return { message: 'Wait a minute before asking for another email.' };
+    return { message: explain(e, "Couldn't send the email.") };
+  }
+}
+
+async function forgotPassword() {
+  const { sent, message } = await requestPasswordReset(document.getElementById('auth-email').value.trim());
+  showAuthMessage(message, sent);
+}
+
 async function doSignOut() {
+  if (!await leaveProduction()) return;
   await sb.auth.signOut();
   currentUser = null;
-  currentProductionId = null;
-  currentJoinCode = '';
   showScreen('auth-screen');
+}
+
+// ══════════════════════════════════════════════════════════
+// SET A NEW PASSWORD
+// ══════════════════════════════════════════════════════════
+// The emailed link opens ?reset-password=1 with a recovery session in the URL
+// fragment; supabase-js reads it and sends PASSWORD_RECOVERY. An ordinary
+// signed-in session is not enough, so an expired link can never change the
+// password of whoever happens to be signed in here.
+
+let hasRecoverySession = false;
+
+function isPasswordResetPage() {
+  return new URLSearchParams(window.location.search).has('reset-password');
+}
+
+function showResetScreen() {
+  document.getElementById('reset-form').style.display = hasRecoverySession ? '' : 'none';
+  document.getElementById('reset-expired').style.display = hasRecoverySession ? 'none' : '';
+  document.getElementById('reset-done').style.display = 'none';
+  showScreen('reset-screen');
+  document.getElementById(hasRecoverySession ? 'reset-password' : 'reset-email').focus();
+}
+
+async function saveNewPassword() {
+  const password = document.getElementById('reset-password').value;
+  const errEl = document.getElementById('reset-error');
+  errEl.textContent = '';
+  if (password.length < MIN_PASSWORD_LENGTH) {
+    errEl.textContent = `Use at least ${MIN_PASSWORD_LENGTH} characters.`;
+    return;
+  }
+  const button = document.getElementById('reset-submit');
+  button.disabled = true;
+  try {
+    const { user } = unwrap(await sb.auth.updateUser({ password }));
+    currentUser = user;
+    hasRecoverySession = false;
+    document.getElementById('reset-form').style.display = 'none';
+    document.getElementById('reset-done').style.display = '';
+    document.getElementById('btn-reset-continue').focus();
+  } catch (e) {
+    if (e?.name === 'AuthSessionMissingError' || e?.status === 401 || e?.status === 403) {
+      hasRecoverySession = false;
+      showResetScreen();
+      return;
+    }
+    errEl.textContent = e?.code === 'same_password'
+      ? 'That is already your password. Choose a different one.'
+      : e?.code === 'weak_password'
+        ? 'Choose a longer or less common password.'
+        : explain(e, "Couldn't change the password.");
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function sendNewResetLink() {
+  const { message } = await requestPasswordReset(document.getElementById('reset-email').value.trim());
+  document.getElementById('reset-email-status').textContent = message;
+}
+
+async function leaveResetScreen() {
+  history.replaceState(null, '', window.location.pathname);
+  if (currentUser) await showProductionScreen();
+  else showScreen('auth-screen');
 }
 
 // ══════════════════════════════════════════════════════════
 // PRODUCTIONS
 // ══════════════════════════════════════════════════════════
 
+/// Saves before the open production goes away. Returns false to stay.
+async function leaveProduction() {
+  commitInlineEdit();
+  if (isDirty && currentProductionId) {
+    setBusy('Saving...');
+    try { await saveToCloud(true); } finally { setBusy(null); }
+  }
+  if (isDirty && !confirm("Your last changes aren't saved. Leave without them?")) return false;
+  closeProduction();
+  return true;
+}
+
+function closeProduction() {
+  clearTimeout(autoSaveTimer);
+  stopPlayback();
+  currentProductionId = null;
+  currentProductionTitle = '';
+  currentJoinCode = '';
+  currentRevision = null;
+  isOrganizer = false;
+  scriptLines = [];
+  scriptScenes = [];
+  savedLines = [];
+  recordings = [];
+  recordingsByLineId = {};
+  castNames = {};
+  selectedIndices.clear();
+  focusIndex = 0;
+  filterChar = null;
+  filterText = '';
+  document.getElementById('search-box').value = '';
+  recordingsFilterChar = '';
+  selectedRecordingKey = null;
+  activeSceneId = null;
+  undoStack.length = 0;
+  redoStack.length = 0;
+  isDirty = false;
+  savePaused = false;
+}
+
+async function switchProduction() {
+  if (await leaveProduction()) await showProductionScreen();
+}
+
 async function showProductionScreen() {
   showScreen('production-screen');
   document.getElementById('user-email-display').textContent = currentUser?.email || '';
+  const list = document.getElementById('production-list');
+  list.innerHTML = '<div class="empty-note">Loading...</div>';
 
-  const { data: owned } = await sb
-    .from('productions')
-    .select('*')
-    .eq('organizer_id', currentUser.id)
-    .order('created_at', { ascending: false });
-
-  const { data: castRows } = await sb
-    .from('cast_members')
-    .select('production_id')
-    .eq('user_id', currentUser.id);
-
-  const castIds = (castRows || []).map(r => r.production_id);
-  const ownedIds = new Set((owned || []).map(p => p.id));
-  const otherIds = castIds.filter(id => !ownedIds.has(id));
-
-  let otherProductions = [];
-  if (otherIds.length > 0) {
-    const { data } = await sb
+  let all;
+  try {
+    const owned = unwrap(await sb
       .from('productions')
       .select('*')
-      .in('id', otherIds);
-    otherProductions = data || [];
+      .eq('organizer_id', currentUser.id)
+      .order('created_at', { ascending: false }));
+    const castRows = unwrap(await sb
+      .from('cast_members')
+      .select('production_id')
+      .eq('user_id', currentUser.id));
+
+    // One person can hold several parts, so ids repeat.
+    const otherIds = new Set(castRows.map(r => r.production_id));
+    owned.forEach(p => otherIds.delete(p.id));
+    const others = otherIds.size === 0 ? [] : unwrap(await sb
+      .from('productions')
+      .select('*')
+      .in('id', [...otherIds]));
+    all = [...owned, ...others];
+  } catch (e) {
+    list.innerHTML = `<div class="empty-note">${escHtml(explain(e, "Couldn't load your productions."))}
+      <div style="margin-top:12px"><button class="btn" id="btn-retry-productions">Try again</button></div></div>`;
+    document.getElementById('btn-retry-productions').addEventListener('click', showProductionScreen);
+    return;
   }
 
-  const all = [...(owned || []), ...otherProductions];
-
-  const list = document.getElementById('production-list');
   if (all.length === 0) {
-    list.innerHTML = '<div style="color:var(--text-dim);padding:16px;text-align:center">No productions yet. Create one below.</div>';
-  } else {
-    list.innerHTML = all.map(p => `
-      <div class="production-item" data-id="${p.id}" data-title="${escAttr(p.title)}">
-        <div class="title">${escHtml(p.title)}</div>
-        <div class="status">${escHtml(p.status || 'draft')}</div>
-      </div>
-    `).join('');
-
-    list.querySelectorAll('.production-item').forEach(el => {
-      el.addEventListener('click', () => {
-        selectProduction(el.dataset.id, el.dataset.title);
-      });
-    });
+    list.innerHTML = '<div class="empty-note">No productions yet. Create one below.</div>';
+    return;
   }
+  list.innerHTML = all.map(p => `
+    <div class="production-item" role="button" tabindex="0" data-id="${escAttr(p.id)}">
+      <div class="title">${escHtml(p.title)}</div>
+      <div class="status">${p.organizer_id === currentUser.id ? 'Director' : 'Cast'}</div>
+    </div>
+  `).join('');
+  list.querySelectorAll('.production-item').forEach(el => {
+    el.addEventListener('click', () => selectProduction(el.dataset.id));
+  });
 }
+
+/// Same alphabet as the app: no I, O, 0 or 1.
+function generateJoinCode() {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  return [...crypto.getRandomValues(new Uint8Array(6))].map(n => alphabet[n % 32]).join('');
+}
+
+let pendingProduction = null; // kept across retries, so a lost reply cannot create two
 
 async function createProduction() {
-  const titleInput = document.getElementById('new-production-title');
-  const title = titleInput.value.trim();
-  if (!title) return;
+  const input = document.getElementById('new-production-title');
+  const button = document.getElementById('btn-create-production');
+  const title = input.value.trim();
+  if (!title || button.disabled) return;
+  if (pendingProduction?.title !== title) {
+    pendingProduction = { id: crypto.randomUUID(), title, code: generateJoinCode() };
+  }
 
-  const { data, error } = await sb
-    .from('productions')
-    .insert({ title, organizer_id: currentUser.id, status: 'draft' })
-    .select()
-    .single();
-
-  if (error) { toast('Error: ' + error.message); return; }
-
-  await sb.from('cast_members').insert({
-    production_id: data.id,
-    user_id: currentUser.id,
-    role: 'organizer',
-  });
-
-  titleInput.value = '';
-  selectProduction(data.id, title);
-}
-
-async function selectProduction(id, title) {
-  currentProductionId = id;
-  currentProductionTitle = title;
-  scriptTitle = title;
-
-  // Fetch join code
-  const { data: prod } = await sb
-    .from('productions')
-    .select('join_code')
-    .eq('id', id)
-    .single();
-  currentJoinCode = prod?.join_code || '';
-
-  // Try to load existing script from cloud
-  const { data, error } = await sb
-    .from('script_lines')
-    .select('*')
-    .eq('production_id', id)
-    .order('order_index', { ascending: true });
-
-  if (data && data.length > 0) {
-    scriptLines = data.map(row => ({
-      id: row.id,
-      act: row.act,
-      scene: row.scene,
-      lineNumber: row.line_number,
-      character: row.character,
-      text: row.line_text,
-      lineType: row.line_type,
-      stageDirection: row.stage_direction,
-    }));
-    isDirty = false;
-    undoStack.length = 0;
-    redoStack.length = 0;
-    await fetchRecordings();
-    showEditor();
-    toast(`Loaded ${scriptLines.length} lines`);
-  } else {
-    showImportScreen();
+  button.disabled = true;
+  try {
+    let result;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      result = await sb.rpc('create_production', {
+        p_id: pendingProduction.id,
+        p_title: title,
+        p_join_code: pendingProduction.code,
+      });
+      if (result.error?.code !== '23505') break;
+      pendingProduction.code = generateJoinCode(); // another production has this code
+    }
+    const created = unwrap(result);
+    pendingProduction = null;
+    input.value = '';
+    await selectProduction(created.id);
+  } catch (e) {
+    toast(explain(e, "Couldn't create the production."));
+  } finally {
+    button.disabled = false;
   }
 }
 
-async function fetchRecordings() {
-  if (!currentProductionId) return;
-  try {
-    const { data } = await sb
-      .from('recordings')
-      .select('line_id, audio_url, duration_ms')
-      .eq('production_id', currentProductionId);
-    recordingsByLineId = {};
-    if (data) {
-      for (const r of data) {
-        // Extract character name from storage URL path:
-        // .../recordings/{productionId}/{characterName}/{lineId}.m4a
-        let charFromUrl = '';
-        try {
-          const urlParts = new URL(r.audio_url).pathname.split('/');
-          const prodIdx = urlParts.findIndex(p => p === currentProductionId);
-          if (prodIdx >= 0 && prodIdx + 1 < urlParts.length) {
-            charFromUrl = decodeURIComponent(urlParts[prodIdx + 1]);
-          }
-        } catch (_) {}
+// ── Loading ────────────────────────────────────────────
 
-        recordingsByLineId[r.line_id] = {
-          audio_url: r.audio_url,
-          duration_ms: r.duration_ms,
-          character: charFromUrl,
-        };
-      }
+const PAGE_SIZE = 500; // the server returns at most 1,000 rows and does not say when it stops
+
+async function fetchAll(table, columns, productionId, orderBy) {
+  const rows = [];
+  while (true) {
+    let query = sb.from(table).select(columns).eq('production_id', productionId);
+    for (const column of orderBy) query = query.order(column, { ascending: true });
+    const page = unwrap(await query.range(rows.length, rows.length + PAGE_SIZE - 1));
+    rows.push(...page);
+    if (page.length < PAGE_SIZE) return rows;
+  }
+}
+
+async function fetchHead(productionId) {
+  const head = unwrap(await sb
+    .from('productions')
+    .select('id, title, organizer_id, join_code, script_revision, script_line_count')
+    .eq('id', productionId)
+    .maybeSingle());
+  if (!head) throw new UserError("This account can't open that production. Sign in with the account that belongs to it.");
+  return head;
+}
+
+/// The complete script, or an error. A partial copy must never reach the
+/// editor, because saving it would delete the rest.
+async function fetchScript(productionId) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const head = await fetchHead(productionId);
+    const lineRows = await fetchAll('script_lines', '*', productionId, ['order_index', 'id']);
+    const sceneRows = await fetchAll('script_scenes', '*', productionId, ['sort_order', 'id']);
+    const after = await fetchHead(productionId);
+    if (after.script_revision !== head.script_revision) continue;
+    if (head.script_revision && lineRows.length !== head.script_line_count) {
+      throw new UserError('Only part of this script arrived, so it was not opened. Please try again.');
     }
+    return { head, ...readScript(lineRows, sceneRows) };
+  }
+  throw new UserError('This script is being saved on another device right now. Try again in a moment.');
+}
+
+/// Rows from the database → lines and scenes. Scenes are stored as ranges of
+/// positions; here each line names its scene, so editing cannot shift them.
+function readScript(lineRows, sceneRows) {
+  const lines = lineRows.map(row => ({
+    id: row.id,
+    act: row.act || '',
+    scene: row.scene || '',
+    lineNumber: row.line_number,
+    character: row.character || '',
+    text: row.line_text || '',
+    lineType: row.line_type,
+    stageDirection: row.stage_direction || '',
+    multiCharacters: row.multi_characters || [],
+    sceneId: null,
+  }));
+  // Like the app: a range that does not fit these lines rules out all of them.
+  const usable = sceneRows.length > 0 && sceneRows.every(row =>
+    row.start_line_index >= 0 && row.end_line_index >= row.start_line_index && row.end_line_index < lines.length);
+  if (!usable) return { lines, scenes: deriveScenes(lines) };
+
+  const ranges = [...sceneRows].sort((a, b) => a.start_line_index - b.start_line_index);
+  ranges.forEach((row, i) => {
+    // An overlapping range ends where the next scene starts.
+    const next = ranges[i + 1]?.start_line_index ?? lines.length;
+    const end = Math.min(row.end_line_index, next - 1);
+    for (let n = row.start_line_index; n <= end; n++) lines[n].sceneId = row.id;
+  });
+  return {
+    lines,
+    scenes: ranges.map(row => ({
+      id: row.id,
+      act: row.act || '',
+      sceneName: row.scene_name || '',
+      location: row.location || '',
+      description: row.description || '',
+    })),
+  };
+}
+
+async function fetchRecordings(productionId) {
+  const rows = await fetchAll('recordings', 'line_id, user_id, audio_url, duration_ms, recorded_at',
+    productionId, ['line_id', 'user_id']);
+  return rows.map(row => ({
+    key: `${row.line_id}:${row.user_id}`,
+    lineId: row.line_id.toLowerCase(),
+    rowLineId: row.line_id,
+    userId: row.user_id,
+    audioUrl: row.audio_url,
+    durationMs: row.duration_ms,
+    recordedAt: row.recorded_at || '',
+  }));
+}
+
+function setRecordings(list) {
+  recordings = list;
+  recordingsByLineId = {};
+  for (const rec of recordings) {
+    const other = recordingsByLineId[rec.lineId];
+    if (!other || rec.recordedAt > other.recordedAt) recordingsByLineId[rec.lineId] = rec;
+  }
+}
+
+/// Recordings are extra: the script opens without them if they fail to load.
+async function refreshRecordings(productionId) {
+  try {
+    const list = await fetchRecordings(productionId);
+    if (productionId === currentProductionId) setRecordings(list);
   } catch (e) {
-    console.log('Failed to fetch recordings:', e);
+    toast(explain(e, "Couldn't load the recordings."));
+  }
+}
+
+function adoptScript({ head, lines, scenes }) {
+  currentProductionId = head.id;
+  currentProductionTitle = head.title;
+  scriptTitle = head.title;
+  currentJoinCode = head.join_code || '';
+  currentRevision = head.script_revision || null;
+  isOrganizer = head.organizer_id === currentUser.id;
+  scriptLines = lines;
+  scriptScenes = scenes;
+  savedLines = JSON.parse(JSON.stringify(lines));
+  isDirty = false;
+  savePaused = false;
+  selectedIndices.clear();
+  document.body.classList.toggle('view-only', !isOrganizer);
+}
+
+async function selectProduction(id) {
+  if (!await leaveProduction()) return;
+  setBusy('Opening the script...');
+  try {
+    // Nothing on the page changes until everything has arrived.
+    const script = await fetchScript(id);
+    adoptScript(script);
+    if (script.lines.length === 0) {
+      if (isOrganizer) showImportScreen();
+      else { showEditor(); toast("The director hasn't added the script yet."); }
+      return;
+    }
+    await refreshRecordings(id);
+    showEditor();
+    toast(isOrganizer
+      ? `Loaded ${scriptLines.length} lines`
+      : 'You can read this script. Only the director can change it.');
+  } catch (e) {
+    toast(explain(e, "Couldn't open the script."));
+    closeProduction();
+    await showProductionScreen();
+  } finally {
+    setBusy(null);
+  }
+}
+
+// ── Playback ───────────────────────────────────────────
+
+/// The storage key inside a recording's address.
+function objectNameFromUrl(url) {
+  const marker = '/recordings/';
+  const at = (url || '').indexOf(marker);
+  if (at < 0) return null;
+  try {
+    return decodeURIComponent(url.slice(at + marker.length).split('?')[0]);
+  } catch (_) {
+    return null;
   }
 }
 
@@ -2068,27 +2619,24 @@ function stopPlayback() {
     currentAudio.pause();
     currentAudio = null;
   }
-  playingLineId = null;
+  playingKey = null;
 }
 
 function updatePlaybackUI() {
-  if (!currentAudio || !playingLineId) return;
+  if (!currentAudio || !playingKey) return;
   const elapsed = currentAudio.currentTime;
   const total = currentAudio.duration || 0;
   const pct = total > 0 ? Math.min(100, (elapsed / total) * 100) + '%' : '0%';
 
   // Update script-area play button
-  const btn = document.querySelector(`[data-action="play"][data-line-id="${playingLineId}"]`);
+  const btn = document.querySelector('.script-line [data-action="play"].is-playing');
   if (btn) {
     const progressEl = btn.querySelector('.play-progress');
     if (progressEl) {
       progressEl.textContent = formatSeconds(elapsed);
     }
-    const row = btn.closest('.script-line');
-    if (row) {
-      const bar = row.querySelector('.play-progress-bar');
-      if (bar) bar.style.width = pct;
-    }
+    const bar = btn.closest('.script-line').querySelector('.play-progress-bar');
+    if (bar) bar.style.width = pct;
   }
 
   // Update full-page recordings progress bar
@@ -2112,36 +2660,41 @@ function formatDurationMs(ms) {
   return m + ':' + String(s).padStart(2, '0');
 }
 
-function playRecording(lineId) {
-  const rec = recordingsByLineId[lineId];
-  if (!rec || !rec.audio_url) return;
+async function playRecording(key) {
+  const rec = recordings.find(r => r.key === key);
+  if (!rec) return;
 
-  const wasPlaying = playingLineId;
+  const wasPlaying = playingKey;
   stopPlayback();
-
-  // Toggle off if same line was playing
-  if (wasPlaying === lineId) {
+  // Toggle off if the same recording was playing
+  if (wasPlaying === key) {
     render();
     return;
   }
 
-  currentAudio = new Audio(rec.audio_url);
-  playingLineId = lineId;
+  playingKey = key;
   render();
-
-  currentAudio.play().catch(e => {
-    console.log('Playback failed:', e);
-    toast('Playback failed');
+  try {
+    // The bucket is private, so the stored address does not play by itself.
+    const objectName = objectNameFromUrl(rec.audioUrl);
+    if (!objectName) throw new Error('Unknown recording address');
+    const { signedUrl } = unwrap(await sb.storage.from('recordings').createSignedUrl(objectName, 3600));
+    if (playingKey !== key) return; // something else was started meanwhile
+    const audio = new Audio(signedUrl);
+    currentAudio = audio;
+    audio.addEventListener('ended', () => {
+      if (currentAudio !== audio) return;
+      stopPlayback();
+      render();
+    });
+    playbackProgressRAF = requestAnimationFrame(updatePlaybackUI);
+    await audio.play();
+  } catch (e) {
+    if (playingKey !== key) return;
+    toast(explain(e, "Couldn't play this recording."));
     stopPlayback();
     render();
-  });
-
-  playbackProgressRAF = requestAnimationFrame(updatePlaybackUI);
-
-  currentAudio.addEventListener('ended', () => {
-    stopPlayback();
-    render();
-  });
+  }
 }
 
 // ══════════════════════════════════════════════════════════
@@ -2150,49 +2703,43 @@ function playRecording(lineId) {
 
 async function startJoinProduction() {
   const code = document.getElementById('join-code-input').value.trim().toUpperCase();
-  if (!code || code.length < 4) {
-    toast('Enter a valid join code');
+  if (code.length < 4) {
+    toast('Enter the join code your director gave you.');
     return;
   }
 
   try {
-    const { data, error } = await sb.rpc('lookup_production_by_join_code', { lookup_code: code });
-
-    if (error) throw error;
-    if (!data || data.length === 0) {
-      toast('No production found with that code');
+    const production = unwrap(await sb.rpc('lookup_production_by_join_code', { lookup_code: code }));
+    if (!production) {
+      toast('No production has that code. Check it with your director.');
       return;
     }
-
-    const prod = data[0] || data;
-    joinProductionId = prod.id;
-
-    document.getElementById('join-prod-title').textContent = prod.title || 'Unknown';
-
-    // Fetch available characters (unclaimed cast slots)
-    const { data: members } = await sb
-      .from('cast_members')
-      .select('*')
-      .eq('production_id', prod.id)
-      .is('user_id', null);
-
-    const charList = document.getElementById('join-char-list');
+    const cast = unwrap(await sb.rpc('fetch_cast_for_join', { prod_id: production.id, code })) || [];
+    joinProductionId = production.id;
+    joinCode = code;
     joinSelectedMemberId = null;
 
-    if (!members || members.length === 0) {
-      charList.innerHTML = '<div style="color:var(--text-dim);padding:12px;text-align:center">No open character slots. You can still join without a character.</div>';
+    document.getElementById('join-prod-title').textContent = production.title;
+    const nameInput = document.getElementById('join-name');
+    nameInput.value = nameInput.value || currentUser.user_metadata?.display_name || '';
+
+    const open = cast.filter(m => !m.is_claimed && m.character_name);
+    const charList = document.getElementById('join-char-list');
+    if (open.length === 0) {
+      charList.innerHTML = '<div class="empty-note">No parts are waiting for someone. You can still join, and your director can give you a part later.</div>';
     } else {
-      charList.innerHTML = members.map(m => `
-        <div class="join-char-item" data-member-id="${m.id}">
-          <div class="char-name">${escHtml(m.character_name || 'Unnamed')}</div>
+      charList.innerHTML = open.map(m => `
+        <div class="join-char-item" role="button" tabindex="0" aria-pressed="false" data-member-id="${escAttr(m.id)}">
+          <div class="char-name">${escHtml(m.character_name)}</div>
           <div class="char-status">Available</div>
         </div>
       `).join('');
-
       charList.querySelectorAll('.join-char-item').forEach(el => {
         el.addEventListener('click', () => {
-          charList.querySelectorAll('.join-char-item').forEach(x => x.classList.remove('selected'));
-          el.classList.add('selected');
+          charList.querySelectorAll('.join-char-item').forEach(x => {
+            x.classList.toggle('selected', x === el);
+            x.setAttribute('aria-pressed', String(x === el));
+          });
           joinSelectedMemberId = el.dataset.memberId;
           document.getElementById('btn-join-confirm').disabled = false;
         });
@@ -2202,43 +2749,40 @@ async function startJoinProduction() {
     document.getElementById('btn-join-confirm').disabled = true;
     showScreen('join-screen');
   } catch (e) {
-    toast('Lookup failed: ' + (e.message || e));
+    toast(/too many/i.test(e?.message || '')
+      ? 'Too many tries. Wait a few minutes, then try again.'
+      : explain(e, "Couldn't look up that code."));
   }
 }
 
 async function confirmJoinProduction() {
   if (!joinProductionId) return;
-
   try {
     if (joinSelectedMemberId) {
-      const { error } = await sb.rpc('claim_cast_invitation', { member_id: joinSelectedMemberId });
-      if (error) throw error;
-      toast('Joined! Character claimed.');
+      const result = unwrap(await sb.rpc('claim_cast_invitation', { member_id: joinSelectedMemberId, code: joinCode }));
+      if (result === 'already_claimed') {
+        toast('Someone else already has that part. Choose another one.');
+        await startJoinProduction();
+        return;
+      }
+      if (result === 'invalid_code') throw new UserError('That code no longer works. Ask your director for a new one.');
     } else {
-      const { error } = await sb.rpc('join_production', {
+      const name = document.getElementById('join-name').value.trim();
+      if (!name) {
+        toast('Enter your name, so the cast knows who joined.');
+        document.getElementById('join-name').focus();
+        return;
+      }
+      unwrap(await sb.rpc('join_production', {
         prod_id: joinProductionId,
+        code: joinCode,
         char_name: '',
-        display_name: currentUser.email,
-        member_role: 'actor',
-      });
-      if (error) throw error;
-      toast('Joined production!');
+        display_name: name,
+      }));
     }
-
-    // Now select it
-    const { data: prod } = await sb
-      .from('productions')
-      .select('*')
-      .eq('id', joinProductionId)
-      .single();
-
-    if (prod) {
-      selectProduction(prod.id, prod.title);
-    } else {
-      showProductionScreen();
-    }
+    await selectProduction(joinProductionId);
   } catch (e) {
-    toast('Join failed: ' + (e.message || e));
+    toast(explain(e, "Couldn't join the production."));
   }
 }
 
@@ -2252,9 +2796,11 @@ async function joinWithoutCharacter() {
 // ══════════════════════════════════════════════════════════
 
 function showImportScreen() {
+  if (!mayEdit()) return;
   showScreen('import-screen');
   document.getElementById('import-user-badge').textContent = currentUser?.email || '';
   document.getElementById('import-production-title').textContent = currentProductionTitle || 'Import Script';
+  document.getElementById('btn-back-to-script').style.display = scriptLines.length > 0 ? '' : 'none';
 }
 
 function showEditor() {
@@ -2277,30 +2823,18 @@ function showEditor() {
   updateUndoRedoButtons();
   render();
   renderCastPanel();
-  renderScenePanel();
 }
 
 // ══════════════════════════════════════════════════════════
 // CLOUD SAVE / LOAD
 // ══════════════════════════════════════════════════════════
 
-async function saveToCloud(isAutoSave) {
-  if (!currentProductionId || !currentUser) {
-    if (!isAutoSave) toast('Not signed in or no production selected');
-    return;
-  }
-
-  updateSaveIndicator('saving');
-
-  try {
-    await sb
-      .from('script_lines')
-      .delete()
-      .eq('production_id', currentProductionId);
-
-    const rows = scriptLines.map((line, i) => ({
+/// Lines and scenes in the form replace_script takes them.
+function scriptPayload(productionId, lines, scenes) {
+  return {
+    lines: lines.map((line, i) => ({
       id: line.id, // preserve UUID — recordings reference this
-      production_id: currentProductionId,
+      production_id: productionId,
       order_index: i,
       act: line.act || '',
       scene: line.scene || '',
@@ -2309,57 +2843,258 @@ async function saveToCloud(isAutoSave) {
       line_text: line.text || '',
       line_type: line.lineType || 'dialogue',
       stage_direction: line.stageDirection || '',
-    }));
+      // Without this, everyone who shares a line stops seeing it as theirs.
+      multi_characters: line.multiCharacters?.length ? line.multiCharacters : null,
+    })),
+    scenes: getScenes(lines, scenes).map((scene, i) => ({
+      id: scene.id,
+      production_id: productionId,
+      sort_order: i,
+      scene_name: scene.sceneName,
+      act: scene.act,
+      location: scene.location,
+      description: scene.description,
+      start_line_index: scene.startIndex,
+      end_line_index: scene.endIndex - 1,
+      characters: scene.characters.join(','),
+    })),
+  };
+}
 
-    for (let i = 0; i < rows.length; i += 100) {
-      const batch = rows.slice(i, i + 100);
-      const { error } = await sb.from('script_lines').insert(batch);
-      if (error) throw error;
+let serverChecksRevision = true; // until a server without that parameter says otherwise
+
+/// Sends the script unless the cloud copy changed since `base`.
+async function sendScript(productionId, payload, base, removeRecorded) {
+  const args = { p_production_id: productionId, p_lines: payload.lines, p_scenes: payload.scenes };
+  if (!serverChecksRevision || !base) {
+    // The server cannot compare for us (older schema, or a script that never
+    // got a revision), so look just before writing.
+    const head = await fetchHead(productionId);
+    if ((head.script_revision || null) !== base) {
+      return { error: { code: 'CC001', message: 'The script changed on another device' } };
     }
+  }
+  if (serverChecksRevision && (base || removeRecorded.length)) {
+    const result = await sb.rpc('replace_script', {
+      ...args,
+      ...(base ? { p_base_revision: base } : {}),
+      ...(removeRecorded.length ? { p_remove_recorded: removeRecorded } : {}),
+    });
+    if (result.error?.code !== 'PGRST202') return result;
+    serverChecksRevision = false;
+    return sendScript(productionId, payload, base, removeRecorded);
+  }
+  return sb.rpc('replace_script', args);
+}
 
-    isDirty = false;
-    updateSaveIndicator('saved');
-    if (!isAutoSave) toast(`Saved ${scriptLines.length} lines`);
-  } catch (e) {
-    updateSaveIndicator('unsaved');
-    toast('Save failed: ' + (e.message || e));
+/// Returns true when the script on this page is the one in the cloud.
+async function saveToCloud(isAutoSave) {
+  if (!isAutoSave) commitInlineEdit();
+  while (saveInFlight) await saveInFlight;
+  if (!currentProductionId || !currentUser || !isOrganizer) return !isDirty;
+  if (!isDirty) {
+    if (!isAutoSave) toast('Everything is saved');
+    return true;
+  }
+  if (!isAutoSave) savePaused = false;
+  saveInFlight = saveScript(isAutoSave, []);
+  try {
+    return await saveInFlight;
+  } finally {
+    saveInFlight = null;
   }
 }
 
-async function loadFromCloud() {
-  if (!currentProductionId) {
-    toast('No production selected');
-    return;
+async function saveScript(isAutoSave, removeRecorded) {
+  // The id and the lines are read together, and the page never switches to
+  // another production without waiting for this save.
+  const productionId = currentProductionId;
+  const payload = scriptPayload(productionId, scriptLines, scriptScenes);
+  const sentLines = JSON.stringify(scriptLines);
+  const edits = editCount;
+  clearTimeout(autoSaveTimer);
+  updateSaveIndicator('saving');
+
+  let result;
+  try {
+    result = await sendScript(productionId, payload, currentRevision, removeRecorded);
+    const { data, error } = result;
+    if (!error && (data?.line_count !== payload.lines.length || data?.scene_count !== payload.scenes.length)) {
+      throw new Error('The server saved a different number of lines');
+    }
+  } catch (e) {
+    result = { error: e };
   }
 
-  const { data, error } = await sb
-    .from('script_lines')
-    .select('*')
-    .eq('production_id', currentProductionId)
-    .order('order_index', { ascending: true });
-
-  if (error) { toast('Load failed: ' + error.message); return; }
-
-  if (!data || data.length === 0) {
-    toast('No script saved for this production yet');
-    return;
+  const { data, error } = result;
+  if (!error) {
+    scriptSaved(data.revision, sentLines, edits);
+    if (!isAutoSave) toast(`Saved ${payload.lines.length} lines`);
+    return !isDirty;
   }
 
+  updateSaveIndicator('unsaved');
+  try {
+    if (error.code === 'CC001') return await resolveConflict(isAutoSave, payload, sentLines, edits);
+    if (error.code === 'CC002' || /Recorded script lines cannot be removed/.test(error.message || '')) {
+      return await resolveRecordedLines(isAutoSave, error, removeRecorded);
+    }
+    throw error;
+  } catch (e) {
+    toast(explain(e, "Couldn't save. Your changes are still on this page."));
+    if (!savePaused) scheduleAutoSave(SAVE_RETRY_DELAY);
+    return false;
+  }
+}
+
+function scriptSaved(revision, sentLines, edits) {
+  currentRevision = revision;
+  savedLines = JSON.parse(sentLines);
+  if (editCount === edits) {
+    isDirty = false;
+    updateSaveIndicator('saved');
+  } else {
+    updateSaveIndicator('unsaved');
+    scheduleAutoSave();
+  }
+}
+
+/// Someone saved a newer version. Never overwrite it without asking.
+async function resolveConflict(isAutoSave, payload, sentLines, edits) {
+  const newer = await fetchScript(currentProductionId);
+  // A save whose reply was lost looks like a conflict with ourselves.
+  if (JSON.stringify(scriptPayload(currentProductionId, newer.lines, newer.scenes)) === JSON.stringify(payload)) {
+    scriptSaved(newer.head.script_revision, sentLines, edits);
+    return !isDirty;
+  }
+
+  const choice = await choose({
+    title: 'This script was changed somewhere else',
+    message: `A newer version of "${currentProductionTitle}" was saved on another device or browser while you were editing. Your changes here are not saved.`,
+    choices: [
+      { label: 'Download my version', run: exportMarkdown },
+      { label: 'Use the newer version', value: 'theirs' },
+      { label: 'Replace it with mine', value: 'mine', className: 'btn-danger' },
+      { label: 'Decide later', value: 'later' },
+    ],
+  });
+  if (choice === 'mine') {
+    // Still compared, now with the version just seen.
+    currentRevision = newer.head.script_revision || null;
+    return saveScript(isAutoSave, []);
+  }
+  if (choice === 'theirs') {
+    pushUndo();
+    adoptScript(newer);
+    updateSaveIndicator('saved');
+    render();
+    toast('Loaded the newer version. Undo brings yours back.');
+    return true;
+  }
+  return decideLater();
+}
+
+function decideLater() {
+  savePaused = true;
+  updateSaveIndicator('unsaved');
+  return false;
+}
+
+/// The server keeps lines that have recordings unless we name them.
+async function resolveRecordedLines(isAutoSave, error, alreadyNamed) {
+  let blocked = [];
+  try { blocked = JSON.parse(error.details || '[]') || []; } catch (_) {}
+  // Older servers do not say which lines, and none lists more than 50.
+  const latest = await fetchRecordings(currentProductionId);
+  setRecordings(latest);
+  const kept = new Set(scriptLines.map(l => l.id));
+  const listed = new Set([...alreadyNamed, ...blocked.map(b => b.line_id)]);
+  for (const line of savedLines) {
+    if (kept.has(line.id) || listed.has(line.id)) continue;
+    const takes = latest.filter(r => r.lineId === line.id);
+    if (takes.length === 0) continue;
+    blocked.push({
+      line_id: line.id, character: line.character, line_text: line.text,
+      recorded_by: takes.map(r => castNames[r.userId]).filter(Boolean),
+    });
+  }
+  if (blocked.length === 0) throw error;
+
+  const canRemove = error.code === 'CC002';
+  const items = blocked.slice(0, 8).map(b =>
+    `${b.character ? b.character + ': ' : ''}${b.line_text}${b.recorded_by?.length ? ` (recorded by ${b.recorded_by.join(', ')})` : ''}`);
+  if (blocked.length > 8) items.push(`and ${blocked.length - 8} more`);
+  const choice = await choose({
+    title: blocked.length === 1
+      ? 'A line you removed has recordings'
+      : `${blocked.length} lines you removed have recordings`,
+    message: canRemove
+      ? 'Nothing is saved until you choose. Removing the lines also deletes their recordings for the whole cast.'
+      : 'Lines with recordings cannot be removed. Put them back to save your other changes.',
+    items,
+    choices: [
+      { label: 'Put the lines back', value: 'restore', className: 'btn-primary' },
+      ...(canRemove ? [{ label: 'Remove lines and recordings', value: 'remove', className: 'btn-danger' }] : []),
+      { label: 'Decide later', value: 'later' },
+    ],
+  });
+  const ids = blocked.map(b => b.line_id);
+  if (choice === 'restore') {
+    putLinesBack(new Set(ids));
+    return saveScript(isAutoSave, []);
+  }
+  if (choice === 'remove') {
+    const saved = await saveScript(isAutoSave, [...alreadyNamed, ...ids]);
+    await removeQueuedFiles();
+    await refreshRecordings(currentProductionId);
+    render();
+    return saved;
+  }
+  return decideLater();
+}
+
+/// Restores deleted lines after the line that used to precede them.
+function putLinesBack(ids) {
   pushUndo();
-  scriptLines = data.map(row => ({
-    id: row.id,
-    act: row.act,
-    scene: row.scene,
-    lineNumber: row.line_number,
-    character: row.character,
-    text: row.line_text,
-    lineType: row.line_type,
-    stageDirection: row.stage_direction,
-  }));
+  const position = new Map(scriptLines.map((l, i) => [l.id, i]));
+  const sceneIds = new Set(scriptScenes.map(s => s.id));
+  let after = -1;
+  const inserts = [];
+  for (const line of savedLines) {
+    if (position.has(line.id)) after = position.get(line.id);
+    else if (ids.has(line.id)) inserts.push({ after, line: JSON.parse(JSON.stringify(line)) });
+  }
+  // From the end, so earlier positions stay valid.
+  for (const { after: at, line } of inserts.reverse()) {
+    if (!sceneIds.has(line.sceneId)) line.sceneId = placeAt(at + 1).sceneId;
+    scriptLines.splice(at + 1, 0, line);
+  }
+  selectedIndices.clear();
+  markDirty();
+  render();
+}
 
-  isDirty = false;
-  showEditor();
-  toast(`Loaded ${scriptLines.length} lines`);
+async function loadFromCloud() {
+  if (!currentProductionId) return;
+  if (isDirty && !confirm("Your last changes aren't saved. Load the saved script anyway?")) return;
+  setBusy('Opening the script...');
+  try {
+    while (saveInFlight) await saveInFlight;
+    const script = await fetchScript(currentProductionId);
+    if (script.lines.length === 0) {
+      toast('No script saved for this production yet');
+      return;
+    }
+    pushUndo();
+    adoptScript(script);
+    await refreshRecordings(currentProductionId);
+    showEditor();
+    toast(`Loaded ${scriptLines.length} lines`);
+  } catch (e) {
+    toast(explain(e, "Couldn't load the script."));
+  } finally {
+    setBusy(null);
+  }
 }
 
 // ══════════════════════════════════════════════════════════
@@ -2391,12 +3126,6 @@ function parseScript(rawText, fileName) {
   if (isMarkdown) rawText = stripMarkdown(rawText);
 
   rawText = preProcessText(rawText);
-
-  if (fileName) {
-    scriptTitle = fileName.replace(/\.(txt|md|markdown)$/i, '')
-      .replace(/[_-]/g, ' ')
-      .replace(/\b\w/g, c => c.toUpperCase());
-  }
 
   const knownChars = new Set();
   const charPattern = /^([A-Z][A-Z.\s,]+(?:,\s*[A-Z][A-Z.\s]+)*)\.\s/gm;
@@ -2486,69 +3215,235 @@ function parseScript(rawText, fileName) {
   }
 
   flushDialogue();
+  if (!result.some(l => l.lineType === 'dialogue')) {
+    toast('No dialogue found. Write each line as CHARACTER. Dialogue text, with the name in capitals.');
+    return false;
+  }
+  if (scriptLines.length > 0 && !confirm(`Replace the ${scriptLines.length} lines in this script with the ${result.length} imported ones?`)) {
+    return false;
+  }
   pushUndo();
-  scriptLines = result;
+  scriptLines = result.map(line => ({ ...line, multiCharacters: [] }));
+  scriptScenes = deriveScenes(scriptLines);
+  if (fileName) {
+    scriptTitle = fileName.replace(/\.(txt|md|markdown)$/i, '')
+      .replace(/[_-]/g, ' ')
+      .replace(/\b\w/g, c => c.toUpperCase());
+  }
+  selectedIndices.clear();
   markDirty();
+  return true;
 }
 
 // ══════════════════════════════════════════════════════════
 // CHARACTERS
 // ══════════════════════════════════════════════════════════
 
+/// Everyone who speaks a line. A shared line names each of them.
+function speakersOf(line) {
+  if (line.multiCharacters?.length) return line.multiCharacters;
+  return line.character ? [line.character] : [];
+}
+
 function getCharacters() {
   const counts = {};
   for (const line of scriptLines) {
-    if (line.lineType === 'dialogue' && line.character) {
-      counts[line.character] = (counts[line.character] || 0) + 1;
-    }
+    if (line.lineType !== 'dialogue') continue;
+    for (const name of speakersOf(line)) counts[name] = (counts[name] || 0) + 1;
   }
   return Object.entries(counts)
     .sort((a, b) => b[1] - a[1])
     .map(([name, count], i) => ({ name, count, color: CHAR_COLORS[i % CHAR_COLORS.length] }));
 }
 
+let charColors = new Map(); // name → color, renewed by every render
+
 function charColor(name) {
-  const ch = getCharacters().find(c => c.name === name);
-  return ch ? ch.color : '#888';
+  return charColors.get(name) || charColors.get((name || '').split(', ')[0]) || '#888';
+}
+
+/// Sets who speaks a line. "ANNA, BEN" is a shared line if both are known.
+function setSpeaker(line, name, knownNames) {
+  if (name === line.character) return;
+  const names = name.split(',').map(n => n.trim()).filter(Boolean);
+  line.multiCharacters = names.length > 1 && names.every(n => knownNames.has(n)) ? names : [];
+  line.character = name;
+}
+
+/// Gives one person's lines to another. Returns whether the line changed.
+function replaceSpeaker(line, from, into) {
+  if (line.multiCharacters?.includes(from)) {
+    const names = [...new Set(line.multiCharacters.map(n => n === from ? into : n))];
+    line.character = names.join(', ');
+    line.multiCharacters = names.length > 1 ? names : [];
+    return true;
+  }
+  if (line.character !== from) return false;
+  line.character = into;
+  return true;
 }
 
 // ══════════════════════════════════════════════════════════
 // SCENES
 // ══════════════════════════════════════════════════════════
 
-function getScenes() {
+/// The scenes in script order, with the lines each one covers.
+function getScenes(lines = scriptLines, scenes = scriptScenes) {
+  const byId = new Map(scenes.map(s => [s.id, s]));
+  const result = [];
+  let current = null;
+  lines.forEach((line, i) => {
+    if (line.sceneId !== current?.id) {
+      const scene = byId.get(line.sceneId);
+      current = scene ? { ...scene, startIndex: i, names: new Set() } : null;
+      if (current) result.push(current);
+    }
+    if (!current) return;
+    current.endIndex = i + 1;
+    if (line.lineType === 'dialogue') speakersOf(line).forEach(name => current.names.add(name));
+  });
+  for (const scene of result) {
+    scene.lineCount = scene.endIndex - scene.startIndex;
+    scene.characters = [...scene.names].sort();
+    delete scene.names;
+  }
+  return result;
+}
+
+/// Scene name as the app writes it.
+function sceneLabel(act, scene, number) {
+  const name = scene || `Scene ${number}`;
+  return act ? `${act}, ${name}` : name;
+}
+
+/// The scene name without the act in front of it.
+function shortSceneName(scene) {
+  const prefix = `${scene.act}, `;
+  return scene.sceneName.startsWith(prefix) ? scene.sceneName.slice(prefix.length) : scene.sceneName;
+}
+
+/// Builds scenes from the act and scene written on the lines, by the same rule
+/// as the app: a new pair starts a scene, and a run without dialogue is none.
+function deriveScenes(lines) {
   const scenes = [];
-  const seen = new Set();
-  for (let i = 0; i < scriptLines.length; i++) {
-    const line = scriptLines[i];
-    const key = (line.act || '') + '|' + (line.scene || '');
-    if (!seen.has(key) && (line.scene || line.lineType === 'header')) {
-      seen.add(key);
-      scenes.push({
-        key,
-        act: line.act || '',
-        scene: line.scene || '',
-        startIndex: i,
-      });
+  let start = 0;
+  for (let i = 1; i <= lines.length; i++) {
+    const first = lines[start];
+    if (i < lines.length && lines[i].act === first.act && lines[i].scene === first.scene) continue;
+    const run = lines.slice(start, i);
+    start = i;
+    if (!run.some(l => l.lineType === 'dialogue')) {
+      run.forEach(l => { l.sceneId = null; });
+      continue;
     }
+    const scene = {
+      id: crypto.randomUUID(),
+      act: first.act,
+      sceneName: sceneLabel(first.act, first.scene, scenes.length + 1),
+      location: first.scene,
+      description: '',
+    };
+    run.forEach(l => { l.sceneId = scene.id; });
+    scenes.push(scene);
   }
-
-  // Compute line counts and character lists per scene
-  for (let s = 0; s < scenes.length; s++) {
-    const start = scenes[s].startIndex;
-    const end = s + 1 < scenes.length ? scenes[s + 1].startIndex : scriptLines.length;
-    const chars = new Set();
-    let count = 0;
-    for (let i = start; i < end; i++) {
-      count++;
-      if (scriptLines[i].character) chars.add(scriptLines[i].character);
-    }
-    scenes[s].lineCount = count;
-    scenes[s].characters = [...chars];
-    scenes[s].endIndex = end;
-  }
-
   return scenes;
+}
+
+/// Restores "each scene is one block" after any edit. A scene cut in two
+/// becomes two scenes; a scene without lines goes away.
+function repairScenes() {
+  const byId = new Map(scriptScenes.map(s => [s.id, s]));
+  const scenes = [];
+  let previous = null; // scene id before repair of the line above
+  let assigned = null;
+  for (const line of scriptLines) {
+    const id = byId.has(line.sceneId) ? line.sceneId : null;
+    if (id !== previous) {
+      previous = id;
+      assigned = id;
+      if (id) {
+        const scene = { ...byId.get(id) };
+        if (scenes.some(s => s.id === id)) assigned = scene.id = crypto.randomUUID();
+        scenes.push(scene);
+      }
+    }
+    line.sceneId = assigned;
+  }
+  scriptScenes = scenes;
+  if (!scenes.some(s => s.id === activeSceneId)) activeSceneId = null;
+}
+
+/// Act, scene and scene id for a line that is inserted at `idx`.
+function placeAt(idx) {
+  const { act, scene, sceneId } = scriptLines[idx - 1] || scriptLines[idx] || { act: 'ACT I', scene: '', sceneId: null };
+  return { act, scene, sceneId };
+}
+
+/// A moved line belongs to the scene it lands in.
+function joinSurroundingScene(idx) {
+  const line = scriptLines[idx];
+  const before = scriptLines[idx - 1];
+  const after = scriptLines[idx + 1];
+  if (line.sceneId && [before, after].some(l => l?.sceneId === line.sceneId)) return;
+  const inside = !!before?.sceneId && before.sceneId === after?.sceneId;
+  // A heading between two scenes stays outside them.
+  if (line.lineType === 'header' && !inside) return;
+  const source = before?.sceneId ? before : after?.sceneId ? after : before || after;
+  if (!source) return;
+  line.act = source.act;
+  line.scene = source.scene;
+  line.sceneId = source.sceneId;
+}
+
+function newScene(act, scene) {
+  const created = {
+    id: crypto.randomUUID(),
+    act,
+    sceneName: sceneLabel(act, scene, scriptScenes.length + 1),
+    location: scene,
+    description: '',
+  };
+  scriptScenes.push(created);
+  return created.id;
+}
+
+/// Writes act and scene on lines (null leaves one alone) and moves the lines to
+/// the scene next to them with that name, or to a new one.
+function retagLines(indices, act, scene) {
+  const changed = [...indices].sort((a, b) => a - b).filter(i => {
+    const line = scriptLines[i];
+    const next = { act: act ?? line.act, scene: scene ?? line.scene };
+    if (next.act === line.act && next.scene === line.scene) return false;
+    Object.assign(line, next);
+    return true;
+  });
+  const sameTags = (a, b) => !!a && !!b && a.act === b.act && a.scene === b.scene;
+
+  for (let n = 0; n < changed.length;) {
+    const start = changed[n];
+    let end = start;
+    while (changed[++n] === end + 1 && sameTags(scriptLines[start], scriptLines[end + 1])) end++;
+
+    const first = scriptLines[start];
+    const neighbour = [scriptLines[start - 1], scriptLines[end + 1]].find(l => l?.sceneId && sameTags(l, first));
+    const own = scriptScenes.find(s => s.id === first.sceneId);
+    const isWholeScene = own && scriptLines.every((l, i) => (l.sceneId === own.id) === (i >= start && i <= end));
+    let id;
+    if (neighbour) {
+      id = neighbour.sceneId;
+    } else if (isWholeScene) {
+      // The same scene under another name: keep its location and notes.
+      id = own.id;
+      own.act = first.act;
+      own.sceneName = sceneLabel(first.act, first.scene, scriptScenes.indexOf(own) + 1);
+    } else if (scriptLines.slice(start, end + 1).some(l => l.lineType === 'dialogue')) {
+      id = newScene(first.act, first.scene);
+    } else {
+      id = null;
+    }
+    for (let i = start; i <= end; i++) scriptLines[i].sceneId = id;
+  }
+  return changed.length;
 }
 
 // ══════════════════════════════════════════════════════════
@@ -2557,15 +3452,14 @@ function getScenes() {
 
 function render() {
   const chars = getCharacters();
+  charColors = new Map(chars.map(c => [c.name, c.color]));
+  const scenes = getScenes();
 
   document.getElementById('script-title').textContent = scriptTitle;
   document.getElementById('stat-lines').textContent = scriptLines.filter(l => l.lineType === 'dialogue').length;
   document.getElementById('stat-chars').textContent = chars.length;
   document.getElementById('stat-acts').textContent = scriptLines.filter(l => l.lineType === 'header' && l.text.startsWith('ACT')).length;
-
-  const sceneSet = new Set();
-  scriptLines.forEach(l => { if (l.scene) sceneSet.add(l.act + '|' + l.scene); });
-  document.getElementById('stat-scenes').textContent = sceneSet.size;
+  document.getElementById('stat-scenes').textContent = scenes.length;
 
   // Recording count
   const recCount = Object.keys(recordingsByLineId).length;
@@ -2580,7 +3474,7 @@ function render() {
   // Character list
   const charList = document.getElementById('char-list');
   charList.innerHTML = chars.map(c => `
-    <div class="char-item ${filterChar === c.name ? 'active' : ''}" data-char="${escAttr(c.name)}">
+    <div class="char-item ${filterChar === c.name ? 'active' : ''}" role="button" tabindex="0" data-char="${escAttr(c.name)}">
       <div class="char-dot" style="background:${c.color}"></div>
       <div>${escHtml(c.name)}</div>
       <div class="char-count">${c.count}</div>
@@ -2599,14 +3493,16 @@ function render() {
 
   // Script area
   const area = document.getElementById('script-area');
+  const hadFocus = area.contains(document.activeElement);
   const searchLower = filterText.toLowerCase();
+  const sceneStarts = new Map(scenes.map(s => [s.startIndex, s]));
+  focusIndex = Math.max(0, Math.min(focusIndex, scriptLines.length - 1));
 
-  let prevScene = '';
   const html = [];
 
   for (let i = 0; i < scriptLines.length; i++) {
     const line = scriptLines[i];
-    const matchesChar = !filterChar || line.character === filterChar;
+    const matchesChar = !filterChar || speakersOf(line).includes(filterChar);
     const matchesSearch = !searchLower ||
       (line.text && line.text.toLowerCase().includes(searchLower)) ||
       (line.character && line.character.toLowerCase().includes(searchLower));
@@ -2625,29 +3521,29 @@ function render() {
     const textClass = line.lineType === 'header' ? 'header-text' :
                       line.lineType === 'stageDirection' ? 'direction-text' : '';
 
-    const sceneKey = (line.act || '') + '|' + (line.scene || '');
-    if (line.scene && sceneKey !== prevScene && line.lineType !== 'header') {
-      html.push(`<div class="scene-divider" data-scene-key="${escAttr(sceneKey)}"><span>${escHtml(line.act || '')} &mdash; ${escHtml(line.scene)}</span></div>`);
+    const scene = sceneStarts.get(i);
+    if (scene) {
+      html.push(`<div class="scene-divider" data-scene-id="${escAttr(scene.id)}"><span>${escHtml(scene.act)} &mdash; ${escHtml(shortSceneName(scene))}</span></div>`);
     }
-    if (line.scene || line.lineType === 'header') prevScene = sceneKey;
 
-    const isPlaying = playingLineId === line.id;
     const rec = recordingsByLineId[line.id];
-    const durationLabel = rec ? formatDurationMs(rec.duration_ms) : '';
+    const isPlaying = !!rec && playingKey === rec.key;
+    const durationLabel = rec ? formatDurationMs(rec.durationMs) : '';
+    const tab = i === focusIndex ? 0 : -1;
 
     html.push(`
       <div class="script-line ${filtered ? 'filtered-out' : ''} ${selected ? 'selected' : ''} ${isPlaying ? 'audio-playing' : ''}"
-           data-index="${i}" draggable="true">
-        <div class="drag-handle" title="Drag to reorder">&#x2630;</div>
+           role="option" aria-selected="${selected}" tabindex="${tab}" data-index="${i}" draggable="${isOrganizer}">
+        <div class="drag-handle edit-only" title="Drag to reorder">&#x2630;</div>
         <div class="line-number">${i + 1}</div>
         <div class="line-type-badge ${badgeClass}">${badge}</div>
         ${line.character ? `<div class="line-char" style="color:${color}">${escHtml(line.character)}.</div>` : '<div class="line-char"></div>'}
         ${line.stageDirection ? `<div class="line-direction">(${escHtml(line.stageDirection)})</div>` : ''}
         <div class="line-text ${textClass}" data-line-index="${i}">${escHtml(line.text)}</div>
-        ${rec ? `<button class="play-recording-btn ${isPlaying ? 'is-playing' : ''}" data-action="play" data-line-id="${line.id}" title="${isPlaying ? 'Stop' : 'Play recording'}"><span class="play-icon">${isPlaying ? '&#9632;' : '&#9654;'}</span>${isPlaying ? '<span class="play-progress">0:00</span>' : ''}${durationLabel ? `<span class="rec-duration">${durationLabel}</span>` : ''}</button>` : ''}
-        <div class="line-actions">
-          <button class="btn btn-xs btn-icon" data-action="edit" title="Edit (Enter)">&#9998;</button>
-          <button class="btn btn-xs btn-icon" data-action="delete" title="Delete">&times;</button>
+        ${rec ? `<button class="play-recording-btn ${isPlaying ? 'is-playing' : ''}" tabindex="${tab}" data-action="play" title="${isPlaying ? 'Stop' : 'Play recording'}"><span class="play-icon">${isPlaying ? '&#9632;' : '&#9654;'}</span>${isPlaying ? '<span class="play-progress">0:00</span>' : ''}${durationLabel ? `<span class="rec-duration">${durationLabel}</span>` : ''}</button>` : ''}
+        <div class="line-actions edit-only">
+          <button class="btn btn-xs btn-icon" tabindex="${tab}" data-action="edit" title="Edit" aria-label="Edit line ${i + 1}">&#9998;</button>
+          <button class="btn btn-xs btn-icon" tabindex="${tab}" data-action="delete" title="Delete" aria-label="Delete line ${i + 1}">&times;</button>
         </div>
         ${isPlaying ? '<div class="play-progress-bar" style="width:0%"></div>' : ''}
       </div>
@@ -2655,97 +3551,117 @@ function render() {
   }
 
   area.innerHTML = html.join('');
-
-  // Attach event listeners
-  area.querySelectorAll('.script-line').forEach(el => {
-    const idx = parseInt(el.dataset.index, 10);
-
-    el.addEventListener('click', (e) => {
-      if (e.target.closest('.line-actions') || e.target.closest('.drag-handle') || e.target.closest('.play-recording-btn') || e.target.classList.contains('line-text-editable')) return;
-      if (e.detail === 2) return; // double-click handled separately
-      toggleSelect(e, idx);
-    });
-
-    el.addEventListener('dblclick', (e) => {
-      if (e.target.closest('.line-actions') || e.target.closest('.drag-handle') || e.target.closest('.play-recording-btn')) return;
-      startInlineEdit(idx);
-    });
-
-    el.addEventListener('contextmenu', (e) => {
-      e.preventDefault();
-      showContextMenu(e.clientX, e.clientY, idx);
-    });
-
-    // Action buttons
-    el.querySelectorAll('[data-action]').forEach(btn => {
-      btn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        if (btn.dataset.action === 'edit') openEditModal(idx);
-        if (btn.dataset.action === 'delete') deleteLine(idx);
-        if (btn.dataset.action === 'play') {
-          const line = scriptLines[idx];
-          if (line) playRecording(line.id);
-        }
-      });
-    });
-
-    // Drag and drop
-    el.addEventListener('dragstart', (e) => {
-      dragSourceIndex = idx;
-      el.classList.add('dragging');
-      e.dataTransfer.effectAllowed = 'move';
-      e.dataTransfer.setData('text/plain', String(idx));
-    });
-
-    el.addEventListener('dragend', () => {
-      el.classList.remove('dragging');
-      dragSourceIndex = -1;
-      area.querySelectorAll('.drag-over-above, .drag-over-below').forEach(x => {
-        x.classList.remove('drag-over-above', 'drag-over-below');
-      });
-    });
-
-    el.addEventListener('dragover', (e) => {
-      e.preventDefault();
-      e.dataTransfer.dropEffect = 'move';
-      const rect = el.getBoundingClientRect();
-      const midY = rect.top + rect.height / 2;
-      el.classList.remove('drag-over-above', 'drag-over-below');
-      if (e.clientY < midY) {
-        el.classList.add('drag-over-above');
-      } else {
-        el.classList.add('drag-over-below');
-      }
-    });
-
-    el.addEventListener('dragleave', () => {
-      el.classList.remove('drag-over-above', 'drag-over-below');
-    });
-
-    el.addEventListener('drop', (e) => {
-      e.preventDefault();
-      el.classList.remove('drag-over-above', 'drag-over-below');
-      const fromIdx = dragSourceIndex;
-      if (fromIdx < 0 || fromIdx === idx) return;
-
-      const rect = el.getBoundingClientRect();
-      const midY = rect.top + rect.height / 2;
-      let toIdx = e.clientY < midY ? idx : idx + 1;
-
-      pushUndo();
-      const [moved] = scriptLines.splice(fromIdx, 1);
-      if (toIdx > fromIdx) toIdx--;
-      scriptLines.splice(toIdx, 0, moved);
-      selectedIndices.clear();
-      selectedIndices.add(toIdx);
-      markDirty();
-      render();
-    });
-  });
+  if (hadFocus) rowAt(focusIndex)?.focus({ preventScroll: true });
 
   // Update scene panel if visible
   if (activeTab === 'scenes') renderScenePanel();
   if (activeTab === 'recordings') renderRecordingsPanel();
+}
+
+function rowAt(idx) {
+  return document.querySelector(`.script-line[data-index="${idx}"]`);
+}
+
+/// Shows the selection without rebuilding the script.
+function showSelection() {
+  document.querySelectorAll('.script-line').forEach(el => {
+    const selected = selectedIndices.has(Number(el.dataset.index));
+    if (el.classList.contains('selected') === selected) return;
+    el.classList.toggle('selected', selected);
+    el.setAttribute('aria-selected', String(selected));
+  });
+}
+
+/// Makes one row the script's Tab stop.
+function setFocusRow(idx) {
+  for (const [row, tab] of [[rowAt(focusIndex), -1], [rowAt(idx), 0]]) {
+    if (!row) continue;
+    row.tabIndex = tab;
+    row.querySelectorAll('button').forEach(b => { b.tabIndex = tab; });
+  }
+  focusIndex = idx;
+}
+
+/// One set of listeners for all rows, wired once.
+function wireScriptArea() {
+  const area = document.getElementById('script-area');
+  const rowOf = e => e.target.closest('.script-line');
+  const indexOf = row => Number(row.dataset.index);
+  const isControl = e => !!e.target.closest('.line-actions, .drag-handle, .play-recording-btn');
+
+  area.addEventListener('click', (e) => {
+    const row = rowOf(e);
+    if (!row) return;
+    const idx = indexOf(row);
+    const action = e.target.closest('[data-action]')?.dataset.action;
+    if (action === 'edit') openEditModal(idx);
+    else if (action === 'delete') deleteLine(idx);
+    else if (action === 'play') playRecording(recordingsByLineId[scriptLines[idx].id]?.key);
+    if (action || isControl(e) || e.target.classList.contains('line-text-editable')) return;
+    if (e.detail === 2) return; // double-click handled separately
+    toggleSelect(e, idx);
+  });
+
+  area.addEventListener('dblclick', (e) => {
+    const row = rowOf(e);
+    if (row && !isControl(e)) startInlineEdit(indexOf(row));
+  });
+
+  area.addEventListener('contextmenu', (e) => {
+    const row = rowOf(e);
+    if (!row || !isOrganizer) return;
+    e.preventDefault();
+    showContextMenu(e.clientX, e.clientY, indexOf(row));
+  });
+
+  area.addEventListener('focusin', (e) => {
+    const row = rowOf(e);
+    if (row && indexOf(row) !== focusIndex) setFocusRow(indexOf(row));
+  });
+
+  // Drag and drop
+  const clearDropMarks = () => area.querySelectorAll('.drag-over-above, .drag-over-below').forEach(x => {
+    x.classList.remove('drag-over-above', 'drag-over-below');
+  });
+  const isAbove = (e, row) => {
+    const rect = row.getBoundingClientRect();
+    return e.clientY < rect.top + rect.height / 2;
+  };
+
+  area.addEventListener('dragstart', (e) => {
+    const row = rowOf(e);
+    if (!row || !isOrganizer) return;
+    dragSourceIndex = indexOf(row);
+    row.classList.add('dragging');
+    e.dataTransfer.effectAllowed = 'move';
+    e.dataTransfer.setData('text/plain', String(dragSourceIndex));
+  });
+
+  area.addEventListener('dragend', (e) => {
+    rowOf(e)?.classList.remove('dragging');
+    dragSourceIndex = -1;
+    clearDropMarks();
+  });
+
+  area.addEventListener('dragover', (e) => {
+    const row = rowOf(e);
+    if (!row || dragSourceIndex < 0) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'move';
+    clearDropMarks();
+    row.classList.add(isAbove(e, row) ? 'drag-over-above' : 'drag-over-below');
+  });
+
+  area.addEventListener('drop', (e) => {
+    const row = rowOf(e);
+    clearDropMarks();
+    const from = dragSourceIndex;
+    if (!row || from < 0) return;
+    e.preventDefault();
+    let to = indexOf(row) + (isAbove(e, row) ? 0 : 1);
+    if (to > from) to--;
+    moveLine(from, to);
+  });
 }
 
 // ══════════════════════════════════════════════════════════
@@ -2753,7 +3669,8 @@ function render() {
 // ══════════════════════════════════════════════════════════
 
 async function renderCastPanel() {
-  if (!currentProductionId) return;
+  const productionId = currentProductionId;
+  if (!productionId) return;
 
   // Join code
   const codeEl = document.getElementById('cast-join-code');
@@ -2767,30 +3684,46 @@ async function renderCastPanel() {
   }
 
   // Fetch cast members
-  const { data: members } = await sb
-    .from('cast_members')
-    .select('*')
-    .eq('production_id', currentProductionId)
-    .order('created_at', { ascending: true });
-
   const listEl = document.getElementById('cast-member-list');
-  if (!members || members.length === 0) {
-    listEl.innerHTML = '<div style="color:var(--text-dim);padding:12px;text-align:center;font-size:12px">No cast members yet</div>';
+  let members;
+  try {
+    members = unwrap(await sb
+      .from('cast_members')
+      .select('*')
+      .eq('production_id', productionId)
+      .order('created_at', { ascending: true }));
+  } catch (e) {
+    if (productionId === currentProductionId) {
+      listEl.innerHTML = `<div class="empty-note">${escHtml(explain(e, "Couldn't load the cast."))}</div>`;
+    }
+    return;
+  }
+  if (productionId !== currentProductionId) return;
+
+  castNames = {};
+  for (const m of members) {
+    if (m.user_id && m.display_name) castNames[m.user_id] ||= m.display_name;
+  }
+  if (activeTab === 'recordings') renderRecordingsPanel();
+
+  if (members.length === 0) {
+    listEl.innerHTML = '<div class="empty-note">No cast members yet</div>';
     return;
   }
 
   listEl.innerHTML = members.map(m => {
     const isJoined = !!m.user_id;
-    const roleClass = m.role === 'organizer' ? 'organizer' : 'actor';
+    const isDirector = m.role === 'organizer';
+    const name = m.display_name || (m.user_id === currentUser.id ? 'You' : isJoined ? 'Name not given' : 'Not joined yet');
     return `
-      <div class="cast-member-item" data-member-id="${m.id}">
+      <div class="cast-member-item" data-member-id="${escAttr(m.id)}">
         <div class="member-info">
-          <div class="member-name">${escHtml(m.display_name || m.user_id || 'Pending')}</div>
+          <div class="member-name">${escHtml(name)}</div>
           <div class="member-char">${escHtml(m.character_name || 'No character')}</div>
         </div>
-        <span class="member-role ${roleClass}">${escHtml(m.role || 'actor')}</span>
+        <span class="member-role ${isDirector ? 'organizer' : 'actor'}">${escHtml(m.role || 'actor')}</span>
         ${isJoined ? '<span class="member-joined">Joined</span>' : '<span class="member-pending">Pending</span>'}
-        <button class="btn btn-xs btn-danger" data-remove-member="${m.id}" title="Remove" style="margin-left:4px">&times;</button>
+        ${isDirector ? '' : `<button class="btn btn-xs btn-danger edit-only" data-remove-member="${escAttr(m.id)}" title="Remove" aria-label="Remove ${escAttr(name)}" style="margin-left:4px">&times;</button>`}
       </div>
     `;
   }).join('');
@@ -2798,40 +3731,52 @@ async function renderCastPanel() {
   listEl.querySelectorAll('[data-remove-member]').forEach(btn => {
     btn.addEventListener('click', async (e) => {
       e.stopPropagation();
-      const memberId = btn.dataset.removeMember;
       if (!confirm('Remove this cast member?')) return;
-      const { error } = await sb.from('cast_members').delete().eq('id', memberId);
-      if (error) { toast('Error: ' + error.message); return; }
-      toast('Member removed');
+      try {
+        // A delete the server does not allow removes no rows and reports no error.
+        const removed = unwrap(await sb.from('cast_members').delete()
+          .eq('id', btn.dataset.removeMember).select('id'));
+        if (removed.length === 0) throw new UserError("That person wasn't removed. Only the director can remove cast members.");
+        toast('Removed');
+      } catch (err) {
+        toast(explain(err, "Couldn't remove that person."));
+      }
       renderCastPanel();
     });
   });
 }
 
-async function addInvitation() {
-  const charName = document.getElementById('invite-char-name').value.trim().toUpperCase();
-  const displayName = document.getElementById('invite-display-name').value.trim();
+let pendingInvitationId = null; // kept across retries, so a lost reply cannot add two
 
-  if (!charName) {
+async function addInvitation() {
+  const button = document.getElementById('btn-invite-confirm');
+  const typed = document.getElementById('invite-char-name').value.trim();
+  if (!typed) {
     toast('Enter a character name');
     return;
   }
+  if (button.disabled) return;
+  // The part must be written exactly as in the script to match its lines.
+  const known = getCharacters().find(c => c.name.toUpperCase() === typed.toUpperCase());
 
-  const { error } = await sb.from('cast_members').insert({
-    production_id: currentProductionId,
-    character_name: charName,
-    display_name: displayName || null,
-    role: 'actor',
-    user_id: null,
-  });
-
-  if (error) { toast('Error: ' + error.message); return; }
-
-  document.getElementById('invite-char-name').value = '';
-  document.getElementById('invite-display-name').value = '';
-  closeModal('invitation-modal');
-  toast('Invitation added');
-  renderCastPanel();
+  button.disabled = true;
+  try {
+    unwrap(await sb.rpc('create_cast_invitation', {
+      p_id: pendingInvitationId,
+      p_production_id: currentProductionId,
+      p_character_name: known ? known.name : typed.toUpperCase(),
+      p_display_name: document.getElementById('invite-display-name').value.trim() || null,
+      p_contact_info: null,
+      p_role: 'actor',
+    }));
+    closeModal('invitation-modal');
+    toast('Invitation added');
+    renderCastPanel();
+  } catch (e) {
+    toast(explain(e, "Couldn't add the invitation."));
+  } finally {
+    button.disabled = false;
+  }
 }
 
 // ══════════════════════════════════════════════════════════
@@ -2843,107 +3788,105 @@ function renderScenePanel() {
   const listEl = document.getElementById('scene-list');
 
   if (scenes.length === 0) {
-    listEl.innerHTML = '<div style="color:var(--text-dim);padding:12px;text-align:center;font-size:12px">No scenes found</div>';
+    listEl.innerHTML = '<div class="empty-note">No scenes found</div>';
     return;
   }
 
   listEl.innerHTML = scenes.map(s => {
-    const isActive = activeSceneKey === s.key;
+    const isActive = activeSceneId === s.id;
     const charStr = s.characters.slice(0, 4).join(', ') + (s.characters.length > 4 ? '...' : '');
     return `
-      <div class="scene-item ${isActive ? 'active' : ''}" data-scene-key="${escAttr(s.key)}" data-start="${s.startIndex}">
+      <div class="scene-item ${isActive ? 'active' : ''}" role="button" tabindex="0" aria-pressed="${isActive}" data-scene-id="${escAttr(s.id)}" data-start="${s.startIndex}">
         <div class="scene-header">
           <span class="scene-act">${escHtml(s.act)}</span>
-          <span class="scene-name">${escHtml(s.scene || '(No scene)')}</span>
+          <span class="scene-name">${escHtml(shortSceneName(s))}</span>
         </div>
-        <div class="scene-meta">${s.lineCount} lines &middot; ${charStr || 'no characters'}</div>
+        <div class="scene-meta">${s.lineCount} lines &middot; ${escHtml(charStr) || 'no characters'}</div>
       </div>
     `;
   }).join('');
 
   listEl.querySelectorAll('.scene-item').forEach(el => {
     el.addEventListener('click', () => {
-      const startIdx = parseInt(el.dataset.start, 10);
-      activeSceneKey = el.dataset.sceneKey;
-
-      // Re-render scene panel to show active state
-      renderScenePanel();
+      activeSceneId = el.dataset.sceneId;
+      // Rebuilding the list here would lose the focus and the double-click.
+      listEl.querySelectorAll('.scene-item').forEach(x => {
+        x.classList.toggle('active', x === el);
+        x.setAttribute('aria-pressed', String(x === el));
+      });
     });
 
     el.addEventListener('dblclick', () => {
       const startIdx = parseInt(el.dataset.start, 10);
       // Switch to script view and scroll to the scene
       switchNav('script');
-      setTimeout(() => {
-        const lineEl = document.querySelector(`.script-line[data-index="${startIdx}"]`);
-        if (lineEl) lineEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
-      }, 100);
+      setTimeout(() => rowAt(startIdx)?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 100);
     });
   });
 }
 
 function renameScene() {
-  if (!activeSceneKey) {
+  const scene = scriptScenes.find(s => s.id === activeSceneId);
+  if (!scene) {
     toast('Select a scene in the Scenes tab first');
     return;
   }
+  if (!mayEdit()) return;
 
-  const scenes = getScenes();
-  const scene = scenes.find(s => s.key === activeSceneKey);
-  if (!scene) return;
-
-  document.getElementById('scene-rename-title').textContent = `Rename: ${scene.scene || '(unnamed)'}`;
-  document.getElementById('scene-rename-input').value = scene.scene;
+  document.getElementById('scene-rename-title').textContent = `Rename: ${shortSceneName(scene)}`;
+  document.getElementById('scene-rename-input').value = shortSceneName(scene);
   openModal('scene-rename-modal');
 }
 
 function confirmRenameScene() {
   const newName = document.getElementById('scene-rename-input').value.trim();
-  if (!activeSceneKey) return;
-
-  const [act, oldScene] = activeSceneKey.split('|');
+  const id = activeSceneId;
+  if (!newName) {
+    toast('Enter a scene name');
+    return;
+  }
+  if (!scriptScenes.some(s => s.id === id) || !mayEdit()) return;
   pushUndo();
 
-  let count = 0;
-  for (const line of scriptLines) {
-    if ((line.act || '') === act && (line.scene || '') === oldScene) {
-      line.scene = newName;
-      count++;
-    }
-  }
+  const scene = scriptScenes.find(s => s.id === id);
+  const lines = scriptLines.filter(l => l.sceneId === id);
+  if (scene.location === lines[0].scene) scene.location = newName; // it was only a copy of the name
+  scene.sceneName = scene.sceneName === shortSceneName(scene) ? newName : sceneLabel(scene.act, newName);
+  lines.forEach(line => { line.scene = newName; });
 
-  activeSceneKey = act + '|' + newName;
   closeModal('scene-rename-modal');
   markDirty();
   render();
-  renderScenePanel();
-  toast(`Renamed ${count} lines to "${newName}"`);
+  toast(`Renamed to "${newName}"`);
 }
 
 function splitScene() {
   if (selectedIndices.size !== 1) {
-    toast('Select exactly one line to split the scene at');
+    toast('In the Script tab, select the line where the new scene starts');
     return;
   }
+  if (!mayEdit()) return;
 
   const idx = [...selectedIndices][0];
-  const line = scriptLines[idx];
-  const newSceneName = prompt('New scene name for lines from this point:', 'SCENE ' + (idx + 1));
+  const { sceneId, act } = scriptLines[idx];
+  if (sceneId && scriptLines[idx - 1]?.sceneId !== sceneId) {
+    toast('That line already starts a scene. Select a later one.');
+    return;
+  }
+  const newSceneName = (prompt('New scene name for lines from this point:', 'SCENE ' + (getScenes().length + 1)) || '').trim();
   if (!newSceneName) return;
 
   pushUndo();
 
-  // Find the end of the current scene
-  const currentKey = (line.act || '') + '|' + (line.scene || '');
-  for (let i = idx; i < scriptLines.length; i++) {
-    const k = (scriptLines[i].act || '') + '|' + (scriptLines[i].scene || '');
-    if (k !== currentKey) break;
+  // From here to the end of the current scene
+  const id = newScene(act, newSceneName);
+  for (let i = idx; i < scriptLines.length && scriptLines[i].sceneId === sceneId; i++) {
     scriptLines[i].scene = newSceneName;
+    scriptLines[i].sceneId = id;
   }
 
   markDirty();
   render();
-  renderScenePanel();
   toast('Scene split');
 }
 
@@ -2951,32 +3894,32 @@ function mergeScenes() {
   const scenes = getScenes();
   if (scenes.length < 2) { toast('Need at least 2 scenes to merge'); return; }
 
-  if (!activeSceneKey) {
+  if (!activeSceneId) {
     toast('Select a scene first, then merge it with the next');
     return;
   }
 
-  const sceneIdx = scenes.findIndex(s => s.key === activeSceneKey);
+  const sceneIdx = scenes.findIndex(s => s.id === activeSceneId);
   if (sceneIdx < 0 || sceneIdx >= scenes.length - 1) {
     toast('Select a scene that has a following scene to merge with');
     return;
   }
+  if (!mayEdit()) return;
 
   const targetScene = scenes[sceneIdx];
   const nextScene = scenes[sceneIdx + 1];
 
-  if (!confirm(`Merge "${nextScene.scene}" into "${targetScene.scene}"?`)) return;
+  if (!confirm(`Merge "${shortSceneName(nextScene)}" into "${shortSceneName(targetScene)}"?`)) return;
 
   pushUndo();
 
-  for (let i = nextScene.startIndex; i < nextScene.endIndex; i++) {
-    scriptLines[i].act = targetScene.act;
-    scriptLines[i].scene = targetScene.scene;
+  const { act, scene } = scriptLines[targetScene.startIndex];
+  for (let i = targetScene.endIndex; i < nextScene.endIndex; i++) {
+    Object.assign(scriptLines[i], { act, scene, sceneId: targetScene.id });
   }
 
   markDirty();
   render();
-  renderScenePanel();
   toast('Scenes merged');
 }
 
@@ -2985,6 +3928,7 @@ function setActSceneOnSelected() {
     toast('Select lines first');
     return;
   }
+  if (!mayEdit()) return;
 
   // Pre-fill from first selected line
   const first = scriptLines[[...selectedIndices][0]];
@@ -2998,16 +3942,12 @@ function confirmSetActScene() {
   const scene = document.getElementById('set-scene-input').value.trim();
 
   pushUndo();
-
-  for (const idx of selectedIndices) {
-    if (act) scriptLines[idx].act = act;
-    if (scene) scriptLines[idx].scene = scene;
-  }
+  const count = retagLines(selectedIndices, act || null, scene || null);
 
   closeModal('set-act-scene-modal');
   markDirty();
   render();
-  toast(`Updated ${selectedIndices.size} lines`);
+  toast(`Updated ${count} lines`);
 }
 
 // ══════════════════════════════════════════════════════════
@@ -3015,11 +3955,11 @@ function confirmSetActScene() {
 // ══════════════════════════════════════════════════════════
 
 function startInlineEdit(idx) {
-  if (inlineEditingIndex >= 0) cancelInlineEdit();
-  inlineEditingIndex = idx;
-
+  if (!mayEdit()) return;
+  if (inlineEditingIndex >= 0) commitInlineEdit();
   const textEl = document.querySelector(`.line-text[data-line-index="${idx}"]`);
   if (!textEl) return;
+  inlineEditingIndex = idx;
 
   const line = scriptLines[idx];
   textEl.setAttribute('contenteditable', 'true');
@@ -3044,12 +3984,13 @@ function startInlineEdit(idx) {
       cancelInlineEdit();
       cleanup();
     }
+    e.stopPropagation(); // these keys belong to the text, not to the script
   }
 
   function onBlur() {
     // Small timeout to allow click events to fire first
     setTimeout(() => {
-      if (inlineEditingIndex === idx) {
+      if (inlineEditingIndex === idx && textEl.isConnected) {
         finishInlineEdit(idx, textEl.textContent);
         cleanup();
       }
@@ -3077,6 +4018,14 @@ function finishInlineEdit(idx, newText) {
   render();
 }
 
+/// Keeps text that is still being typed when something else needs the script.
+function commitInlineEdit() {
+  if (inlineEditingIndex < 0) return;
+  const textEl = document.querySelector('.line-text-editable');
+  if (textEl) finishInlineEdit(inlineEditingIndex, textEl.textContent);
+  else inlineEditingIndex = -1;
+}
+
 function cancelInlineEdit() {
   inlineEditingIndex = -1;
   render();
@@ -3091,11 +4040,11 @@ function showContextMenu(x, y, idx) {
   if (!selectedIndices.has(idx)) {
     selectedIndices.clear();
     selectedIndices.add(idx);
-    render();
+    setFocusRow(idx);
+    showSelection();
   }
 
   const menu = document.getElementById('context-menu');
-  const line = scriptLines[idx];
   const selCount = selectedIndices.size;
 
   menu.innerHTML = `
@@ -3163,22 +4112,24 @@ function toggleSelect(e, idx) {
     if (selectedIndices.has(idx) && selectedIndices.size === 1) selectedIndices.clear();
     else { selectedIndices.clear(); selectedIndices.add(idx); }
   }
-  render();
+  setFocusRow(idx);
+  showSelection();
 }
 
 function selectAll() {
   for (let i = 0; i < scriptLines.length; i++) {
-    if (!filterChar || scriptLines[i].character === filterChar) selectedIndices.add(i);
+    if (!filterChar || speakersOf(scriptLines[i]).includes(filterChar)) selectedIndices.add(i);
   }
-  render();
+  showSelection();
 }
 
-function clearSelection() { selectedIndices.clear(); render(); }
+function clearSelection() { selectedIndices.clear(); showSelection(); }
 
 function deleteSelected() {
-  if (selectedIndices.size === 0) return;
+  if (selectedIndices.size === 0 || !mayEdit()) return;
   if (!confirm(`Delete ${selectedIndices.size} line(s)?`)) return;
   pushUndo();
+  focusIndex = Math.min(...selectedIndices);
   scriptLines = scriptLines.filter((_, i) => !selectedIndices.has(i));
   selectedIndices.clear();
   markDirty();
@@ -3187,6 +4138,7 @@ function deleteSelected() {
 }
 
 function deleteLine(idx) {
+  if (!mayEdit()) return;
   pushUndo();
   scriptLines.splice(idx, 1);
   selectedIndices.clear();
@@ -3194,36 +4146,36 @@ function deleteLine(idx) {
   render();
 }
 
+function moveLine(from, to) {
+  if (from === to || to < 0 || to >= scriptLines.length || !mayEdit()) return;
+  pushUndo();
+  const [moved] = scriptLines.splice(from, 1);
+  scriptLines.splice(to, 0, moved);
+  joinSurroundingScene(to);
+  selectedIndices.clear();
+  selectedIndices.add(to);
+  focusIndex = to;
+  markDirty();
+  render();
+  scrollToLine(to);
+}
+
 function moveUp() {
   if (selectedIndices.size !== 1) return;
   const idx = [...selectedIndices][0];
-  if (idx === 0) return;
-  pushUndo();
-  [scriptLines[idx - 1], scriptLines[idx]] = [scriptLines[idx], scriptLines[idx - 1]];
-  selectedIndices.clear();
-  selectedIndices.add(idx - 1);
-  markDirty();
-  render();
-  scrollToLine(idx - 1);
+  moveLine(idx, idx - 1);
 }
 
 function moveDown() {
   if (selectedIndices.size !== 1) return;
   const idx = [...selectedIndices][0];
-  if (idx >= scriptLines.length - 1) return;
-  pushUndo();
-  [scriptLines[idx], scriptLines[idx + 1]] = [scriptLines[idx + 1], scriptLines[idx]];
-  selectedIndices.clear();
-  selectedIndices.add(idx + 1);
-  markDirty();
-  render();
-  scrollToLine(idx + 1);
+  moveLine(idx, idx + 1);
 }
 
 function mergeSelected() {
   if (selectedIndices.size !== 1) return;
   const idx = [...selectedIndices][0];
-  if (idx >= scriptLines.length - 1) return;
+  if (idx >= scriptLines.length - 1 || !mayEdit()) return;
   pushUndo();
   scriptLines[idx].text += ' ' + scriptLines[idx + 1].text;
   scriptLines.splice(idx + 1, 1);
@@ -3233,7 +4185,7 @@ function mergeSelected() {
 }
 
 function splitLine() {
-  if (selectedIndices.size !== 1) return;
+  if (selectedIndices.size !== 1 || !mayEdit()) return;
   const idx = [...selectedIndices][0];
   const line = scriptLines[idx];
   const text = prompt('Enter text for the NEW line (split from current):', '');
@@ -3259,28 +4211,28 @@ function addLine() {
 }
 
 function addLineAt(idx) {
+  if (!mayEdit()) return;
   pushUndo();
-  const prev = scriptLines[idx - 1] || {};
   scriptLines.splice(idx, 0, {
     id: crypto.randomUUID(),
-    act: prev.act || 'ACT I',
-    scene: prev.scene || '',
+    ...placeAt(idx),
     lineNumber: 0,
     character: '',
     text: '',
     lineType: 'dialogue',
     stageDirection: '',
+    multiCharacters: [],
   });
   selectedIndices.clear();
   selectedIndices.add(idx);
+  focusIndex = idx;
   markDirty();
   render();
   openEditModal(idx);
 }
 
 function scrollToLine(idx) {
-  const el = document.querySelector(`.script-line[data-index="${idx}"]`);
-  if (el) el.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  rowAt(idx)?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 }
 
 // ══════════════════════════════════════════════════════════
@@ -3288,6 +4240,7 @@ function scrollToLine(idx) {
 // ══════════════════════════════════════════════════════════
 
 function openEditModal(idx) {
+  if (!mayEdit()) return;
   editingIndex = idx;
   const line = scriptLines[idx];
   document.getElementById('edit-type').value = line.lineType;
@@ -3309,20 +4262,21 @@ function updateEditModalFields() {
 }
 
 function saveEdit() {
-  if (editingIndex < 0) return;
+  if (editingIndex < 0 || !mayEdit()) return;
   pushUndo();
   const line = scriptLines[editingIndex];
   line.lineType = document.getElementById('edit-type').value;
-  line.character = document.getElementById('edit-char').value.trim();
+  setSpeaker(line, document.getElementById('edit-char').value.trim(), new Set(getCharacters().map(c => c.name)));
   line.stageDirection = document.getElementById('edit-direction').value.trim();
   line.text = document.getElementById('edit-text').value.trim();
-  line.act = document.getElementById('edit-act').value.trim();
-  line.scene = document.getElementById('edit-scene').value.trim();
+  retagLines([editingIndex],
+    document.getElementById('edit-act').value.trim(),
+    document.getElementById('edit-scene').value.trim());
   closeModal('edit-modal');
   editingIndex = -1;
   markDirty();
   render();
-  toast('Saved');
+  toast('Line updated');
 }
 
 function closeEditModal() {
@@ -3337,6 +4291,7 @@ function closeEditModal() {
 function filterByChar(name) {
   filterChar = filterChar === name ? null : name;
   selectedIndices.clear();
+  if (isNarrow()) setSidebar(false); // it covers the script on a phone
   render();
 
   if (filterChar) {
@@ -3350,41 +4305,45 @@ function filterLines() {
   render();
 }
 
-function renameCharacter() {
-  const chars = getCharacters();
-  const old = prompt('Character to rename:', filterChar || chars[0]?.name || '');
-  if (!old) return;
-  const newName = prompt(`Rename "${old}" to:`);
-  if (!newName) return;
-  pushUndo();
-  let count = 0;
-  for (const line of scriptLines) {
-    if (line.character === old) { line.character = newName.toUpperCase(); count++; }
+/// Renames one character to another name on every line, or says why not.
+function giveAllLines(from, into) {
+  if (!getCharacters().some(c => c.name === from)) {
+    toast(`No lines for "${from}". Type the name exactly as it appears in the list.`);
+    return 0;
   }
-  if (filterChar === old) filterChar = newName.toUpperCase();
+  pushUndo();
+  const count = scriptLines.filter(line => replaceSpeaker(line, from, into)).length;
+  if (filterChar === from) filterChar = into;
   markDirty();
   render();
-  toast(`Renamed ${count} lines`);
+  return count;
+}
+
+function renameCharacter() {
+  if (!mayEdit()) return;
+  const chars = getCharacters();
+  const old = prompt('Character to rename:', filterChar || chars[0]?.name || '')?.trim();
+  if (!old) return;
+  const newName = prompt(`Rename "${old}" to:`)?.trim();
+  if (!newName) return;
+  const count = giveAllLines(old, newName.toUpperCase());
+  if (count) toast(`Renamed ${count} lines`);
 }
 
 function mergeCharacters() {
-  const from = prompt('Character to merge FROM (will be removed):', '');
+  if (!mayEdit()) return;
+  const from = prompt('Character to merge FROM (will be removed):', '')?.trim();
   if (!from) return;
-  const into = prompt(`Merge "${from}" INTO (keep this name):`, filterChar || '');
-  if (!into) return;
-  pushUndo();
-  let count = 0;
-  for (const line of scriptLines) {
-    if (line.character === from) { line.character = into; count++; }
-  }
-  markDirty();
-  render();
-  toast(`Merged ${count} lines from ${from} into ${into}`);
+  const into = prompt(`Merge "${from}" INTO (keep this name):`, filterChar || '')?.trim();
+  if (!into || into === from) return;
+  const count = giveAllLines(from, into);
+  if (count) toast(`Merged ${count} lines from ${from} into ${into}`);
 }
 
 let reassignMode = null;
 
 function reassignCharacter() {
+  if (!mayEdit()) return;
   if (selectedIndices.size === 0 && !filterChar) {
     toast('Select lines or filter by character first');
     return;
@@ -3428,14 +4387,15 @@ function doReassign() {
   pushUndo();
   let count = 0;
   if (reassignMode === 'selected') {
+    const known = new Set(getCharacters().map(c => c.name));
     for (const idx of selectedIndices) {
-      scriptLines[idx].character = newName;
+      setSpeaker(scriptLines[idx], newName, known);
       count++;
     }
   } else {
     const oldChar = filterChar;
     for (const line of scriptLines) {
-      if (line.character === oldChar) { line.character = newName; count++; }
+      if (replaceSpeaker(line, oldChar, newName)) count++;
     }
     filterChar = newName || null;
   }
@@ -3454,10 +4414,11 @@ function doReassign() {
 function handleFile(file) {
   const reader = new FileReader();
   reader.onload = (e) => {
-    parseScript(e.target.result, file.name);
+    if (!parseScript(e.target.result, file.name)) return;
     showEditor();
     toast(`Imported ${scriptLines.length} lines`);
   };
+  reader.onerror = () => toast("Couldn't read that file.");
   reader.readAsText(file);
 }
 
@@ -3553,7 +4514,7 @@ ELIZABETH. I had not thought you the dancing sort, Mr. Darcy.
 
 MR. DARCY. I am not, as a rule. But I find myself making exceptions.
 `;
-  parseScript(sample, 'Pride and Prejudice Sample.txt');
+  if (!parseScript(sample, 'Pride and Prejudice Sample.txt')) return;
   showEditor();
   toast('Loaded sample');
 }
@@ -3562,12 +4523,30 @@ MR. DARCY. I am not, as a rule. But I find myself making exceptions.
 // MODAL HELPERS
 // ══════════════════════════════════════════════════════════
 
+let focusBeforeModal = null;
+
 function openModal(id) {
-  document.getElementById(id).classList.add('open');
+  const modal = document.getElementById(id);
+  if (!document.querySelector('.modal-overlay.open')) focusBeforeModal = document.activeElement;
+  modal.classList.add('open');
+  modal.querySelector('input, select, textarea, button')?.focus();
 }
 
 function closeModal(id) {
   document.getElementById(id).classList.remove('open');
+  if (focusBeforeModal?.isConnected) focusBeforeModal.focus();
+  focusBeforeModal = null;
+}
+
+/// Keeps Tab inside an open dialog.
+function keepFocusInModal(e, modal) {
+  const items = [...modal.querySelectorAll('input, select, textarea, button')]
+    .filter(el => !el.disabled && el.offsetParent !== null);
+  if (items.length === 0) return;
+  const edge = e.shiftKey ? items[0] : items[items.length - 1];
+  if (document.activeElement !== edge && modal.contains(document.activeElement)) return;
+  e.preventDefault();
+  (e.shiftKey ? items[items.length - 1] : items[0]).focus();
 }
 
 // ══════════════════════════════════════════════════════════
@@ -3575,7 +4554,7 @@ function closeModal(id) {
 // ══════════════════════════════════════════════════════════
 
 let recordingsFilterChar = '';
-let selectedRecordingLineId = null;
+let selectedRecordingKey = null;
 
 function renderRecordingsPanel() {
   const listPane = document.getElementById('recordings-list-pane');
@@ -3586,36 +4565,27 @@ function renderRecordingsPanel() {
 
   // Populate character filter dropdown
   const chars = getCharacters();
-  const prevFilter = recordingsFilterChar;
   filterSelect.innerHTML = '<option value="">All Characters</option>' +
-    chars.map(c => `<option value="${escAttr(c.name)}" ${c.name === prevFilter ? 'selected' : ''}>${escHtml(c.name)}</option>`).join('');
+    chars.map(c => `<option value="${escAttr(c.name)}" ${c.name === recordingsFilterChar ? 'selected' : ''}>${escHtml(c.name)}</option>`).join('');
 
-  // Build recording entries — match by ID first, then by character+text if IDs don't match
-  // (cloud save regenerates line IDs, breaking the link to recordings)
+  const positions = new Map(scriptLines.map((l, i) => [l.id, i]));
   const entries = [];
-  for (const [lineId, rec] of Object.entries(recordingsByLineId)) {
-    let line = scriptLines.find(l => l.id === lineId);
-    // Fallback: match by character name from URL + fuzzy text match
-    if (!line && rec.character) {
-      line = scriptLines.find(l => l.character === rec.character && !entries.some(e => e.lineIndex === scriptLines.indexOf(l)));
-    }
-    const charName = line?.character || rec.character || 'Unknown';
-    const lineText = line?.text || '';
-    const lineIndex = line ? scriptLines.indexOf(line) : -1;
-    const lineNum = lineIndex >= 0 ? lineIndex + 1 : '?';
-    if (recordingsFilterChar && charName !== recordingsFilterChar) continue;
-    entries.push({ lineId, charName, lineText, lineIndex, lineNum, duration_ms: rec.duration_ms || 0 });
+  for (const rec of recordings) {
+    const lineIndex = positions.get(rec.lineId) ?? -1;
+    const line = scriptLines[lineIndex];
+    if (recordingsFilterChar && !(line && speakersOf(line).includes(recordingsFilterChar))) continue;
+    entries.push({ rec, line, lineIndex });
   }
 
   // Sort by line order in script
   entries.sort((a, b) => {
-    if (a.lineIndex < 0) return 1;
+    if (a.lineIndex < 0) return b.lineIndex < 0 ? 0 : 1;
     if (b.lineIndex < 0) return -1;
     return a.lineIndex - b.lineIndex;
   });
 
   // Summary
-  const totalMs = entries.reduce((sum, e) => sum + e.duration_ms, 0);
+  const totalMs = entries.reduce((sum, e) => sum + (e.rec.durationMs || 0), 0);
   const totalFormatted = formatDurationMs(totalMs);
   titleEl.textContent = `${entries.length} Recording${entries.length !== 1 ? 's' : ''}`;
   statsEl.textContent = totalFormatted ? `Total: ${totalFormatted}` : '';
@@ -3632,18 +4602,20 @@ function renderRecordingsPanel() {
     return;
   }
 
-  listPane.innerHTML = entries.map(e => {
-    const color = charColor(e.charName);
-    const isPlaying = playingLineId === e.lineId;
-    const isSelected = selectedRecordingLineId === e.lineId;
+  listPane.innerHTML = entries.map(({ rec, line, lineIndex }) => {
+    const isPlaying = playingKey === rec.key;
+    const isSelected = selectedRecordingKey === rec.key;
+    const isMine = rec.userId === currentUser.id;
+    const key = escAttr(rec.key);
     return `
-      <div class="fp-rec-item ${isPlaying ? 'is-playing' : ''} ${isSelected ? 'is-selected' : ''}" data-line-id="${escAttr(e.lineId)}" data-line-index="${e.lineIndex}">
-        <div class="fp-rec-line-num">${e.lineNum}</div>
-        <div class="fp-rec-char" style="color:${color}">${escHtml(e.charName)}</div>
-        <div class="fp-rec-text">${escHtml(e.lineText || '(no matching line)')}</div>
-        <div class="fp-rec-duration">${formatDurationMs(e.duration_ms)}</div>
-        <button class="fp-rec-play-btn ${isPlaying ? 'is-playing' : ''}" data-rec-play="${escAttr(e.lineId)}" title="${isPlaying ? 'Stop' : 'Play'}">${isPlaying ? '&#9632;' : '&#9654;'}</button>
-        <button class="fp-rec-delete-btn" data-rec-delete="${escAttr(e.lineId)}" data-char-name="${escAttr(e.charName)}" title="Delete recording">&times;</button>
+      <div class="fp-rec-item ${isPlaying ? 'is-playing' : ''} ${isSelected ? 'is-selected' : ''}" role="button" tabindex="0" data-key="${key}" data-line-index="${lineIndex}">
+        <div class="fp-rec-line-num">${lineIndex >= 0 ? lineIndex + 1 : '?'}</div>
+        <div class="fp-rec-char" style="color:${charColor(line?.character)}">${escHtml(line?.character || 'Unknown')}
+          <div class="fp-rec-by">${escHtml(isMine ? 'You' : castNames[rec.userId] || 'Cast member')}</div></div>
+        <div class="fp-rec-text">${escHtml(line?.text || '(no matching line)')}</div>
+        <div class="fp-rec-duration">${formatDurationMs(rec.durationMs)}</div>
+        <button class="fp-rec-play-btn ${isPlaying ? 'is-playing' : ''}" data-rec-play="${key}" title="${isPlaying ? 'Stop' : 'Play'}">${isPlaying ? '&#9632;' : '&#9654;'}</button>
+        ${isMine ? `<button class="fp-rec-delete-btn" data-rec-delete="${key}" title="Delete recording" aria-label="Delete your recording">&times;</button>` : '<span class="fp-rec-delete-space"></span>'}
         ${isPlaying ? '<div class="fp-rec-progress-bar" style="width:0%"></div>' : ''}
       </div>
     `;
@@ -3654,8 +4626,8 @@ function renderRecordingsPanel() {
     // Click row to show context
     el.addEventListener('click', (e) => {
       if (e.target.closest('[data-rec-play]') || e.target.closest('[data-rec-delete]')) return;
-      selectedRecordingLineId = el.dataset.lineId;
-      renderRecordingsContext(el.dataset.lineId);
+      selectedRecordingKey = el.dataset.key;
+      renderRecordingsContext(el.dataset.key);
       // Update selected state
       listPane.querySelectorAll('.fp-rec-item').forEach(x => x.classList.remove('is-selected'));
       el.classList.add('is-selected');
@@ -3677,37 +4649,33 @@ function renderRecordingsPanel() {
   listPane.querySelectorAll('[data-rec-play]').forEach(btn => {
     btn.addEventListener('click', (e) => {
       e.stopPropagation();
-      const lineId = btn.dataset.recPlay;
-      playRecording(lineId);
       // Show context for playing line
-      selectedRecordingLineId = playingLineId;
-      if (playingLineId) {
-        renderRecordingsContext(playingLineId);
+      if (playingKey !== btn.dataset.recPlay) {
+        selectedRecordingKey = btn.dataset.recPlay;
         contextPane.classList.add('mobile-visible');
       }
-      if (activeTab === 'recordings') renderRecordingsPanel();
+      playRecording(btn.dataset.recPlay);
     });
   });
 
   listPane.querySelectorAll('[data-rec-delete]').forEach(btn => {
     btn.addEventListener('click', (e) => {
       e.stopPropagation();
-      const lineId = btn.dataset.recDelete;
-      const charName = btn.dataset.charName;
-      deleteRecording(lineId, charName);
+      deleteRecording(btn.dataset.recDelete);
     });
   });
 
   // Re-render context if one is selected
-  if (selectedRecordingLineId && recordingsByLineId[selectedRecordingLineId]) {
-    renderRecordingsContext(selectedRecordingLineId);
+  if (recordings.some(r => r.key === selectedRecordingKey)) {
+    renderRecordingsContext(selectedRecordingKey);
   } else {
     contextPane.innerHTML = '<div class="context-placeholder">Select a recording to see script context</div>';
   }
 }
 
-function renderRecordingsContext(lineId) {
+function renderRecordingsContext(key) {
   const contextPane = document.getElementById('recordings-context-pane');
+  const lineId = recordings.find(r => r.key === key)?.lineId;
   const lineIndex = scriptLines.findIndex(l => l.id === lineId);
 
   if (lineIndex < 0) {
@@ -3749,47 +4717,54 @@ function renderRecordingsContext(lineId) {
   contextPane.innerHTML = html;
 }
 
-async function deleteRecording(lineId, charName) {
-  if (!confirm(`Delete recording for this line?`)) return;
+/// Only your own takes: a director cannot delete someone else's work here.
+async function deleteRecording(key) {
+  const rec = recordings.find(r => r.key === key);
+  if (!rec || rec.userId !== currentUser.id) return;
+  if (!confirm('Delete your recording of this line?')) return;
 
+  const productionId = currentProductionId;
   try {
-    // Delete from recordings table
-    const { error: dbError } = await sb
-      .from('recordings')
-      .delete()
-      .eq('line_id', lineId)
-      .eq('production_id', currentProductionId);
-
-    if (dbError) {
-      console.error('Failed to delete recording row:', dbError);
-      toast('Failed to delete recording');
+    const result = unwrap(await sb.rpc('delete_recording_metadata', {
+      p_production_id: productionId,
+      p_line_id: rec.rowLineId,
+      p_user_id: rec.userId,
+      p_audio_url: rec.audioUrl,
+      p_object_name: objectNameFromUrl(rec.audioUrl),
+    }));
+    if (!result?.deleted) {
+      // Recorded again on another device since this page loaded.
+      await refreshRecordings(productionId);
+      render();
+      toast('This recording has changed since you opened the page. Check it, then try again.');
       return;
     }
-
-    // Delete from storage bucket
-    const storagePath = `${currentProductionId}/${charName}/${lineId}.m4a`;
-    const { error: storageError } = await sb.storage
-      .from('recordings')
-      .remove([storagePath]);
-
-    if (storageError) {
-      console.warn('Storage delete failed (file may not exist):', storageError);
-    }
-
-    // Remove from local state
-    delete recordingsByLineId[lineId];
-
-    // Stop playback if this was playing
-    if (playingLineId === lineId) {
-      stopPlayback();
-    }
-
-    toast('Recording deleted');
-    renderRecordingsPanel();
-    render(); // Re-render script to remove play button from that line
   } catch (e) {
-    console.error('Delete recording error:', e);
-    toast('Failed to delete recording');
+    toast(explain(e, "Couldn't delete the recording."));
+    return;
+  }
+
+  if (playingKey === key) stopPlayback();
+  setRecordings(recordings.filter(r => r.key !== key));
+  render();
+  toast('Recording deleted');
+  await removeQueuedFiles();
+}
+
+/// Removes the audio files of deleted recordings. The server keeps a list of
+/// them, so whatever fails here is tried again by the next delete or by the app.
+async function removeQueuedFiles() {
+  try {
+    const queued = unwrap(await sb.rpc('claim_recording_cleanup', {
+      p_production_id: currentProductionId,
+      p_requested_by: currentUser.id,
+    })) || [];
+    for (const { id, object_name } of queued) {
+      unwrap(await sb.storage.from('recordings').remove([object_name]));
+      unwrap(await sb.rpc('complete_recording_cleanup', { p_cleanup_id: id }));
+    }
+  } catch (e) {
+    console.warn('Recording files will be removed later:', e);
   }
 }
 
@@ -3797,9 +4772,10 @@ async function deleteRecording(lineId, charName) {
 // TOP NAVIGATION
 // ══════════════════════════════════════════════════════════
 
-let sidebarCollapsed = false;
+const isNarrow = () => window.matchMedia('(max-width: 768px)').matches;
 
 function switchNav(viewName) {
+  commitInlineEdit();
   activeTab = viewName;
 
   // Update nav pills
@@ -3828,12 +4804,15 @@ function switchTab(tabName) {
   switchNav(tabName);
 }
 
-function toggleSidebar() {
-  sidebarCollapsed = !sidebarCollapsed;
-  const sidebar = document.getElementById('editor-sidebar');
+function setSidebar(open) {
+  document.getElementById('editor-sidebar').classList.toggle('collapsed', !open);
   const btn = document.getElementById('btn-toggle-sidebar');
-  sidebar.classList.toggle('collapsed', sidebarCollapsed);
-  btn.textContent = sidebarCollapsed ? 'Show Characters' : 'Characters';
+  btn.textContent = open ? 'Characters' : 'Show Characters';
+  btn.setAttribute('aria-expanded', String(open));
+}
+
+function toggleSidebar() {
+  setSidebar(document.getElementById('editor-sidebar').classList.contains('collapsed'));
 }
 
 // ══════════════════════════════════════════════════════════
@@ -3844,7 +4823,14 @@ document.addEventListener('keydown', (e) => {
   // If in inline editing, skip global shortcuts
   if (inlineEditingIndex >= 0) return;
 
+  const modal = document.querySelector('.modal-overlay.open');
+  if (modal && e.key === 'Tab') { keepFocusInModal(e, modal); return; }
+
   // Modal shortcuts
+  if (modal?.id === 'choice-modal') {
+    if (e.key === 'Escape') choose.cancel?.();
+    return;
+  }
   if (document.getElementById('edit-modal').classList.contains('open')) {
     if (e.key === 'Escape') closeEditModal();
     if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) saveEdit();
@@ -3873,16 +4859,28 @@ document.addEventListener('keydown', (e) => {
 
   // Close context menu on Escape
   if (e.key === 'Escape') {
+    closeTopbarMenus();
     hideContextMenu();
     clearSelection();
     return;
   }
 
   // Skip if focused on input/textarea
-  if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.isContentEditable) return;
+  if (['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target.tagName) || e.target.isContentEditable) return;
+
+  // Enter and Space press whatever button has the focus
+  if (e.key === 'Enter' || e.key === ' ') {
+    if (e.target.closest('button, a')) return;
+    const custom = e.target.closest('[role="button"]');
+    if (custom) {
+      e.preventDefault();
+      custom.click();
+      return;
+    }
+  }
 
   // Editor must be visible
-  if (document.getElementById('editor-screen').style.display === 'none') return;
+  if (document.getElementById('editor-screen').style.display !== 'flex') return;
 
   // Cmd/Ctrl + S: save
   if (e.key === 's' && (e.metaKey || e.ctrlKey)) {
@@ -3891,6 +4889,23 @@ document.addEventListener('keydown', (e) => {
     return;
   }
 
+  // Cmd/Ctrl + Z: undo
+  if (e.key.toLowerCase() === 'z' && (e.metaKey || e.ctrlKey) && !e.shiftKey) {
+    e.preventDefault();
+    undo();
+    return;
+  }
+
+  // Cmd/Ctrl + Shift + Z: redo
+  if (e.key.toLowerCase() === 'z' && (e.metaKey || e.ctrlKey) && e.shiftKey) {
+    e.preventDefault();
+    redo();
+    return;
+  }
+
+  // The rest acts on script lines, so they must be in view
+  if (activeTab !== 'script') return;
+
   // Cmd/Ctrl + A: select all
   if (e.key === 'a' && (e.metaKey || e.ctrlKey)) {
     e.preventDefault();
@@ -3898,36 +4913,10 @@ document.addEventListener('keydown', (e) => {
     return;
   }
 
-  // Cmd/Ctrl + Z: undo
-  if (e.key === 'z' && (e.metaKey || e.ctrlKey) && !e.shiftKey) {
-    e.preventDefault();
-    undo();
-    return;
-  }
-
-  // Cmd/Ctrl + Shift + Z: redo
-  if (e.key === 'z' && (e.metaKey || e.ctrlKey) && e.shiftKey) {
-    e.preventDefault();
-    redo();
-    return;
-  }
-
   // Delete/Backspace
   if (e.key === 'Delete' || e.key === 'Backspace') {
     e.preventDefault();
     deleteSelected();
-    return;
-  }
-
-  // Arrow keys for navigation
-  if (e.key === 'ArrowDown') {
-    e.preventDefault();
-    navigateSelection(1, e.shiftKey);
-    return;
-  }
-  if (e.key === 'ArrowUp') {
-    e.preventDefault();
-    navigateSelection(-1, e.shiftKey);
     return;
   }
 
@@ -3943,23 +4932,32 @@ document.addEventListener('keydown', (e) => {
     return;
   }
 
-  // Enter: edit selected or inline edit
-  if (e.key === 'Enter' && selectedIndices.size === 1) {
+  // Arrow keys for navigation
+  if (e.key === 'ArrowDown') {
     e.preventDefault();
-    const idx = [...selectedIndices][0];
-    startInlineEdit(idx);
+    navigateSelection(1, e.shiftKey);
+    return;
+  }
+  if (e.key === 'ArrowUp') {
+    e.preventDefault();
+    navigateSelection(-1, e.shiftKey);
     return;
   }
 
-  // Tab: move to next line
-  if (e.key === 'Tab' && !e.shiftKey) {
+  // Space: select the line that has the focus
+  if (e.key === ' ' && e.target.classList.contains('script-line')) {
     e.preventDefault();
-    navigateSelection(1, false);
+    toggleSelect(e, Number(e.target.dataset.index));
     return;
   }
-  if (e.key === 'Tab' && e.shiftKey) {
+
+  // Enter: edit selected or inline edit
+  if (e.key === 'Enter') {
+    const row = e.target.closest('.script-line');
+    const idx = selectedIndices.size === 1 ? [...selectedIndices][0] : row ? Number(row.dataset.index) : -1;
+    if (idx < 0) return;
     e.preventDefault();
-    navigateSelection(-1, false);
+    startInlineEdit(idx);
     return;
   }
 
@@ -3972,15 +4970,17 @@ document.addEventListener('keydown', (e) => {
 });
 
 function navigateSelection(direction, extend) {
-  let current = selectedIndices.size > 0 ? (direction > 0 ? Math.max(...selectedIndices) : Math.min(...selectedIndices)) : -1;
-  let next = current + direction;
+  let next = selectedIndices.size > 0
+    ? (direction > 0 ? Math.max(...selectedIndices) : Math.min(...selectedIndices)) + direction
+    : focusIndex;
   if (next < 0) next = 0;
   if (next >= scriptLines.length) next = scriptLines.length - 1;
   if (next < 0) return;
 
   if (!extend) selectedIndices.clear();
   selectedIndices.add(next);
-  render();
+  showSelection();
+  rowAt(next).focus({ preventScroll: true });
   scrollToLine(next);
 }
 
@@ -3989,11 +4989,12 @@ document.addEventListener('click', (e) => {
   if (!e.target.closest('.context-menu')) {
     hideContextMenu();
   }
+  if (!e.target.closest('.topbar-more')) closeTopbarMenus();
 });
 
 // Warn on unsaved changes
 window.addEventListener('beforeunload', (e) => {
-  if (isDirty) { e.preventDefault(); e.returnValue = ''; }
+  if (isDirty || inlineEditingIndex >= 0) { e.preventDefault(); e.returnValue = ''; }
 });
 
 // ══════════════════════════════════════════════════════════
@@ -4007,7 +5008,6 @@ function copyJoinCode() {
 
 function copyShareLink() {
   if (!currentJoinCode) return;
-  const chars = getCharacters();
   const link = `castcircle://join?code=${currentJoinCode}`;
   navigator.clipboard.writeText(link).then(() => toast('Link copied'));
 }
@@ -4023,6 +5023,32 @@ function wireEvents() {
     doAuth();
   });
   document.getElementById('auth-toggle-link').addEventListener('click', toggleAuthMode);
+  document.getElementById('btn-forgot-password').addEventListener('click', forgotPassword);
+  document.getElementById('btn-resend-confirm').addEventListener('click', resendConfirmation);
+  document.getElementById('btn-confirm-back').addEventListener('click', hideCheckEmail);
+  document.querySelectorAll('[data-toggle-password]').forEach(button => {
+    button.addEventListener('click', () => togglePassword(button));
+  });
+
+  // Set a new password
+  document.getElementById('reset-form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    saveNewPassword();
+  });
+  document.getElementById('reset-request-form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    sendNewResetLink();
+  });
+  document.getElementById('btn-reset-back').addEventListener('click', leaveResetScreen);
+  document.getElementById('btn-reset-continue').addEventListener('click', leaveResetScreen);
+
+  // "More" menus on a phone
+  document.querySelectorAll('.topbar-more').forEach(button => {
+    button.addEventListener('click', () => {
+      const open = button.nextElementSibling.classList.toggle('open');
+      button.setAttribute('aria-expanded', String(open));
+    });
+  });
 
   // Production screen
   document.getElementById('btn-create-production').addEventListener('click', createProduction);
@@ -4041,15 +5067,19 @@ function wireEvents() {
   document.getElementById('btn-join-no-char').addEventListener('click', joinWithoutCharacter);
 
   // Import screen
-  document.getElementById('btn-switch-production-import').addEventListener('click', showProductionScreen);
+  document.getElementById('btn-switch-production-import').addEventListener('click', switchProduction);
   document.getElementById('btn-signout-import').addEventListener('click', doSignOut);
+  document.getElementById('btn-back-to-script').addEventListener('click', showEditor);
   document.getElementById('btn-load-cloud').addEventListener('click', loadFromCloud);
   document.getElementById('btn-load-sample').addEventListener('click', loadSample);
 
   const dropZone = document.getElementById('drop-zone');
   const fileInput = document.getElementById('file-input');
   dropZone.addEventListener('click', () => fileInput.click());
-  fileInput.addEventListener('change', (e) => { if (e.target.files[0]) handleFile(e.target.files[0]); });
+  fileInput.addEventListener('change', (e) => { 
+    if (e.target.files[0]) handleFile(e.target.files[0]);
+    e.target.value = ''; // so the same file can be chosen again
+  });
   dropZone.addEventListener('dragover', (e) => { e.preventDefault(); dropZone.classList.add('dragover'); });
   dropZone.addEventListener('dragleave', () => dropZone.classList.remove('dragover'));
   dropZone.addEventListener('drop', (e) => {
@@ -4063,9 +5093,11 @@ function wireEvents() {
   document.getElementById('btn-import-new').addEventListener('click', showImportScreen);
   document.getElementById('btn-export-md').addEventListener('click', exportMarkdown);
   document.getElementById('btn-export-txt').addEventListener('click', exportPlainText);
-  document.getElementById('btn-switch-production-editor').addEventListener('click', showProductionScreen);
+  document.getElementById('btn-switch-production-editor').addEventListener('click', switchProduction);
   document.getElementById('btn-signout-editor').addEventListener('click', doSignOut);
   document.getElementById('topbar-join-code').addEventListener('click', copyJoinCode);
+
+  wireScriptArea();
 
   // Toolbar
   document.getElementById('search-box').addEventListener('input', filterLines);
@@ -4091,6 +5123,7 @@ function wireEvents() {
   });
 
   // Sidebar toggle
+  setSidebar(!isNarrow());
   document.getElementById('btn-toggle-sidebar').addEventListener('click', toggleSidebar);
 
   // Script panel actions
@@ -4103,6 +5136,7 @@ function wireEvents() {
   document.getElementById('btn-add-invitation').addEventListener('click', () => {
     document.getElementById('invite-char-name').value = '';
     document.getElementById('invite-display-name').value = '';
+    pendingInvitationId = crypto.randomUUID();
     openModal('invitation-modal');
   });
   document.getElementById('btn-refresh-cast').addEventListener('click', renderCastPanel);
@@ -4155,18 +5189,38 @@ function wireEvents() {
   wireEvents();
 
   // Wait for supabase-js
+  const deadline = Date.now() + 15000;
   while (!window.supabase || !window.supabase.createClient) {
+    if (Date.now() > deadline) {
+      showAuthMessage("Couldn't load the page completely. Check your internet connection, then reload.");
+      return;
+    }
     await new Promise(r => setTimeout(r, 100));
   }
-  sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+  // Implicit, so a reset link asked for in the app also opens here: with PKCE
+  // only the browser or app that asked can use the link.
+  sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+    auth: { flowType: 'implicit', detectSessionInUrl: true },
+  });
+  sb.auth.onAuthStateChange((event, session) => {
+    if (event !== 'PASSWORD_RECOVERY') return;
+    hasRecoverySession = true;
+    currentUser = session.user;
+    showResetScreen();
+  });
 
   try {
+    await sb.auth.initialize();
+    // PASSWORD_RECOVERY is sent just after initialize() has finished.
+    await new Promise(r => setTimeout(r, 0));
+    if (hasRecoverySession) return;
+
     const { data: { session } } = await sb.auth.getSession();
-    if (session?.user) {
-      currentUser = session.user;
-      if (!await autoOpenFromUrl()) {
-        showProductionScreen();
-      }
+    currentUser = session?.user || null;
+    if (isPasswordResetPage()) {
+      showResetScreen();
+    } else if (currentUser) {
+      if (!await autoOpenFromUrl()) await showProductionScreen();
     } else {
       showScreen('auth-screen');
     }

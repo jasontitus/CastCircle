@@ -20,6 +20,11 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install the pinned Flutter
         run: scripts/ci/install-flutter.sh
+      # The runner image already has Node and Postgres 16.
+      - name: Install the browser for the web editor tests
+        run: |
+          npm install --global playwright@1.63.0
+          playwright install --with-deps chromium
       - run: scripts/check.sh
 
   android:

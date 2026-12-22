@@ -6,6 +6,65 @@ App identity: bundle/package `com.tiltastech.castcircle` · Apple team `A6G8H8NG
 
 ---
 
+## Before every build
+
+Both ship scripts do this for you, before they change the build number:
+
+1. **Refuse uncommitted changes.** A build must match a commit. A bumped but
+   uncommitted build number in `pubspec.yaml` is allowed.
+2. **Run `./scripts/check.sh`**: locked dependencies, analyzer, all Flutter
+   tests, and the Python, release gate, database and web editor tests. CI runs
+   the same script.
+
+In an emergency, `--allow-dirty` and `--skip-checks` turn these off one by
+one. The script prints a warning, and the build number still goes up.
+
+`check.sh` needs the Flutter version pinned in `.fvmrc` on your PATH, and these
+once per machine. It never contacts Supabase.
+
+```bash
+brew install postgresql@16        # only the binaries; no server needs to run
+npm install -g playwright && npx playwright install chromium
+```
+
+To change the Flutter version, change `.fvmrc`, the range in `pubspec.yaml` and
+`pubspec.lock` in one commit.
+
+---
+
+## Server and web editor
+
+### Order for the release after build 168
+
+1. **Apply the migration** `20261222120000_script_sync_and_accounts.sql`
+   before shipping the next app build. Check first what would be applied:
+
+   ```bash
+   supabase migration list
+   supabase db push --dry-run
+   supabase db push
+   ```
+
+   Build 168 keeps working against the new database. The next build also works
+   against the old one, but without account deletion and the protection
+   against two people overwriting each other's script.
+2. **Raise Max rows** in the Supabase dashboard (Project Settings → Data API)
+   from 1000 to 10000. Installed builds up to 168 load a script in one
+   request, so a longer script arrives cut short.
+3. **Allow the password reset page**: Authentication → URL Configuration →
+   Redirect URLs → add `https://castcircle-app.web.app/?reset-password=1`.
+   Without it, reset emails open the editor's front page instead of the
+   form. This is the only auth setting to change.
+4. **Deploy the web editor**: `firebase deploy --only hosting`
+5. **Try it** with a test account: save a script in the web editor, request a
+   password reset and set a new password from the email.
+6. **Ship the app builds.**
+
+Merging to `main` publishes the support and privacy pages. They are worded to
+be true before and after the app offers account deletion.
+
+---
+
 ## iOS → TestFlight
 
 **One command — do NOT hand-run xcodebuild and do NOT use fastlane for iOS:**
@@ -53,7 +112,7 @@ Notes: hardened runtime (`--options runtime`) + secure timestamp are required. `
 ./scripts/play-changelog.sh "What changed"   # release notes for THIS versionCode
 ./scripts/generate-play-screenshots.sh       # phone screenshots (device must be attached)
 ./scripts/play-preflight.sh                  # gate: everything checkable locally
-./scripts/ship-play.sh                       # preflight + signed AAB + upload to internal
+./scripts/ship-play.sh                       # checks + preflight + signed AAB + upload to internal
 ./scripts/ship-play.sh --closed              # → CLOSED testing (alpha) as a DRAFT release
 ./scripts/ship-play.sh --closed --validate   # dry run: Google validates it, nothing ships
 ./scripts/ship-play.sh --closed --live       # → closed testing, rolled out to testers now
@@ -215,18 +274,13 @@ Email confirmation is **required** for signup, and mail goes out through
 Resend on the shared `tiltastech.com` sending domain (same Resend account
 as `whats-goin-on`, which already verified the domain).
 
-**Before ANY `supabase config push`, export the key:**
-
-```bash
-export RESEND_API_KEY=re_...          # from the Resend dashboard
-supabase config push --yes
-```
-
-`supabase/config.toml` stores `pass = "env(RESEND_API_KEY)"`, so the secret
-is never committed — but that also means **a push without the variable set
-sends an empty password and silently breaks every auth email** (signup
-confirmations, password resets). If confirmation emails stop arriving, that
-is the first thing to check.
+**Change live auth settings in the Supabase dashboard, never with
+`supabase config push`.** `supabase/config.toml` is for local development, and
+pushing it can overwrite the live project's settings. It also stores
+`pass = "env(RESEND_API_KEY)"`, so a push without that variable sends an empty
+password and silently breaks every auth email (signup confirmations, password
+resets). If auth emails stop arriving, check the SMTP password in the
+dashboard first (Authentication → Emails → SMTP Settings).
 
 Verify a change end to end:
 1. `POST /auth/v1/signup` with an address on a verified domain → expect

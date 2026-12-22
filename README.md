@@ -60,7 +60,7 @@ CastCircle is a Flutter app that helps actors learn their lines by running throu
 ## How It Works
 
 ### 1. Import a Script
-Upload a PDF or paste text. The app uses on-device OCR (Google ML Kit) to extract text from PDFs, then parses it into structured dialogue. Three script formats are auto-detected:
+Import a PDF or a text file. The app uses on-device OCR (Google ML Kit) to extract text from PDFs, then parses it into structured dialogue. Three script formats are auto-detected:
 
 - **Standard** — `CHARACTER. Dialogue on the same line`
 - **Name-on-own-line** — Character name alone on one line, dialogue on the next (Gutenberg format)

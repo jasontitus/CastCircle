@@ -9,6 +9,9 @@
 #   ./scripts/ship-play.sh --validate  # dry run: Google validates the upload, nothing ships
 #   ./scripts/ship-play.sh --build     # build the signed AAB only (no upload)
 #
+# It first refuses uncommitted changes and runs scripts/check.sh. In an
+# emergency, --allow-dirty and --skip-checks turn those off.
+#
 # Prereqs (set up once, both git-ignored / local-only):
 #   - android/key.properties + android/app/castcircle-upload.jks  (release signing)
 #   - ~/.google-play/play-store-key.json                          (Play service account, upload only)
@@ -24,12 +27,14 @@ cd "$(dirname "$0")/.."
 LANE=beta            # fastlane lane 'beta' = internal track
 LANE_ARGS=""
 BUILD_ONLY=0
+GATE_FLAGS=""
 for arg in "$@"; do
   case "$arg" in
     --closed)   LANE=closed_beta ;;
     --live)     LANE_ARGS="status:completed" ;;
     --validate) LANE_ARGS="${LANE_ARGS} validate:true" ;;
     --build)    BUILD_ONLY=1 ;;
+    --allow-dirty|--skip-checks) GATE_FLAGS="$GATE_FLAGS $arg" ;;
     *) echo "✗ unknown option: $arg" >&2; exit 2 ;;
   esac
 done
@@ -88,6 +93,9 @@ case "$STORE_FILE" in
 esac
 KEYSTORE="android/app/$STORE_FILE"
 [[ -f "$KEYSTORE" ]] || { echo "✗ configured upload keystore not found at $KEYSTORE" >&2; exit 1; }
+# shellcheck disable=SC2086
+./scripts/release-gate.sh $GATE_FLAGS
+
 echo "▶ Building signed release AAB..."
 flutter build appbundle --release
 AAB="build/app/outputs/bundle/release/app-release.aab"

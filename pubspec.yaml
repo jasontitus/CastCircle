@@ -5,6 +5,8 @@ version: 0.1.1+168
 
 environment:
   sdk: ^3.11.0
+  # The exact version is pinned in .fvmrc; other minor versions change the lockfile.
+  flutter: ">=3.44.0 <3.45.0"
 
 dependencies:
   flutter:
@@ -103,7 +105,6 @@ flutter:
   uses-material-design: true
 
   assets:
-    - assets/
     - assets/demo/
     - assets/test_scripts/
     - assets/paddle_ocr/
