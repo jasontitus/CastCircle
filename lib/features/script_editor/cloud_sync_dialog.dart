@@ -104,60 +104,59 @@ Future<bool?> showCloudSyncDialog({
     context: context,
     barrierDismissible: false,
     builder: (context) => AlertDialog(
-      title: const Row(
-        children: [
-          Icon(Icons.cloud_sync, size: 24),
-          SizedBox(width: 8),
-          Text('Cloud Script Updated'),
-        ],
-      ),
+      title: const Text('Cloud Script Updated'),
       content: SizedBox(
         width: double.maxFinite,
         height: 400,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            // Summary bar
-            Container(
-              padding: const EdgeInsets.all(12),
-              decoration: BoxDecoration(
-                color: Theme.of(context).colorScheme.surfaceContainerHighest,
-                borderRadius: BorderRadius.circular(8),
-              ),
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.spaceAround,
-                children: [
-                  _statChip(context, '+$added', 'added', Colors.green),
-                  _statChip(context, '-$removed', 'removed', Colors.red),
-                  _statChip(context, '~$changed', 'changed', Colors.orange),
-                  _statChip(context, '$unchanged', 'same', Colors.grey),
-                ],
-              ),
-            ),
-            const SizedBox(height: 12),
-            Text(
-              'Changes from cloud:',
-              style: Theme.of(context).textTheme.titleSmall,
-            ),
-            const SizedBox(height: 8),
-            // Diff list
-            Expanded(
-              child: changedDiffs.isEmpty
-                  ? const Center(
-                      child: Text(
-                        'No changes detected',
-                        style: TextStyle(color: Colors.grey),
+        // The summary scrolls with the list: with large text there is no room
+        // for both.
+        child: ListView.builder(
+          itemCount: changedDiffs.length + 1,
+          itemBuilder: (context, index) => index > 0
+              ? _buildDiffTile(context, changedDiffs[index - 1])
+              : Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(
+                        color: Theme.of(
+                          context,
+                        ).colorScheme.surfaceContainerHighest,
+                        borderRadius: BorderRadius.circular(8),
                       ),
-                    )
-                  : ListView.builder(
-                      itemCount: changedDiffs.length,
-                      itemBuilder: (context, index) {
-                        final diff = changedDiffs[index];
-                        return _buildDiffTile(context, diff);
-                      },
+                      child: Wrap(
+                        alignment: WrapAlignment.spaceAround,
+                        spacing: 12,
+                        children: [
+                          _statChip(context, '+$added', 'added', Colors.green),
+                          _statChip(
+                            context,
+                            '-$removed',
+                            'removed',
+                            Colors.red,
+                          ),
+                          _statChip(
+                            context,
+                            '~$changed',
+                            'changed',
+                            Colors.orange,
+                          ),
+                          _statChip(context, '$unchanged', 'same', Colors.grey),
+                        ],
+                      ),
                     ),
-            ),
-          ],
+                    const SizedBox(height: 12),
+                    Text(
+                      changedDiffs.isEmpty
+                          ? 'No changes detected'
+                          : 'Changes from cloud:',
+                      style: Theme.of(context).textTheme.titleSmall,
+                    ),
+                    const SizedBox(height: 8),
+                  ],
+                ),
         ),
       ),
       actions: [

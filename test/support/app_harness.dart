@@ -49,7 +49,7 @@ bool _fontsLoaded = false;
 
 /// Layouts are only worth checking with the real font: the test font's
 /// letters are about twice as wide.
-Future<void> _loadFonts() async {
+Future<void> loadAppFonts() async {
   if (_fontsLoaded) return;
   _fontsLoaded = true;
   final root = Platform.environment['FLUTTER_ROOT'];
@@ -118,7 +118,7 @@ class AppHarness {
     ParsedScript? script,
     List<Override> overrides = const [],
   }) async {
-    await _loadFonts();
+    await loadAppFonts();
     driftRuntimeOptions.dontWarnAboutMultipleDatabases = true;
     final messenger = tester.binding.defaultBinaryMessenger;
     final documents = Directory.systemTemp.createTempSync('castcircle-test');

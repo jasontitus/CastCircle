@@ -327,8 +327,9 @@ class _OcrReviewScreenState extends State<OcrReviewScreen> {
               padding: EdgeInsets.only(bottom: insets),
               child: FractionallySizedBox(
                 heightFactor: 0.92,
-                child: Column(
-                  children: [
+                child: _aroundPage(
+                  sheetContext,
+                  above: [
                     Padding(
                       padding: const EdgeInsets.fromLTRB(16, 8, 8, 0),
                       child: Row(
@@ -389,15 +390,15 @@ class _OcrReviewScreenState extends State<OcrReviewScreen> {
                         ),
                       ),
                     ),
-                    Expanded(
-                      child: PdfPageView(
-                        key: ValueKey('sheet-$pdfPath'),
-                        pdfPath: pdfPath,
-                        pageNumber: page,
-                        lineOnPage: current.sourceLineOnPage,
-                        highlightText: (_origById[current.id] ?? current).text,
-                      ),
-                    ),
+                  ],
+                  page: PdfPageView(
+                    key: ValueKey('sheet-$pdfPath'),
+                    pdfPath: pdfPath,
+                    pageNumber: page,
+                    lineOnPage: current.sourceLineOnPage,
+                    highlightText: (_origById[current.id] ?? current).text,
+                  ),
+                  below: [
                     const Padding(
                       padding: EdgeInsets.symmetric(horizontal: 16),
                       child: UndoBar(),
@@ -685,6 +686,36 @@ class _OcrReviewScreenState extends State<OcrReviewScreen> {
     );
   }
 
+  /// The scanned page between its controls. With large text on a small screen
+  /// the controls leave it no room, so there everything scrolls.
+  Widget _aroundPage(
+    BuildContext context, {
+    required List<Widget> above,
+    required Widget page,
+    required List<Widget> below,
+  }) {
+    final cramped =
+        MediaQuery.sizeOf(context).height <
+        MediaQuery.textScalerOf(context).scale(300);
+    return cramped
+        ? SingleChildScrollView(
+            child: Column(
+              children: [
+                ...above,
+                SizedBox(height: 280, child: page),
+                ...below,
+              ],
+            ),
+          )
+        : Column(
+            children: [
+              ...above,
+              Expanded(child: page),
+              ...below,
+            ],
+          );
+  }
+
   /// The pinned right pane on wide layouts: the source page for the selected
   /// line, or a hint when nothing with a page is selected.
   Widget _buildSourcePane(BuildContext context) {
@@ -717,8 +748,9 @@ class _OcrReviewScreenState extends State<OcrReviewScreen> {
 
     return Container(
       color: theme.colorScheme.surfaceContainerLow,
-      child: Column(
-        children: [
+      child: _aroundPage(
+        context,
+        above: [
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 12, 8, 4),
             child: Row(
@@ -773,19 +805,20 @@ class _OcrReviewScreenState extends State<OcrReviewScreen> {
               ],
             ),
           ),
-          Expanded(
-            child: PdfPageView(
-              key: ValueKey('src-$pdfPath'),
-              pdfPath: pdfPath,
-              pageNumber: page,
-              lineOnPage: selected.sourceLineOnPage,
-              highlightText: (_origById[selected.id] ?? selected).text,
-            ),
-          ),
+        ],
+        page: PdfPageView(
+          key: ValueKey('src-$pdfPath'),
+          pdfPath: pdfPath,
+          pageNumber: page,
+          lineOnPage: selected.sourceLineOnPage,
+          highlightText: (_origById[selected.id] ?? selected).text,
+        ),
+        below: [
           if (walkIdx >= 0)
             Padding(
               padding: const EdgeInsets.fromLTRB(8, 0, 8, 8),
-              child: Row(
+              child: Wrap(
+                alignment: WrapAlignment.spaceBetween,
                 children: [
                   TextButton.icon(
                     onPressed: walkIdx > 0
@@ -796,7 +829,6 @@ class _OcrReviewScreenState extends State<OcrReviewScreen> {
                     icon: const Icon(Icons.chevron_left),
                     label: const Text('Previous'),
                   ),
-                  const Spacer(),
                   TextButton.icon(
                     icon: const Icon(Icons.check_circle_outline, size: 18),
                     label: const Text('Looks right'),
@@ -808,7 +840,6 @@ class _OcrReviewScreenState extends State<OcrReviewScreen> {
                       setState(() => _selectedLineId = next?.id ?? selected.id);
                     },
                   ),
-                  const SizedBox(width: 8),
                   FilledButton.icon(
                     onPressed: walkIdx < walk.length - 1
                         ? () => setState(
@@ -864,24 +895,23 @@ class _OcrReviewScreenState extends State<OcrReviewScreen> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Row(
+              Wrap(
+                spacing: 8,
+                crossAxisAlignment: WrapCrossAlignment.center,
                 children: [
-                  if (line.character.isNotEmpty) ...[
+                  if (line.character.isNotEmpty)
                     Text(
                       line.character,
                       style: theme.textTheme.labelMedium?.copyWith(
                         fontWeight: FontWeight.bold,
                       ),
                     ),
-                    const SizedBox(width: 8),
-                  ],
                   Text(
                     line.pageLineRef,
                     style: theme.textTheme.labelSmall?.copyWith(
                       color: theme.colorScheme.onSurfaceVariant,
                     ),
                   ),
-                  const Spacer(),
                 ],
               ),
               const SizedBox(height: 8),
