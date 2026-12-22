@@ -250,6 +250,9 @@ class ScriptConflictException implements Exception {
 class RecordedLinesException implements Exception {
   const RecordedLinesException(this.lines);
 
+  /// The server stops naming lines here, even when more are recorded.
+  static const maxNamed = 50;
+
   /// Empty when the server is too old to name them.
   final List<RecordedLine> lines;
 
@@ -315,9 +318,13 @@ class RecordedLinesIssue extends ScriptSyncIssue {
     required super.title,
     required this.lines,
     this.canRemove = true,
+    this.mayBeMore = false,
   });
 
   final List<RecordedLine> lines;
+
+  /// The server names a limited number of lines at a time.
+  final bool mayBeMore;
 
   /// False on servers that cannot delete recordings together with a line.
   final bool canRemove;
