@@ -155,11 +155,19 @@ class KokoroMLXService {
 
     /// Unload the model from memory without deleting files.
     /// Call this when TTS is not needed to reduce memory pressure.
-    func unloadModel() {
-        ttsEngine = nil
-        voices = [:]
-        Memory.clearCache()
-        NSLog("KokoroMLX: Model unloaded, MLX cache cleared")
+    ///
+    /// Runs on the synth queue: a memory warning can arrive while a line is
+    /// being synthesized, and the MLX cache must not be cleared under it.
+    func unloadModel() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            synthQueue.async {
+                self.ttsEngine = nil
+                self.voices = [:]
+                Memory.clearCache()
+                NSLog("KokoroMLX: Model unloaded, MLX cache cleared")
+                continuation.resume()
+            }
+        }
     }
 
     /// Delete downloaded model weights to free storage.
