@@ -22,6 +22,9 @@ class FakeAudioPlayer extends AudioPlayerPlatform {
   /// Paths in the order they were played, across all players.
   static final played = <String>[];
 
+  /// How long opening a file takes.
+  static Duration loading = Duration.zero;
+
   /// How long a file plays.
   static Duration length = const Duration(milliseconds: 150);
   final _events = StreamController<PlaybackEventMessage>.broadcast();
@@ -56,6 +59,7 @@ class FakeAudioPlayer extends AudioPlayerPlatform {
     }
 
     walk(map);
+    if (loading > Duration.zero) await Future<void>.delayed(loading);
     path = Uri.parse(uri!).toFilePath();
     if (!File(path!).existsSync()) {
       throw PlatformException(code: '-1100', message: 'file does not exist');
