@@ -1113,11 +1113,10 @@ void _toastUploadProblem(String message) {
 }
 
 void launchRecordingSync(WidgetRef ref, String productionId, int runToken) {
-  bool isCurrent() =>
-      RecordingSyncService.instance.isProductionRunCurrent(
-        productionId,
-        runToken,
-      );
+  bool isCurrent() => RecordingSyncService.instance.isProductionRunCurrent(
+    productionId,
+    runToken,
+  );
   // The built-in demo is local-only and deliberately uses a readable,
   // non-UUID id. Sending it to Supabase produces a PostgreSQL UUID error and
   // a false connection warning during first-run model setup.

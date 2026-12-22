@@ -18,6 +18,7 @@ class FakeCloud implements RecordingCloud {
   /// storage: object path → bytes
   final Map<String, List<int>> storage = {};
 
+  bool failFetch = false;
   int downloadCount = 0;
   int uploadCount = 0;
 
@@ -31,6 +32,7 @@ class FakeCloud implements RecordingCloud {
   Future<List<Map<String, dynamic>>> fetchRecordings(
     String productionId,
   ) async {
+    if (failFetch) throw Exception('no network');
     return rows
         .where((r) => r['production_id'] == productionId)
         .map(Map<String, dynamic>.from)
@@ -754,5 +756,127 @@ void main() {
         [99],
       );
     });
+  });
+
+  group('takes that change while syncing', () {
+    Map<String, dynamic> row(String lineId, {String user = 'castmate'}) => {
+      'production_id': productionId,
+      'line_id': lineId,
+      'user_id': user,
+      'audio_url': 'https://x/recordings/$productionId/A/$lineId.m4a',
+      'duration_ms': 1000,
+      'recorded_at': '2026-05-01T10:00:00Z',
+    };
+
+    void share(String lineId) {
+      cloud.rows.add(row(lineId));
+      cloud.storage['$productionId/A/$lineId.m4a'] = Uint8List(64);
+    }
+
+    test('an upload names the take it uploaded', () async {
+      final service = deviceFor('phone');
+      final take = await makeLocalRecording('phone', 'l1', 'A');
+      final stamped = <String>[];
+      service.onLocalUploaded = (_, _, id) async => stamped.add(id);
+      await service.syncForProduction(
+        productionId: productionId,
+        localRecordings: {'l1': take},
+      );
+      expect(stamped, [take.id]);
+    });
+
+    test('a take its owner deleted leaves the phone', () async {
+      share('l1');
+      share('l2');
+      final service = deviceFor('phone');
+      await service.syncForProduction(
+        productionId: productionId,
+        localRecordings: const {},
+      );
+      final path = service.getCachedPath('l1')!;
+
+      cloud.rows.removeWhere((row) => row['line_id'] == 'l1');
+      final removed = <String>[];
+      service.onRecordingRemoved = removed.add;
+      await service.syncForProduction(
+        productionId: productionId,
+        localRecordings: const {},
+      );
+      expect(removed, ['l1']);
+      expect(service.getCachedPath('l1'), isNull);
+      expect(File(path).existsSync(), isFalse);
+      expect(service.getCachedPath('l2'), isNotNull);
+    });
+
+    test('nothing is removed when the list cannot be trusted', () async {
+      share('l1');
+      final dir = Directory('${tempDir.path}/phone/recording_cache')
+        ..createSync(recursive: true);
+      final service = RecordingSyncService.forTesting(
+        cloud,
+        cacheDirectory: dir.path,
+        productionVisible: (_) async => false, // no longer in the cast
+      );
+      await service.syncForProduction(
+        productionId: productionId,
+        localRecordings: const {},
+      );
+
+      cloud.failFetch = true;
+      await service.syncForProduction(
+        productionId: productionId,
+        localRecordings: const {},
+      );
+      expect(service.getCachedPath('l1'), isNotNull);
+
+      cloud
+        ..failFetch = false
+        ..rows.clear();
+      await service.syncForProduction(
+        productionId: productionId,
+        localRecordings: const {},
+      );
+      expect(service.getCachedPath('l1'), isNotNull);
+    });
+
+    test(
+      'a take deleted here does not come back before the cloud knows',
+      () async {
+        share('l1');
+        final service = deviceFor(
+          'phone',
+        )..pendingCloudDeletes = () async => {row('l1')['audio_url'] as String};
+        await service.syncForProduction(
+          productionId: productionId,
+          localRecordings: const {},
+        );
+        expect(service.getCachedPath('l1'), isNull);
+      },
+    );
+  });
+
+  test('downloaded takes are found after the app folder moved', () async {
+    cloud.rows.add({
+      'production_id': productionId,
+      'line_id': 'l1',
+      'user_id': 'castmate',
+      'audio_url': 'https://x/recordings/$productionId/A/l1.m4a',
+      'duration_ms': 1000,
+      'recorded_at': '2026-05-01T10:00:00Z',
+    });
+    cloud.storage['$productionId/A/l1.m4a'] = Uint8List(64);
+    await deviceFor(
+      'old',
+    ).syncForProduction(productionId: productionId, localRecordings: const {});
+    await Future<void>.delayed(const Duration(milliseconds: 200));
+    await Directory('${tempDir.path}/old').rename('${tempDir.path}/new');
+
+    final after = deviceFor('new');
+    await after.syncForProduction(
+      productionId: productionId,
+      localRecordings: const {},
+    );
+    expect(after.getCachedPath('l1'), startsWith('${tempDir.path}/new/'));
+    expect(cloud.downloadCount, 1, reason: 'no second download');
   });
 }

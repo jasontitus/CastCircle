@@ -267,7 +267,7 @@ class ScriptSaver with WidgetsBindingObserver {
   /// Save everything that is waiting, then try to send it. Errors are shown
   /// to the user, not thrown.
   Future<void> flush() async {
-    if (_pending.isEmpty) return;
+    if (_pending.isEmpty && _pushTimer?.isActive != true) return;
     if (await _savePending()) await drain();
   }
 
@@ -306,7 +306,7 @@ class ScriptSaver with WidgetsBindingObserver {
     final edit = _pending[productionId];
     if (edit == null) return;
     final script = await _withKnownLineIds(edit);
-    await edit.repository.saveEditedScript(
+    final stored = await edit.repository.saveEditedScript(
       productionId,
       script.lines,
       script.scenes,
@@ -317,7 +317,14 @@ class ScriptSaver with WidgetsBindingObserver {
     if (_issues[productionId] is RecordedLinesIssue) {
       _issues.remove(productionId); // the edit may have resolved it
     }
-    _backUp(productionId, script.lines);
+    if (stored) {
+      _backUp(productionId, script.lines);
+    } else {
+      _toast(
+        "Your script changes weren't saved. Another account on this device "
+        "has changes to this script that aren't sent yet.",
+      );
+    }
   });
 
   /// Importing a script again gives every line a new id, which would detach
@@ -390,14 +397,14 @@ class ScriptSaver with WidgetsBindingObserver {
     final repository = _ref.read(productionRepositoryProvider);
     if (cloud == null) {
       return _serial(() async {
-        await repository.saveEditedScript(
+        final stored = await repository.saveEditedScript(
           productionId,
           script.lines,
           script.scenes,
           account: null,
         );
-        _backUp(productionId, script.lines);
-        return true;
+        if (stored) _backUp(productionId, script.lines);
+        return stored;
       });
     }
     final chosen = identical(_ref.read(currentScriptProvider), script);

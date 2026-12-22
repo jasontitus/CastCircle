@@ -42,6 +42,18 @@ Map<String, String> matchLineIds(
 
   _matchInOrder(oldKeys, newKeys, 0, oldKeys.length, 0, newKeys.length, pair);
 
+  // "Yes." matches every "Yes.". Take the one spoken right before the next
+  // matched line, unless it already follows on from the previous one.
+  for (var i = imported.length - 2; i >= 0; i--) {
+    final current = matchOfNew[i];
+    final better = matchOfNew[i + 1] - 1;
+    if (current < 0 || better <= current || usedOld[better]) continue;
+    if (oldKeys[better] != newKeys[i]) continue;
+    if (i > 0 && matchOfNew[i - 1] == current - 1) continue;
+    usedOld[current] = false;
+    pair(better, i);
+  }
+
   // Corrected lines sit between the same two matched neighbours.
   var o = 0;
   var n = 0;

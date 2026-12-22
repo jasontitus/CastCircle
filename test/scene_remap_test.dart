@@ -152,5 +152,52 @@ void main() {
       expect(remapped[1].startLineIndex, 2);
       expect(remapped[1].endLineIndex, 3);
     });
+
+    group('lines at the edge of a scene', () {
+      final old = [for (final id in 'abcdef'.split('')) line(id, id)];
+      final three = [
+        scene('s1', 'Scene 1', 0, 1),
+        scene('s2', 'Scene 2', 2, 3),
+        scene('s3', 'Scene 3', 4, 5),
+      ];
+
+      Map<String, String> after(List<ScriptLine> lines) {
+        final remapped = ParsedScript.remapScenes(three, old, lines);
+        expect(ParsedScript.scenesAreOrdered(remapped, lines.length), isTrue);
+        return {
+          for (final s in remapped)
+            s.id: lines
+                .sublist(s.startLineIndex, s.endLineIndex + 1)
+                .map((l) => l.id)
+                .join(),
+        };
+      }
+
+      List<ScriptLine> order(String ids) => [
+        for (final id in ids.split(''))
+          old.where((l) => l.id == id).firstOrNull ?? line(id, id),
+      ];
+
+      test('the new half of a split last line stays in the scene', () {
+        expect(after(order('abXcdef')), {'s1': 'abX', 's2': 'cd', 's3': 'ef'});
+      });
+
+      test('a line dragged to a later scene joins it', () {
+        expect(after(order('acdefb')), {'s1': 'a', 's2': 'cd', 's3': 'efb'});
+        expect(after(order('acdebf')), {'s1': 'a', 's2': 'cd', 's3': 'ebf'});
+      });
+
+      test('a line dragged to an earlier scene joins it', () {
+        expect(after(order('eabcdf')), {'s1': 'eab', 's2': 'cd', 's3': 'f'});
+      });
+
+      test('a line added before everything belongs to the first scene', () {
+        expect(after(order('Xabcdef')), {'s1': 'Xab', 's2': 'cd', 's3': 'ef'});
+      });
+
+      test('an emptied scene disappears and the others stay whole', () {
+        expect(after(order('abef')), {'s1': 'ab', 's3': 'ef'});
+      });
+    });
   });
 }

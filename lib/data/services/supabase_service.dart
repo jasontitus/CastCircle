@@ -125,9 +125,16 @@ class SupabaseService {
     final rows = <Map<String, dynamic>>[];
     final seen = <String>{};
     while (true) {
-      final page = await query()
-          .range(rows.length, rows.length + _pageSize - 1)
-          .count(CountOption.exact);
+      final PostgrestResponse<PostgrestList> page;
+      try {
+        page = await query()
+            .range(rows.length, rows.length + _pageSize - 1)
+            .count(CountOption.exact);
+      } on PostgrestException catch (error) {
+        // The rest was deleted after the previous page.
+        if (error.code != 'PGRST103') rethrow;
+        throw IncompleteReadException(what: what, got: rows.length);
+      }
       for (final row in page.data) {
         if (!seen.add(key(row))) {
           throw IncompleteReadException(what: what, got: rows.length);
@@ -1014,6 +1021,20 @@ class SupabaseService {
     );
   }
 
+  /// Every line of the shared script, in order. Throws when they cannot all be
+  /// read. Use [fetchScript] for a script to keep: this one does not notice a
+  /// save that happens in between.
+  Future<List<Map<String, dynamic>>> fetchScriptLines(String productionId) =>
+      _fetchAll(
+        () => _client
+            .from('script_lines')
+            .select()
+            .eq('production_id', productionId)
+            .order('order_index', ascending: true),
+        what: 'script',
+        key: (row) => row['id'] as String,
+      );
+
   /// Fetch the complete shared script: lines and scenes of one revision.
   /// Throws [IncompleteReadException] rather than return part of it. Has no
   /// lines when nothing was shared yet.
@@ -1023,15 +1044,7 @@ class SupabaseService {
     for (var attempt = 0; attempt < 3; attempt++) {
       try {
         final before = await fetchScriptHead(productionId);
-        final lines = await _fetchAll(
-          () => _client
-              .from('script_lines')
-              .select()
-              .eq('production_id', productionId)
-              .order('order_index', ascending: true),
-          what: 'script',
-          key: (row) => row['id'] as String,
-        );
+        final lines = await fetchScriptLines(productionId);
         final scenes = await _fetchAll(
           () => _client
               .from('script_scenes')

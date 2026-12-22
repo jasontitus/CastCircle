@@ -67,8 +67,7 @@ class SyncJob {
   }) : recordedAt = recordedAt ?? createdAt,
        orphanedRemoteUrls = orphanedRemoteUrls ?? [] {
     this.queueKey =
-        queueKey ??
-        '$productionId/$lineId${userId == null ? '' : '/$userId'}';
+        queueKey ?? '$productionId/$lineId${userId == null ? '' : '/$userId'}';
   }
 
   /// Identifies the durable row. Two people sharing a device can each have a
@@ -490,7 +489,6 @@ class SyncQueue {
   int get durableGeneration => _durableGeneration;
 
   Future<void> Function(SyncJob job, String remoteUrl)? onUploaded;
-
 
   /// A take has failed several times. It stays queued and is still retried.
   void Function(SyncJob job, Object error)? onGaveUp;
@@ -978,7 +976,9 @@ class SyncQueue {
       }
       // Recorded again since the app started: only the new take counts.
       final newer = [..._pending, ..._failed]
-          .where((live) => live.isTakeOf(job.productionId, job.lineId, job.userId))
+          .where(
+            (live) => live.isTakeOf(job.productionId, job.lineId, job.userId),
+          )
           .firstOrNull;
       if (newer != null) {
         for (final url in {

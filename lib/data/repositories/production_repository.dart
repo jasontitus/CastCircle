@@ -311,9 +311,10 @@ class ProductionRepository {
   /// reach the cloud, the note that it still must. [account] is the organizer
   /// who will push it, or null for scripts that are not pushed.
   ///
-  /// Nothing is noted when the script is what the cloud already has. Edits of
-  /// another account that are not in the cloud yet are left alone.
-  Future<void> saveEditedScript(
+  /// Nothing is noted when the script is what the cloud already has. Returns
+  /// false, and stores nothing, when another account on this device has edits
+  /// that are not in the cloud yet.
+  Future<bool> saveEditedScript(
     String productionId,
     List<models.ScriptLine> lines,
     List<models.ScriptScene> scenes, {
@@ -325,21 +326,22 @@ class ProductionRepository {
         LogCategory.general,
         'Script not stored: another account on this device has unsent edits',
       );
-      return;
+      return false;
     }
     if (account != null) await _captureBaseline(productionId);
     await _writeScriptLines(productionId, lines);
     await _writeScenes(productionId, scenes);
-    if (account == null) return;
+    if (account == null) return true;
     final synced = (await getScriptSyncState(productionId))?.content;
     final content = ScriptContent.of(lines, scenes);
     if (unsent == null &&
         synced != null &&
         synced.sameLines(content) &&
         synced.scenes == content.scenes) {
-      return;
+      return true;
     }
     await _db.addScriptPush(productionId, account);
+    return true;
   });
 
   /// Scripts saved by a version that kept no sync state: what is stored before

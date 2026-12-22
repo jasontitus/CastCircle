@@ -1,0 +1,656 @@
+import 'dart:async';
+
+import 'package:castcircle/data/database/app_database.dart' show AppDatabase;
+import 'package:castcircle/data/models/production_models.dart';
+import 'package:castcircle/data/models/script_models.dart';
+import 'package:castcircle/data/models/script_sync_models.dart';
+import 'package:castcircle/data/repositories/production_repository.dart';
+import 'package:castcircle/data/services/sync_queue.dart';
+import 'package:castcircle/main.dart' show databaseProvider;
+import 'package:castcircle/providers/production_providers.dart';
+import 'package:castcircle/providers/script_saver.dart';
+import 'package:connectivity_plus/connectivity_plus.dart';
+import 'package:drift/native.dart';
+import 'package:flutter/widgets.dart' show AppLifecycleState;
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+import 'support/fake_script_server.dart';
+
+class _NoUploads implements RecordingUploader {
+  @override
+  bool get isReady => false;
+  @override
+  dynamic noSuchMethod(Invocation invocation) => throw UnimplementedError();
+}
+
+Production _production(String id, {String organizer = 'me'}) => Production(
+  id: id,
+  title: 'Play $id',
+  organizerId: organizer,
+  createdAt: DateTime(2026),
+  status: ProductionStatus.scriptImported,
+);
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  late AppDatabase db;
+  late FakeScriptServer server;
+  late List<ScriptSyncIssue> asked;
+  late StreamController<List<ConnectivityResult>> connectivity;
+  ScriptSyncDecision Function(ScriptSyncIssue issue)? answer;
+
+  /// One run of the app; a second one is a restart.
+  ProviderContainer launch({String account = 'me'}) {
+    final container = ProviderContainer(
+      overrides: [
+        databaseProvider.overrideWithValue(db),
+        scriptCloudProvider.overrideWithValue(server),
+        connectivityChangesProvider.overrideWithValue(connectivity.stream),
+        syncQueueProvider.overrideWithValue(SyncQueue.forTesting(_NoUploads())),
+        activeAccountNamespaceProvider.overrideWith((ref) => account),
+        scriptIssuePresenterProvider.overrideWithValue((issue) {
+          asked.add(issue);
+          final decide = answer;
+          return decide == null ? null : Future.value(decide(issue));
+        }),
+      ],
+    );
+    addTearDown(container.dispose);
+    return container;
+  }
+
+  setUp(() {
+    SharedPreferences.setMockInitialValues({});
+    db = AppDatabase.forTesting(NativeDatabase.memory());
+    server = FakeScriptServer();
+    asked = [];
+    connectivity = StreamController.broadcast();
+    addTearDown(connectivity.close);
+    answer = null;
+  });
+  tearDown(() => db.close());
+
+  ProductionRepository repository([String account = 'me']) =>
+      ProductionRepository(db, accountNamespace: account);
+
+  Future<List<String>> stored(String id) async => [
+    for (final line in await repository().getScriptLines(id)) line.text,
+  ];
+
+  void open(
+    ProviderContainer app,
+    Production production,
+    ParsedScript? script,
+  ) {
+    app.read(scriptSaverProvider);
+    app.read(currentScriptProvider.notifier).state = null;
+    app.read(currentProductionProvider.notifier).state = production;
+    app.read(currentScriptProvider.notifier).state = script;
+  }
+
+  Future<ScriptPersistStatus> save(
+    ProviderContainer app,
+    Production production,
+    ParsedScript script,
+  ) async {
+    app.read(currentScriptProvider.notifier).state = script;
+    return (await app.read(scriptSaverProvider).save(production, script))
+        .status;
+  }
+
+  Future<void> settle() => pumpEventQueue(times: 200);
+
+  final p = _production('p');
+  final a = testLine('a', 'To be');
+  final b = testLine('b', 'or not to be');
+  final c = testLine('c', 'that is the question');
+  final original = testScript([a, b, c], [testScene('s1', 0, 2)]);
+
+  /// The script is on this device and in the cloud, in the same version.
+  Future<ProviderContainer> synced() async {
+    await repository().saveProduction(p);
+    final app = launch();
+    open(app, p, original);
+    expect(await save(app, p, original), ScriptPersistStatus.cloudSynced);
+    server.calls.clear();
+    return app;
+  }
+
+  ParsedScript edited(String text) =>
+      testScript([a, b.copyWith(text: text), c], original.scenes);
+
+  group('local save', () {
+    test('an edit is stored for the production it was made in', () async {
+      final q = _production('q');
+      await repository().saveProduction(p);
+      await repository().saveProduction(q);
+      final other = testScript([testLine('z', 'Other play')]);
+      final app = launch();
+      await save(app, q, other);
+      open(app, p, original);
+      app
+          .read(scriptSaverProvider)
+          .schedule(p, original, const Duration(milliseconds: 800));
+
+      open(app, q, other); // well within the delay
+      await settle();
+
+      expect(await stored('p'), [
+        'To be',
+        'or not to be',
+        'that is the question',
+      ]);
+      expect(await stored('q'), ['Other play']);
+    });
+
+    test('leaving the app stores and sends a waiting edit at once', () async {
+      final app = await synced();
+      final saver = app.read(scriptSaverProvider)
+        ..schedule(p, edited('or maybe'), const Duration(minutes: 1));
+
+      saver.didChangeAppLifecycleState(AppLifecycleState.paused);
+      await settle();
+
+      expect(await stored('p'), contains('or maybe'));
+      expect(server.texts('p'), contains('or maybe'));
+    });
+
+    test('leaving the app sends an edit that was only stored', () async {
+      final app = await synced();
+      final saver = app.read(scriptSaverProvider)
+        ..schedule(p, edited('or maybe'), Duration.zero);
+      await settle();
+      expect(await stored('p'), contains('or maybe'));
+      expect(server.calls, isEmpty, reason: 'still collecting edits');
+
+      saver.didChangeAppLifecycleState(AppLifecycleState.paused);
+      await settle();
+      expect(server.texts('p'), contains('or maybe'));
+    });
+
+    test('signing out stores a waiting edit for its own account', () async {
+      final app = await synced();
+      final saver = app.read(scriptSaverProvider)
+        ..schedule(p, edited('or maybe'), const Duration(minutes: 1));
+
+      final saving = saver.prepareForSignOut();
+      app.read(currentScriptProvider.notifier).state = null;
+      app.read(currentProductionProvider.notifier).state = null;
+      server.userId = null;
+      app.read(activeAccountNamespaceProvider.notifier).state =
+          guestAccountNamespace;
+      await saving;
+
+      expect(await stored('p'), contains('or maybe'));
+      expect(
+        (await repository().getScriptPushes('me')).single.productionId,
+        'p',
+      );
+
+      // Somebody else signs in on this device: not theirs to send.
+      server.userId = 'someone';
+      final theirs = launch(account: 'someone');
+      await theirs.read(scriptSaverProvider).drain();
+      expect(server.texts('p'), isNot(contains('or maybe')));
+
+      server.userId = 'me';
+      final mine = launch();
+      await mine.read(scriptSaverProvider).drain();
+      expect(server.texts('p'), contains('or maybe'));
+    });
+
+    test('a failed save is tried again and lines never change owner', () async {
+      final app = await synced();
+      final q = _production('q');
+      await repository().saveProduction(q);
+
+      // The same lines under another production would leave p empty.
+      await expectLater(save(app, q, original), throwsStateError);
+      expect(await stored('p'), hasLength(3));
+      expect(await stored('q'), isEmpty);
+    });
+
+    test('a castmate keeps edits local and never pushes', () async {
+      final theirs = _production('p', organizer: 'director');
+      await repository().saveProduction(theirs);
+      final app = launch();
+      expect(
+        await save(app, theirs, original),
+        ScriptPersistStatus.cloudSkipped,
+      );
+      await app.read(scriptSaverProvider).drain();
+      expect(server.calls, isEmpty);
+      expect(await stored('p'), hasLength(3));
+    });
+  });
+
+  group('sending', () {
+    test('one edited line sends one line', () async {
+      final app = await synced();
+      expect(
+        await save(app, p, edited('or maybe')),
+        ScriptPersistStatus.cloudSynced,
+      );
+      expect(server.calls, ['changes']);
+      expect(server.lastUpserts.single['id'], 'b');
+      expect(server.texts('p'), ['To be', 'or maybe', 'that is the question']);
+    });
+
+    test('nothing is sent when nothing changed', () async {
+      final app = await synced();
+      expect(await save(app, p, original), ScriptPersistStatus.cloudSynced);
+      expect(server.calls, isEmpty);
+    });
+
+    test('an unmigrated server gets the whole script', () async {
+      final app = await synced();
+      server.migrated = false;
+      expect(
+        await save(app, p, edited('or maybe')),
+        ScriptPersistStatus.cloudSynced,
+      );
+      expect(server.calls, ['replace']);
+      expect(server.texts('p'), contains('or maybe'));
+    });
+
+    test('an offline edit is sent after a restart', () async {
+      final first = await synced();
+      server.offline = StateError('no network');
+      expect(
+        await save(first, p, edited('or maybe')),
+        ScriptPersistStatus.cloudFailed,
+      );
+      first.dispose();
+
+      server.offline = null;
+      await launch().read(scriptSaverProvider).drain();
+      expect(server.texts('p'), contains('or maybe'));
+      expect(await repository().getScriptPushes('me'), isEmpty);
+    });
+
+    test('an offline edit is sent when the network returns', () async {
+      final app = await synced();
+      server.offline = StateError('no network');
+      await save(app, p, edited('or maybe'));
+      connectivity.add([ConnectivityResult.none]);
+      await settle();
+      expect(server.texts('p'), isNot(contains('or maybe')));
+
+      server.offline = null;
+      connectivity.add([ConnectivityResult.wifi]);
+      await settle();
+      expect(server.texts('p'), contains('or maybe'));
+    });
+
+    test('an edit made during a push is not marked as sent', () async {
+      final app = await synced();
+      server.duringNextSave = () => repository().saveEditedScript(
+        'p',
+        edited('second').lines,
+        original.scenes,
+        account: 'me',
+      );
+      await save(app, p, edited('first'));
+      expect(server.texts('p'), contains('first'));
+      expect(await repository().getScriptPushes('me'), hasLength(1));
+
+      await app.read(scriptSaverProvider).drain();
+      expect(server.texts('p'), contains('second'));
+      expect(await repository().getScriptPushes('me'), isEmpty);
+      expect(asked, isEmpty);
+    });
+
+    test('a lost reply is not mistaken for somebody else', () async {
+      final app = await synced();
+      server.loseNextReply = true;
+      expect(
+        await save(app, p, edited('first')),
+        ScriptPersistStatus.cloudFailed,
+      );
+      expect(
+        await save(app, p, edited('second')),
+        ScriptPersistStatus.cloudSynced,
+      );
+      expect(server.texts('p'), contains('second'));
+      expect(asked, isEmpty);
+    });
+
+    test('two failed pushes after a lost reply still recognize it', () async {
+      final app = await synced();
+      server.loseNextReply = true;
+      await save(app, p, edited('first'));
+      server.offline = StateError('no network');
+      await save(app, p, edited('second'));
+      server.offline = null;
+      expect(
+        await save(app, p, edited('third')),
+        ScriptPersistStatus.cloudSynced,
+      );
+      expect(asked, isEmpty);
+    });
+  });
+
+  group('conflict', () {
+    final theirs = testScript([
+      a.copyWith(text: 'THEIRS'),
+      b,
+      c,
+    ], original.scenes);
+
+    Future<ProviderContainer> conflicted() async {
+      final app = await synced();
+      server.editElsewhere('p', theirs);
+      expect(
+        await save(app, p, edited('mine')),
+        ScriptPersistStatus.cloudFailed,
+      );
+      return app;
+    }
+
+    test('nothing is overwritten and autosave stops asking', () async {
+      final app = await conflicted();
+      expect(server.texts('p').first, 'THEIRS');
+      expect(await stored('p'), contains('mine'));
+      expect(asked.first, isA<ScriptConflictIssue>());
+
+      server.calls.clear();
+      await save(app, p, edited('mine again'));
+      expect(server.calls, isEmpty, reason: 'no blind retry');
+      expect(await stored('p'), contains('mine again'));
+    });
+
+    test('keep mine', () async {
+      answer = (_) => ScriptSyncDecision.keepMine;
+      await conflicted();
+      await settle();
+      expect(server.texts('p'), ['To be', 'mine', 'that is the question']);
+      expect(await repository().getScriptPushes('me'), isEmpty);
+      expect(asked, hasLength(1));
+    });
+
+    test("use the cast's version", () async {
+      answer = (_) => ScriptSyncDecision.useCastVersion;
+      final app = await conflicted();
+      await settle();
+      expect(server.texts('p').first, 'THEIRS');
+      expect(await stored('p'), [
+        'THEIRS',
+        'or not to be',
+        'that is the question',
+      ]);
+      expect(app.read(currentScriptProvider)!.lines.first.text, 'THEIRS');
+      expect(await repository().getScriptPushes('me'), isEmpty);
+    });
+
+    test('decide later asks again when the production is reopened', () async {
+      answer = (_) => ScriptSyncDecision.later;
+      final app = await conflicted();
+      await settle();
+      await save(app, p, edited('more'));
+      await settle();
+      expect(asked, hasLength(1));
+
+      final script = app.read(currentScriptProvider);
+      app.read(currentProductionProvider.notifier).state = null;
+      open(app, p, script);
+      await settle();
+      expect(asked, hasLength(2));
+      expect(server.texts('p').first, 'THEIRS');
+    });
+
+    test('is still found after a restart', () async {
+      await conflicted();
+      asked.clear();
+      final app = launch();
+      open(app, p, edited('mine'));
+      await settle();
+      expect(asked.first, isA<ScriptConflictIssue>());
+      expect(server.texts('p').first, 'THEIRS');
+    });
+  });
+
+  group('first sync after updating from a version without sync state', () {
+    /// What build 168 left behind: rows on this device and nothing else.
+    Future<ProviderContainer> updated() async {
+      await repository().saveProduction(p);
+      await db.transaction(() async {
+        await repository().saveScriptLines('p', original.lines);
+        await repository().saveScenes('p', original.scenes);
+      });
+      await db.customStatement('DELETE FROM script_sync_state');
+      return launch();
+    }
+
+    test('an edit on top of what the cloud has is simply sent', () async {
+      server.editElsewhere('p', original);
+      final app = await updated();
+      open(app, p, original);
+      expect(
+        await save(app, p, edited('or maybe')),
+        ScriptPersistStatus.cloudSynced,
+      );
+      expect(server.texts('p'), contains('or maybe'));
+      expect(asked, isEmpty);
+    });
+
+    test('scenes the cloud never had are not a conflict', () async {
+      server.editElsewhere('p', testScript(original.lines));
+      final app = await updated();
+      expect(
+        await save(app, p, edited('or maybe')),
+        ScriptPersistStatus.cloudSynced,
+      );
+      expect(server.scenes['p'], hasLength(1));
+      expect(asked, isEmpty);
+    });
+
+    test('a cloud version edited elsewhere is not overwritten', () async {
+      server.editElsewhere('p', testScript([a, b], []));
+      final app = await updated();
+      open(app, p, original);
+      expect(
+        await save(app, p, edited('or maybe')),
+        ScriptPersistStatus.cloudFailed,
+      );
+      expect(server.texts('p'), hasLength(2));
+      expect(asked.first, isA<ScriptConflictIssue>());
+    });
+
+    test('a push that never arrived is found on opening', () async {
+      final app = await updated(); // the cloud has nothing
+      open(app, p, original);
+      await settle();
+      expect(server.texts('p'), hasLength(3));
+      expect(asked, isEmpty);
+    });
+
+    test('opening an identical script only records the version', () async {
+      server.editElsewhere('p', original);
+      final app = await updated();
+      open(app, p, original);
+      await settle();
+      expect(server.calls, isNot(contains('replace')));
+      expect(
+        (await repository().getScriptSyncState('p'))!.revision,
+        server.revisions['p'],
+      );
+      expect(await repository().getScriptPushes('me'), isEmpty);
+    });
+  });
+
+  group('opening', () {
+    test('takes a newer cloud version when nothing changed here', () async {
+      await synced();
+      server.editElsewhere('p', edited('from the web editor'));
+      final app = launch();
+      open(app, p, original);
+      await settle();
+      expect(await stored('p'), contains('from the web editor'));
+      expect(
+        app.read(currentScriptProvider)!.lines[1].text,
+        'from the web editor',
+      );
+      expect(asked, isEmpty);
+    });
+
+    test('keeps the local script when the cloud cannot be read', () async {
+      await synced();
+      server.editElsewhere('p', edited('from the web editor'));
+      server.offline = const IncompleteReadException(
+        what: 'script',
+        got: 1000,
+        expected: 1400,
+      );
+      final app = launch();
+      open(app, p, original);
+      await settle();
+      expect(await stored('p'), contains('or not to be'));
+      expect(app.read(currentScriptProvider), same(original));
+    });
+
+    test('a background download never replaces an unsent edit', () async {
+      final app = await synced();
+      server.offline = StateError('no network');
+      await save(app, p, edited('mine'));
+      server.offline = null;
+
+      final cloud = await server.fetchScript('p');
+      final downloaded = scriptFromCloud('Hamlet', cloud);
+      expect(
+        await app.read(scriptSaverProvider).storeWithoutPush('p', downloaded),
+        isFalse,
+      );
+      expect(await stored('p'), contains('mine'));
+
+      // Chosen by the user, and therefore already on screen: stored.
+      app.read(currentScriptProvider.notifier).state = downloaded;
+      expect(
+        await app.read(scriptSaverProvider).storeWithoutPush('p', downloaded),
+        isTrue,
+      );
+      expect(await stored('p'), contains('or not to be'));
+      expect(await repository().getScriptPushes('me'), isEmpty);
+    });
+
+    test("one account never overwrites another's unsent edits", () async {
+      final app = await synced();
+      server.offline = StateError('no network');
+      await save(app, p, edited('mine'));
+      server.offline = null;
+
+      server.userId = 'castmate';
+      final theirs = launch(account: 'castmate');
+      final cloud = await server.fetchScript('p');
+      final downloaded = scriptFromCloud('Hamlet', cloud);
+      theirs.read(currentScriptProvider.notifier).state = downloaded;
+      expect(
+        await theirs
+            .read(scriptSaverProvider)
+            .storeWithoutPush('p', downloaded),
+        isFalse,
+      );
+      expect(await stored('p'), contains('mine'));
+    });
+  });
+
+  test("a castmate's local edit never replaces them either", () async {
+    final app = await synced();
+    server.offline = StateError('no network');
+    await save(app, p, edited('mine'));
+    server.userId = 'castmate';
+    await save(launch(account: 'castmate'), p, edited('theirs'));
+    expect(await stored('p'), contains('mine'));
+  });
+
+  group('recorded lines', () {
+    Future<ProviderContainer> removedRecordedLine() async {
+      final app = await synced();
+      server.recorded['p'] = {'b'};
+      expect(
+        await save(
+          app,
+          p,
+          testScript([a, c.copyWith(text: 'new end')], [testScene('s1', 0, 1)]),
+        ),
+        ScriptPersistStatus.cloudFailed,
+      );
+      return app;
+    }
+
+    test('names the line and who recorded it', () async {
+      await removedRecordedLine();
+      final issue = asked.first as RecordedLinesIssue;
+      expect(issue.lines.single.text, 'or not to be');
+      expect(issue.lines.single.recordedBy, ['Ann']);
+      expect(server.texts('p'), hasLength(3));
+    });
+
+    test('putting the line back sends the other edits', () async {
+      answer = (_) => ScriptSyncDecision.restoreLines;
+      final app = await removedRecordedLine();
+      await settle();
+      expect(server.texts('p'), ['To be', 'or not to be', 'new end']);
+      expect(await stored('p'), ['To be', 'or not to be', 'new end']);
+      expect(app.read(currentScriptProvider)!.scenes.single.endLineIndex, 2);
+      expect(server.recorded['p'], {'b'});
+    });
+
+    test('removing the line removes its recordings, own take too', () async {
+      await repository().saveRecording(
+        'p',
+        Recording(
+          id: 'take',
+          scriptLineId: 'b',
+          character: 'HAMLET',
+          localPath: '/nowhere/take.m4a',
+          durationMs: 1,
+          recordedAt: DateTime(2026),
+        ),
+      );
+      answer = (_) => ScriptSyncDecision.removeLinesAndRecordings;
+      await removedRecordedLine();
+      await settle();
+      expect(server.texts('p'), ['To be', 'new end']);
+      expect(server.recorded['p'], isEmpty);
+      expect(await repository().getRecordings('p'), isEmpty);
+    });
+
+    test('an old server still names the lines, without removal', () async {
+      final app = await synced();
+      server
+        ..migrated = false
+        ..recorded['p'] = {'b'};
+      await save(app, p, testScript([a, c]));
+      final issue = asked.first as RecordedLinesIssue;
+      expect(issue.lines.single.lineId, 'b');
+      expect(issue.canRemove, isFalse);
+    });
+
+    test('importing again keeps line ids, so takes stay attached', () async {
+      final app = await synced();
+      server.recorded['p'] = {'a', 'b', 'c'};
+      final again = testScript(
+        [
+          testLine('n1', 'To be,'),
+          testLine('n2', 'A new line entirely'),
+          testLine('n3', 'or not to be'),
+          testLine('n4', 'THAT is the question'),
+        ],
+        [testScene('s2', 0, 3)],
+      );
+      expect(await save(app, p, again), ScriptPersistStatus.cloudSynced);
+      expect(
+        [for (final l in app.read(currentScriptProvider)!.lines) l.id],
+        ['a', 'n2', 'b', 'c'],
+      );
+      expect(
+        [for (final row in server.lines['p']!) row['id']],
+        ['a', 'n2', 'b', 'c'],
+      );
+      expect(server.texts('p').first, 'To be,');
+    });
+  });
+}

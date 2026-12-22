@@ -1,0 +1,361 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:castcircle/data/database/app_database.dart' show AppDatabase;
+import 'package:castcircle/data/models/cast_member_model.dart';
+import 'package:castcircle/data/models/production_models.dart';
+import 'package:castcircle/data/models/script_models.dart' show Recording;
+import 'package:castcircle/data/repositories/production_repository.dart';
+import 'package:castcircle/data/services/demo_production_service.dart';
+import 'package:castcircle/data/services/sync_queue.dart';
+import 'package:castcircle/main.dart' show databaseProvider;
+import 'package:castcircle/providers/production_providers.dart';
+import 'package:castcircle/providers/script_saver.dart';
+import 'package:connectivity_plus/connectivity_plus.dart';
+import 'package:drift/native.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show EventChannel;
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+import 'support/documents_directory.dart';
+import 'support/fake_script_server.dart';
+
+class _Uploads implements RecordingUploader {
+  @override
+  bool get isReady => false;
+  @override
+  dynamic noSuchMethod(Invocation invocation) => throw UnimplementedError();
+}
+
+typedef AsyncResult<T> = ({T? value, Object? error});
+
+Production _production(String id, {String organizer = 'local'}) => Production(
+  id: id,
+  title: id,
+  organizerId: organizer,
+  createdAt: DateTime(2026),
+  status: ProductionStatus.scriptImported,
+);
+
+Recording _take(String id) => Recording(
+  id: id,
+  scriptLineId: 'l1',
+  character: 'HAMLET',
+  localPath: '/nowhere/$id.m4a',
+  durationMs: 1,
+  recordedAt: DateTime(2026),
+);
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  late AppDatabase db;
+  late FakeScriptServer server;
+  late StreamController<List<ConnectivityResult>> connectivity;
+  late int listeners;
+  late Directory documents;
+
+  setUp(() {
+    SharedPreferences.setMockInitialValues({});
+    db = AppDatabase.forTesting(NativeDatabase.memory());
+    server = FakeScriptServer()..userId = null;
+    listeners = 0;
+    documents = Directory.systemTemp.createTempSync('account_switch_test');
+    useDocumentsDirectory(documents);
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockStreamHandler(
+          const EventChannel('dev.fluttercommunity.plus/connectivity_status'),
+          MockStreamHandler.inline(onListen: (_, _) {}),
+        );
+    connectivity = StreamController.broadcast();
+  });
+  tearDown(() async {
+    await connectivity.close();
+    await db.close();
+    documents.deleteSync(recursive: true);
+  });
+
+  Stream<List<ConnectivityResult>> counted() => Stream.multi((controller) {
+    listeners++;
+    final subscription = connectivity.stream.listen(controller.add);
+    controller.onCancel = () {
+      listeners--;
+      return subscription.cancel();
+    };
+  });
+
+  /// The app, reduced to the ref that its screens and account handling use.
+  Future<WidgetRef> launch(WidgetTester tester, {Widget? home}) async {
+    late WidgetRef captured;
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          databaseProvider.overrideWithValue(db),
+          scriptCloudProvider.overrideWithValue(server),
+          connectivityChangesProvider.overrideWithValue(counted()),
+          scriptIssuePresenterProvider.overrideWithValue((_) => null),
+          syncQueueProvider.overrideWithValue(
+            SyncQueue.forTesting(
+              _Uploads(),
+              currentUserId: () => server.userId,
+            ),
+          ),
+        ],
+        child: Consumer(
+          builder: (_, ref, _) {
+            captured = ref;
+            return home ?? const SizedBox();
+          },
+        ),
+      ),
+    );
+    return captured;
+  }
+
+  /// Real time, for the database and the isolate that writes the backup.
+  Future<T> real<T>(WidgetTester tester, Future<T> Function() body) async {
+    late AsyncResult<T> result;
+    await tester.runAsync(() async {
+      result = await body().then(
+        (value) => (value: value, error: null),
+        onError: (Object error) => (value: null, error: error),
+      );
+      await pumpEventQueue();
+    });
+    if (result.error case final error?) throw error;
+    return result.value as T;
+  }
+
+  Future<List<String>> productionsOf(String account) async => [
+    for (final production in await ProductionRepository(
+      db,
+      accountNamespace: account,
+    ).getAllProductions())
+      production.id,
+  ];
+
+  Future<void> signIn(WidgetRef ref, String userId) {
+    server.userId = userId;
+    return setAccountIdentity(ref, userId);
+  }
+
+  Future<void> signOut(WidgetRef ref) async {
+    await teardownAccountState(ref);
+    server.userId = null;
+    await setAccountIdentity(ref, null);
+  }
+
+  testWidgets('signing in keeps what was made as a guest visible', (
+    tester,
+  ) async {
+    final ref = await launch(tester);
+    await real(tester, () async {
+      await ref.read(productionsProvider.notifier).add(_production('guest'));
+      await signIn(ref, 'anna');
+      await ref
+          .read(productionsProvider.notifier)
+          .add(_production('second', organizer: 'anna'));
+    });
+    expect(
+      ref.read(productionsProvider).map((p) => p.id),
+      unorderedEquals(['guest', 'second']),
+    );
+    expect(await real(tester, () => productionsOf('anna')), hasLength(2));
+  });
+
+  testWidgets('the next account saves under its own name', (tester) async {
+    final ref = await launch(tester);
+    await real(tester, () async {
+      await signIn(ref, 'anna');
+      final notifier = ref.read(productionsProvider.notifier);
+      await notifier.add(_production('annas', organizer: 'anna'));
+      await signOut(ref);
+      expect(ref.read(productionsProvider), isEmpty);
+      await signIn(ref, 'ben');
+      await ref.read(productionsProvider.notifier).addAll([
+        _production('bens', organizer: 'ben'),
+      ]);
+    });
+    expect(ref.read(productionsProvider).map((p) => p.id), ['bens']);
+    expect(await real(tester, () => productionsOf('anna')), ['annas']);
+    expect(await real(tester, () => productionsOf('ben')), ['bens']);
+  });
+
+  testWidgets('connectivity listeners do not pile up', (tester) async {
+    final ref = await launch(tester);
+    await real(tester, () async {
+      await signIn(ref, 'user-0');
+      await pumpEventQueue();
+    });
+    final after = listeners;
+    await real(tester, () async {
+      for (var i = 1; i < 4; i++) {
+        await signOut(ref);
+        await signIn(ref, 'user-$i');
+        await pumpEventQueue();
+      }
+    });
+    expect(listeners, after);
+  });
+
+  testWidgets('an edit survives leaving the editor at once', (tester) async {
+    final open = ValueNotifier(true);
+    addTearDown(open.dispose);
+    late WidgetRef editor;
+    final ref = await launch(
+      tester,
+      home: ValueListenableBuilder(
+        valueListenable: open,
+        builder: (_, isOpen, _) => isOpen
+            ? Consumer(
+                builder: (_, ref, _) {
+                  editor = ref;
+                  return const SizedBox();
+                },
+              )
+            : const SizedBox(),
+      ),
+    );
+    final line = testLine('l1', 'before');
+    await real(tester, () async {
+      await ref.read(productionsProvider.notifier).add(_production('p'));
+      setCurrentProduction(ref, _production('p'), script: testScript([line]));
+      await persistScript(ref);
+    });
+
+    editor.read(currentScriptProvider.notifier).state = testScript([
+      line.copyWith(text: 'AFTER'),
+    ]);
+    scheduleScriptSave(editor);
+    await tester.pump(const Duration(milliseconds: 100));
+    open.value = false;
+    await tester.pump(const Duration(seconds: 2));
+    for (var i = 0; i < 10; i++) {
+      await real(tester, pumpEventQueue);
+      await tester.pump();
+    }
+
+    final saved = await real(
+      tester,
+      () => ProductionRepository(db).getScriptLines('p'),
+    );
+    expect(saved.single.text, 'AFTER');
+  });
+
+  testWidgets('sharing a guest production moves it to the account', (
+    tester,
+  ) async {
+    final ref = await launch(tester);
+    final line = testLine('l1', 'To be');
+    await real(tester, () async {
+      await ref.read(productionsProvider.notifier).add(_production('p'));
+      setCurrentProduction(ref, _production('p'), script: testScript([line]));
+      await persistScript(ref);
+    });
+    await expectLater(
+      real(tester, () => shareLocalProduction(ref, _production('p'))),
+      throwsA(isA<ScriptCloudException>()),
+    );
+
+    final shared = await real(tester, () async {
+      await signIn(ref, 'anna');
+      return shareLocalProduction(ref, _production('p'));
+    });
+    expect(shared.organizerId, 'anna');
+    expect(shared.joinCode, hasLength(6));
+    expect(ref.read(currentProductionProvider)!.organizerId, 'anna');
+    expect(ref.read(productionsProvider).single.organizerId, 'anna');
+    // Not in the cloud yet, so the script waits for it.
+    expect(server.calls, isNot(contains('replace')));
+
+    // The server confirms the production.
+    await real(tester, () async {
+      await ProductionRepository(db).markProductionCloudCreateSynced('p');
+      // Nobody has to ask for the script: it follows by itself.
+      await ref.read(productionCloudCreationProvider.notifier).reload();
+      await pumpEventQueue(times: 200);
+    });
+    expect(server.texts('p'), ['To be']);
+  });
+
+  testWidgets('the demo is never shared, and reopening keeps its lines', (
+    tester,
+  ) async {
+    final ref = await launch(tester);
+    final demo = await real(tester, () async {
+      await signIn(ref, 'anna');
+      return DemoProductionService.instance.load(ref);
+    });
+    await expectLater(
+      real(tester, () => shareLocalProduction(ref, demo)),
+      throwsA(isA<ScriptCloudException>()),
+    );
+    final before = [
+      for (final line in ref.read(currentScriptProvider)!.lines) line.id,
+    ];
+    await real(tester, () => DemoProductionService.instance.load(ref));
+    expect([
+      for (final line in ref.read(currentScriptProvider)!.lines) line.id,
+    ], before);
+  });
+
+  testWidgets('a single invitation waits for a connection', (tester) async {
+    final ref = await launch(tester);
+    final rows = await real(tester, () async {
+      await signIn(ref, 'anna');
+      await ref
+          .read(productionsProvider.notifier)
+          .add(_production('p', organizer: 'anna'));
+      final cast = ref.read(castMembersProvider.notifier);
+      await cast.loadForProduction('p');
+      await cast.saveInvitation(
+        const CastMemberModel(
+          id: 'm1',
+          productionId: 'p',
+          characterName: 'HAMLET',
+          displayName: 'Ben',
+          role: CastRole.primary,
+        ),
+      );
+      return ProductionRepository(
+        db,
+        accountNamespace: 'anna',
+      ).getPendingCastInvitations();
+    });
+    expect(rows.single.localMemberId, 'm1');
+    expect(ref.read(castMembersProvider).single.displayName, 'Ben');
+  });
+
+  group('takes', () {
+    late ProductionRepository repository;
+    late RecordingsNotifier notifier;
+    setUp(() async {
+      repository = ProductionRepository(db);
+      notifier = RecordingsNotifier(repository);
+      addTearDown(notifier.dispose);
+      await repository.saveProduction(_production('p'));
+      await notifier.loadForProduction('p');
+    });
+
+    test('a new take is not marked with the upload of the old one', () async {
+      await notifier.add(_take('take1'));
+      await notifier.add(_take('take2'));
+      await notifier.markUploaded(
+        'p',
+        'l1',
+        'https://x/recordings/take1.m4a',
+        expectedRecordingId: 'take1',
+      );
+      expect(notifier.state['l1']!.remoteUrl, isNull);
+      expect((await repository.getRecordings('p'))['l1']!.remoteUrl, isNull);
+    });
+
+    test('a take without a production is an error, not a silent loss', () {
+      final homeless = RecordingsNotifier(repository);
+      addTearDown(homeless.dispose);
+      expect(homeless.add(_take('take1')), throwsStateError);
+    });
+  });
+}

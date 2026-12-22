@@ -1,6 +1,9 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:castcircle/data/database/app_database.dart'
+    show AppDatabase, RecordingDeleteRow;
+import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:castcircle/data/services/sync_queue.dart';
 
@@ -671,5 +674,209 @@ void main() {
       expect(queue.pending, isEmpty);
       expect(uploader.uploads.single.localPath, newPath);
     });
+  });
+
+  group('SyncQueue and deleted takes', () {
+    late AppDatabase db;
+    late List<String> deleted;
+    Object? deleteError;
+    String? me;
+
+    setUp(() {
+      db = AppDatabase.forTesting(NativeDatabase.memory());
+      deleted = [];
+      deleteError = null;
+      me = 'me';
+      queue = SyncQueue.forTesting(
+        uploader,
+        database: db,
+        currentUserId: () => me,
+        deleteFromCloud: (row) async {
+          if (deleteError case final error?) throw error;
+          deleted.add(row.audioUrl);
+        },
+      );
+    });
+    tearDown(() => db.close());
+
+    Future<void> enqueue([String line = 'line-1']) async => queue.enqueue(
+      productionId: 'prod-1',
+      characterName: 'HAMLET',
+      lineId: line,
+      localPath: await makeAudioFile(line),
+      durationMs: 1000,
+    );
+
+    test('cancel drops a waiting upload', () async {
+      uploader.ready = false;
+      await enqueue();
+      await queue.cancel('prod-1', 'line-1');
+      expect(queue.pendingCount, 0);
+      uploader.ready = true;
+      await queue.processQueue();
+      expect(uploader.uploads, isEmpty);
+    });
+
+    test('cancel drops a failed upload and leaves other lines', () async {
+      uploader.failUpload = true;
+      await enqueue();
+      await enqueue('line-2');
+      await queue.processQueue();
+      await queue.cancel('prod-1', 'line-1');
+      expect(queue.failed.single.lineId, 'line-2');
+    });
+
+    test('cancel during an upload removes the uploaded object', () async {
+      uploader.onUploadStarted = (_) =>
+          unawaited(queue.cancel('prod-1', 'line-1'));
+      await enqueue();
+      await queue.processQueue();
+      await pumpEventQueue();
+      expect(uploader.uploads, hasLength(1));
+      expect(uploader.savedUrls, isEmpty);
+      expect(uploader.discardedUrls, hasLength(1));
+      expect(queue.pendingCount, 0);
+    });
+
+    test('a deletion made offline survives a restart', () async {
+      uploader.ready = false;
+      await queue.deleteFromCloud(
+        productionId: 'prod-1',
+        lineId: 'line-1',
+        audioUrl: 'https://x/recordings/a.m4a',
+      );
+      expect(deleted, isEmpty);
+      expect(await queue.pendingCloudDeletes(), {'https://x/recordings/a.m4a'});
+      queue.reset();
+
+      uploader.ready = true;
+      queue = SyncQueue.forTesting(
+        uploader,
+        database: db,
+        currentUserId: () => me,
+        deleteFromCloud: (row) async => deleted.add(row.audioUrl),
+      );
+      await queue.processQueue();
+      expect(deleted, ['https://x/recordings/a.m4a']);
+      expect(await queue.pendingCloudDeletes(), isEmpty);
+    });
+
+    test('a refused deletion is kept and tried again', () async {
+      deleteError = StateError('no network');
+      await queue.deleteFromCloud(
+        productionId: 'prod-1',
+        lineId: 'line-1',
+        audioUrl: 'https://x/recordings/a.m4a',
+      );
+      await queue.processQueue();
+      expect(await queue.pendingCloudDeletes(), hasLength(1));
+      deleteError = null;
+      await queue.retryNow();
+      expect(deleted, hasLength(1));
+      expect(await queue.pendingCloudDeletes(), isEmpty);
+    });
+
+    test("another account does not carry out somebody's deletion", () async {
+      await db.addRecordingDelete(
+        const RecordingDeleteRow(
+          productionId: 'prod-1',
+          lineId: 'line-1',
+          userId: 'someone',
+          audioUrl: 'https://x/recordings/a.m4a',
+        ),
+      );
+      await queue.processQueue();
+      expect(deleted, isEmpty);
+      me = 'someone';
+      await queue.processQueue();
+      expect(deleted, hasLength(1));
+    });
+
+    test('a take waits for the account that recorded it', () async {
+      uploader.ready = false;
+      await enqueue();
+      me = 'someone';
+      uploader.ready = true;
+      await queue.processQueue();
+      expect(uploader.uploads, isEmpty);
+      expect(queue.pendingCount, 1);
+      me = 'me';
+      await queue.processQueue();
+      expect(uploader.uploads, hasLength(1));
+    });
+
+    test('a take from before accounts were stored goes to the owner of its '
+        'production', () async {
+      await db.customStatement(
+        'INSERT INTO productions (id, title, organizer_id, account_namespace) '
+        "VALUES ('prod-1', 'Hamlet', 'someone', 'someone')",
+      );
+      uploader.ready = false;
+      me = null;
+      await enqueue();
+      me = 'me';
+      uploader.ready = true;
+      await queue.processQueue();
+      expect(uploader.uploads, isEmpty);
+      me = 'someone';
+      await queue.processQueue();
+      expect(uploader.uploads.single.userId, 'someone');
+    });
+
+    test('takes for a production that is not shared wait for it', () async {
+      await db.customStatement(
+        'INSERT INTO productions (id, title, organizer_id) '
+        "VALUES ('prod-1', 'Hamlet', 'local')",
+      );
+      await enqueue();
+      await queue.processQueue();
+      expect(uploader.uploads, isEmpty);
+      expect(queue.pendingCount, 1);
+      await db.customStatement("UPDATE productions SET organizer_id = 'me'");
+      await queue.processQueue();
+      expect(uploader.uploads, hasLength(1));
+    });
+  });
+
+  test('a take whose file is gone is reported, also after a restart', () async {
+    final persistPath = '${tempDir.path}/sync_queue.json';
+    final path = await makeAudioFile('line-1');
+    final before = SyncQueue.forTesting(uploader, persistPath: persistPath);
+    uploader.ready = false;
+    before.enqueue(
+      productionId: 'prod-1',
+      characterName: 'HAMLET',
+      lineId: 'line-1',
+      localPath: path,
+      durationMs: 1,
+    );
+    await before.flushPersistence();
+    before.reset();
+    await File(path).delete();
+
+    final missing = <String>[];
+    queue = SyncQueue.forTesting(uploader, persistPath: persistPath);
+    await queue.processQueue(); // read before anybody listens
+    queue.onFileMissing = (job) => missing.add(job.lineId);
+    await queue.processQueue();
+    expect(missing, ['line-1']);
+  });
+
+  test('giving up is not final: retryNow starts over', () async {
+    uploader.failUpload = true;
+    queue.enqueue(
+      productionId: 'prod-1',
+      characterName: 'HAMLET',
+      lineId: 'line-1',
+      localPath: await makeAudioFile('line-1'),
+      durationMs: 1,
+    );
+    for (var i = 0; i < 6; i++) {
+      await queue.retryNow();
+    }
+    uploader.failUpload = false;
+    await queue.retryNow();
+    expect(uploader.uploads, hasLength(1));
+    expect(queue.pendingCount, 0);
   });
 }
