@@ -72,8 +72,12 @@ class ProductionRepository {
         createdAt: Value(production.createdAt),
       );
 
-  Future<void> deleteProduction(String id) async {
-    final recordings = await _db.getRecordingsForProduction(id);
+  /// Remove a production from this device. With [forEveryone] false the user
+  /// only left it: what other accounts on this device have in it stays.
+  Future<void> deleteProduction(String id, {bool forEveryone = true}) async {
+    final recordings = forEveryone
+        ? await _db.getRecordingsForProduction(id)
+        : await _db.getRecordingsOf(id, accountNamespace);
     final paths = [
       for (final recording in recordings)
         await _resolveRecordingPath(recording.localPath),
@@ -82,10 +86,15 @@ class ProductionRepository {
     // The relational state is the source of truth and commits atomically.
     // Files are only unlinked after commit so a failed transaction leaves a
     // completely usable production.
-    await _db.deleteProductionWithRelations(id);
+    var gone = true;
+    if (forEveryone) {
+      await _db.deleteProductionWithRelations(id);
+    } else {
+      gone = await _db.leaveProduction(id, accountNamespace);
+    }
 
     try {
-      await ScriptBackup.delete(id);
+      if (gone) await ScriptBackup.delete(id);
     } catch (error) {
       DebugLogService.instance.logError(
         LogCategory.error,
@@ -262,10 +271,14 @@ class ProductionRepository {
 
   /// Write only the lines that differ from what is stored. The position in
   /// [lines] is stored as the order, so two lines can never share one.
+  ///
+  /// A line belongs to one production. An earlier version could store some
+  /// under the wrong one; only the cloud is trusted to [takeOver] those.
   Future<void> _writeScriptLines(
     String productionId,
-    List<models.ScriptLine> lines,
-  ) async {
+    List<models.ScriptLine> lines, {
+    bool takeOver = false,
+  }) async {
     final stored = {
       for (final row in await _db.getScriptLines(productionId)) row.id: row,
     };
@@ -297,7 +310,7 @@ class ProductionRepository {
       if (before != row) changed.add(row.toCompanion(false));
     }
     final foreign = await _db.findForeignScriptLines(productionId, added);
-    if (foreign.isNotEmpty) {
+    if (foreign.isNotEmpty && !takeOver) {
       throw StateError(
         '${foreign.length} script lines belong to another production',
       );
@@ -377,7 +390,7 @@ class ProductionRepository {
   }) => _db.transaction(() async {
     final unsynced = await getScriptPush(productionId);
     if (unsynced != null && unsynced.account != account) return false;
-    await _writeScriptLines(productionId, lines);
+    await _writeScriptLines(productionId, lines, takeOver: true);
     await _writeScenes(productionId, scenes);
     await _saveSyncState(
       productionId,
@@ -520,7 +533,10 @@ class ProductionRepository {
   Future<Map<String, models.Recording>> getRecordings(
     String productionId,
   ) async {
-    final rows = await _db.getRecordingsForProduction(productionId);
+    final rows = await _db.getRecordingsOf(
+      productionId,
+      accountNamespace,
+    );
     final map = <String, models.Recording>{};
     for (final row in rows) {
       map[row.scriptLineId] = _recordingFromRow(
@@ -546,12 +562,24 @@ class ProductionRepository {
         durationMs: Value(recording.durationMs),
         recordedAt: Value(recording.recordedAt),
       ),
+      accountNamespace: accountNamespace,
     );
   }
 
-  Future<void> deleteRecording(String id) async {
+  /// Returns the cloud URL the take had by now; an upload may have finished
+  /// just before.
+  Future<String?> deleteRecording(String id) => _db.transaction(() async {
+    final url = (await _db.getRecording(id))?.remoteUrl;
     await _db.deleteRecording(id);
-  }
+    return url;
+  });
+
+  /// Whether this account has a take of [scriptLineId].
+  Future<bool> hasRecording(String productionId, String scriptLineId) async =>
+      (await _db.getRecordingsOf(
+        productionId,
+        accountNamespace,
+      )).any((row) => row.scriptLineId == scriptLineId);
 
   /// Queue the deletion of a take's cloud copy, so it happens even if the app
   /// is offline or closed right after.

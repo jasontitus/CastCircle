@@ -647,7 +647,9 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     if (ref.read(currentProductionProvider)?.id == production.id) {
       RecordingSyncService.instance.unsubscribe();
     }
-    await ref.read(productionsProvider.notifier).remove(production.id);
+    await ref
+        .read(productionsProvider.notifier)
+        .remove(production.id, forEveryone: mine || !cloudBacked);
     try {
       await RecordingSyncService.instance.clearCache(production.id);
     } catch (error, stack) {

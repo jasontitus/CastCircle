@@ -1198,6 +1198,16 @@ class ScriptSaver with WidgetsBindingObserver {
     }
   }
 
+  /// The production is being removed from this device; an edit still waiting
+  /// would store its script again.
+  void forgetProduction(String productionId) {
+    _pending.remove(productionId);
+    _refused.remove(productionId);
+    _removalsConfirmed.remove(productionId);
+    _issues.remove(productionId);
+    _lastAccount.remove(productionId);
+  }
+
   /// Store everything the leaving account still has in memory. The edits stay
   /// queued for that account; nobody else can send them.
   Future<void> prepareForSignOut() async {

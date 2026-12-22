@@ -265,6 +265,10 @@ class RecordingSyncService {
   Future<void> Function(String lineId, String remoteUrl, String recordingId)?
   onLocalUploaded;
 
+  /// Called after [onLocalUploaded] with a take this device put in the cloud. It
+  /// may have been deleted here while it was being sent.
+  Future<void> Function(String lineId, String remoteUrl)? removeIfDeleted;
+
   /// A downloaded take was deleted by its owner and is gone from the cache.
   void Function(String lineId)? onRecordingRemoved;
 
@@ -333,6 +337,9 @@ class RecordingSyncService {
     required Map<String, Recording> localRecordings,
     String? myUserId,
   }) async {
+    // Another production's sync replaces these while this one still runs.
+    final onLocalUploaded = this.onLocalUploaded;
+    final removeIfDeleted = this.removeIfDeleted;
     // Restore the on-disk cache index first so already-downloaded files are
     // recognized (and skipped) instead of re-downloaded.
     await hydrateCache();
@@ -415,7 +422,8 @@ class RecordingSyncService {
     // ── Upload local recordings that are missing or newer in cloud ──
     var missingFiles = 0;
     final toUpload = <MapEntry<String, Recording>>[];
-    final toStampLocally = <({Recording recording, String url})>[];
+    final toStampLocally =
+        <({Recording recording, String url, bool sameTake})>[];
     for (final entry in localRecordings.entries) {
       final recording = entry.value;
 
@@ -431,7 +439,14 @@ class RecordingSyncService {
         if (cloudUrl != null && cloudUrl.isNotEmpty) {
           // A prior run may have completed the cloud upload but died or failed
           // while stamping Drift. Retry only that local persistence step.
-          toStampLocally.add((recording: recording, url: cloudUrl));
+          final ahead =
+              _parseTimestamp(cloud['recorded_at']) -
+              recording.recordedAt.millisecondsSinceEpoch;
+          toStampLocally.add((
+            recording: recording,
+            url: cloudUrl,
+            sameTake: ahead < 1000, // stored here in whole seconds
+          ));
         }
         continue;
       }
@@ -460,6 +475,9 @@ class RecordingSyncService {
           entry.url,
           recording.id,
         );
+        if (entry.sameTake) {
+          await removeIfDeleted?.call(recording.scriptLineId, entry.url);
+        }
       } catch (e) {
         localStampFailures++;
         _dlog.logError(
@@ -494,6 +512,7 @@ class RecordingSyncService {
         cloudSaved = true;
         uploaded++;
         await onLocalUploaded?.call(lineId, url, recording.id);
+        await removeIfDeleted?.call(lineId, url);
         _dlog.log(
           LogCategory.general,
           'RecordingSync: upload complete line=$lineId',

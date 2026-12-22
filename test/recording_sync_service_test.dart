@@ -785,6 +785,33 @@ void main() {
       expect(stamped, [take.id]);
     });
 
+    test('each upload, also one confirmed later, is checked for a deletion '
+        'meanwhile', () async {
+      final service = deviceFor('phone');
+      cloud.userId = 'me';
+      final take = await makeLocalRecording('phone', 'l1', 'A');
+      final events = <String>[];
+      service
+        ..onLocalUploaded = ((line, _, _) async => events.add('stamp $line'))
+        ..removeIfDeleted = (line, url) async => events.add('check $line $url');
+      Future<void> sync(Recording take) => service.syncForProduction(
+        productionId: productionId,
+        localRecordings: {take.scriptLineId: take},
+      );
+      await sync(take);
+      final url = cloud.rows.single['audio_url'];
+      expect(events, ['stamp l1', 'check l1 $url']);
+
+      events.clear();
+      await sync(take); // the reply had been lost
+      expect(events, ['stamp l1', 'check l1 $url']);
+
+      // A newer take from another device is not the one that was deleted.
+      events.clear();
+      await sync(take.copyWith(recordedAt: DateTime(2026, 4)));
+      expect(events, ['stamp l1']);
+    });
+
     test('a take its owner deleted leaves the phone', () async {
       share('l1');
       share('l2');

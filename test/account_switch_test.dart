@@ -322,6 +322,64 @@ void main() {
     expect(ref.read(castMembersProvider).single.displayName, 'Ben');
   });
 
+  testWidgets('two people see their own takes', (tester) async {
+    final ref = await launch(tester);
+    Future<List<String>> takesOf(String user) async {
+      await signIn(ref, user);
+      await ref.read(productionsProvider.notifier).addAll([
+        _production('p', organizer: 'anna'),
+      ]);
+      ref.read(currentProductionProvider.notifier).state = _production('p');
+      await ref.read(recordingsProvider.notifier).loadForProduction('p');
+      return [for (final take in ref.read(recordingsProvider).values) take.id];
+    }
+
+    await real(tester, () async {
+      expect(await takesOf('anna'), isEmpty);
+      await ref.read(recordingsProvider.notifier).add(_take('annas'));
+      await signOut(ref);
+      expect(await takesOf('ben'), isEmpty);
+      await ref.read(recordingsProvider.notifier).add(_take('bens'));
+      await signOut(ref);
+      expect(await takesOf('anna'), ['annas']);
+      await signOut(ref);
+      expect(await takesOf('ben'), ['bens']);
+    });
+  });
+
+  testWidgets('removing a production ends its uploads and waiting edits', (
+    tester,
+  ) async {
+    final ref = await launch(tester);
+    await real(tester, () async {
+      await signIn(ref, 'anna');
+      final production = _production('p', organizer: 'anna');
+      await ref.read(productionsProvider.notifier).add(production);
+      ref
+          .read(syncQueueProvider)
+          .enqueue(
+            productionId: 'p',
+            characterName: 'HAMLET',
+            lineId: 'l1',
+            localPath: (File('${documents.path}/a.m4a')..createSync()).path,
+            durationMs: 1,
+          );
+      final saver = ref.read(scriptSaverProvider)
+        ..schedule(
+          production,
+          testScript([testLine('l1', 'To be')]),
+          const Duration(hours: 1),
+        );
+      await ref.read(productionsProvider.notifier).remove('p');
+      await saver.flush();
+
+      expect(ref.read(syncQueueProvider).pendingCount, 0);
+      final repository = ProductionRepository(db, accountNamespace: 'anna');
+      expect(await repository.getScriptLines('p'), isEmpty);
+      expect(await repository.getScriptPushes('anna'), isEmpty);
+    });
+  });
+
   group('takes', () {
     late ProductionRepository repository;
     late RecordingsNotifier notifier;
@@ -344,6 +402,53 @@ void main() {
       );
       expect(notifier.state['l1']!.remoteUrl, isNull);
       expect((await repository.getRecordings('p'))['l1']!.remoteUrl, isNull);
+    });
+
+    group('deleted while a background upload was running', () {
+      const url = 'https://x/recordings/take1.m4a';
+      late SyncQueue queue;
+
+      setUp(() async {
+        await repository.saveProduction(_production('p', organizer: 'anna'));
+        queue = SyncQueue.forTesting(
+          _Uploads(),
+          database: db,
+          currentUserId: () => 'anna',
+        );
+        addTearDown(queue.reset);
+      });
+
+      Future<Set<String>> uploaded() async {
+        await deleteCloudCopyIfTakeIsGone(
+          repository: repository,
+          queue: queue,
+          productionId: 'p',
+          lineId: 'l1',
+          audioUrl: url,
+          userId: 'anna',
+        );
+        return queue.pendingCloudDeletes();
+      }
+
+      test('the cloud copy goes too', () async {
+        await notifier.add(_take('take1'));
+        expect(await uploaded(), isEmpty);
+        await notifier.remove('l1');
+        expect(await uploaded(), {url});
+      });
+
+      test('a newer take replaces it by itself', () async {
+        await notifier.add(_take('take1'));
+        await notifier.remove('l1');
+        await notifier.add(_take('take2'));
+        expect(await uploaded(), isEmpty);
+      });
+
+      test('leaving the production is not deleting the take', () async {
+        await notifier.add(_take('take1'));
+        await repository.deleteProduction('p');
+        expect(await uploaded(), isEmpty);
+      });
     });
 
     test('a take without a production is an error, not a silent loss', () {

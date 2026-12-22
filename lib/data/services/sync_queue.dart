@@ -47,6 +47,9 @@ class SyncJob {
   /// only remains until its uploaded objects are cleaned up.
   bool cancelled;
 
+  /// The production was removed while this job was running.
+  bool productionGone = false;
+
   SyncJob({
     required this.id,
     required this.productionId,
@@ -456,6 +459,10 @@ class SyncQueue {
 
   static final instance = SyncQueue._();
 
+  @visibleForTesting
+  static SyncQueuePersistence databasePersistence(AppDatabase db) =>
+      _DatabaseSyncQueuePersistence(db).._legacyChecked = true;
+
   final RecordingUploader _uploader;
   final SyncQueuePersistence _persistence;
   final Duration _persistenceRetryDelay;
@@ -507,12 +514,18 @@ class SyncQueue {
   static const _quickAttempts = 5;
   static const _slowRetry = Duration(minutes: 10);
 
+  /// Takes made after a session ended (expired, revoked) are still those of the
+  /// account that was signed in, until it signs out.
+  String? _lastUserId;
+  String? get _account => _lastUserId = _currentUserId() ?? _lastUserId;
+
   /// Jobs waiting for their account or their production, not for a retry.
   Set<SyncJob> _held = {};
   bool _deletesRemain = false;
   bool _deletesAdded = false;
 
   void start() {
+    _lastUserId = _currentUserId();
     final previous = _connectivitySub;
     if (previous != null) unawaited(previous.cancel());
     _connectivitySub = _connectivityChanges.listen((results) {
@@ -543,6 +556,7 @@ class SyncQueue {
   /// out must pause unsynced work, never silently purge it.
   Future<void> teardownAccount() async {
     stop();
+    _lastUserId = null;
     onUploaded = null;
     onGaveUp = null;
     onFileMissing = null;
@@ -559,7 +573,7 @@ class SyncQueue {
   }) {
     // The demo exists on this device only.
     if (productionId == DemoProductionService.productionId) return;
-    final userId = _currentUserId();
+    final userId = _account;
     bool sameLine(SyncJob job) => job.isTakeOf(productionId, lineId, userId);
     final priorJobs = [..._pending.where(sameLine), ..._failed.where(sameLine)];
     final replaced = priorJobs.isNotEmpty;
@@ -673,6 +687,10 @@ class SyncQueue {
 
           if (job.remoteUrl == null) {
             final url = await _uploader.upload(job);
+            if (job.productionGone) {
+              await _uploader.discardUpload(job, url); // once is enough
+              continue;
+            }
             if (!_pending.contains(job)) {
               SyncJob? replacement;
               for (final candidate in _pending) {
@@ -831,8 +849,13 @@ class SyncQueue {
   Future<Set<SyncJob>> _jobsOnHold() async {
     final me = _currentUserId();
     final localOnly = await _database?.loadProductionsNotInCloud() ?? const {};
-    // Jobs queued by older versions do not say whose they are; the production
-    // does.
+    // Jobs queued by older versions, or while signed out, do not say whose they
+    // are. The take does, or else the production.
+    for (final job in _pending.toList()) {
+      final take = job.userId == null ? job.recordingId : null;
+      if (take == null) continue;
+      job.userId = (await _database?.getRecording(take))?.owner;
+    }
     final others = me == null || _pending.every((job) => job.userId != null)
         ? const <String>{}
         : await _database?.loadProductionsOfOtherAccounts(me) ?? const {};
@@ -869,7 +892,7 @@ class SyncQueue {
   /// soon as there is a connection.
   Future<void> cancel(String productionId, String lineId) async {
     await _restorePersisted();
-    final me = _currentUserId();
+    final me = _account;
     bool isTake(SyncJob job) => job.isTakeOf(productionId, lineId, me);
     final jobs = [..._pending.where(isTake), ..._failed.where(isTake)];
     for (final job in jobs) {
@@ -916,7 +939,7 @@ class SyncQueue {
     required String audioUrl,
     String? userId,
   }) async {
-    final owner = userId ?? _currentUserId();
+    final owner = userId ?? _account;
     if (owner == null) return; // signed out: nothing of ours is in the cloud
     final row = RecordingDeleteRow(
       productionId: productionId,
@@ -929,6 +952,24 @@ class SyncQueue {
     await database.addRecordingDelete(row);
     _deletesAdded = true;
     if (!_processing) unawaited(_processQueue());
+  }
+
+  /// Drop the uploads of a production that is removed from this device, or only
+  /// those of [onlyUser], who left it. Deletions already asked for still go.
+  Future<void> forgetProduction(String productionId, {String? onlyUser}) async {
+    await _restorePersisted();
+    bool isGone(SyncJob job) =>
+        job.productionId == productionId &&
+        (onlyUser == null || job.userId == null || job.userId == onlyUser);
+    final jobs = [..._pending.where(isGone), ..._failed.where(isGone)];
+    for (final job in jobs) {
+      job.productionGone = true;
+      _pending.remove(job);
+      _failed.remove(job);
+      _queueDelete(job.queueKey);
+    }
+    _filesMissing.removeWhere(isGone);
+    await _drainPersistence();
   }
 
   /// Cloud URLs of deleted takes that are still waiting to be removed.

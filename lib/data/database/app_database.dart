@@ -92,6 +92,11 @@ class Recordings extends Table {
   IntColumn get durationMs => integer()();
   DateTimeColumn get recordedAt => dateTime().withDefault(currentDateAndTime)();
 
+  /// The account that recorded the take. Two people can share a device and a
+  /// production, each with a take of the same line. Null for takes made while
+  /// signed out; like the production, they go to the account that signs in.
+  TextColumn get owner => text().nullable()();
+
   @override
   Set<Column> get primaryKey => {id};
 }
@@ -678,6 +683,24 @@ class AppDatabase extends _$AppDatabase {
             AND organizer_id NOT IN ('', 'local')
         """);
       }
+      if (from < 13) {
+        await _ensureColumn(
+          'recordings',
+          'owner',
+          () => migrator.addColumn(recordings, recordings.owner),
+        );
+        // Until now a production's takes were those of its account.
+        await customStatement("""
+          UPDATE recordings SET owner = (
+            SELECT account_namespace FROM productions
+            WHERE productions.id = recordings.production_id
+          )
+          WHERE owner IS NULL AND production_id IN (
+            SELECT id FROM productions
+            WHERE account_namespace NOT IN ('__guest__', '__legacy__')
+          )
+        """);
+      }
       await _ensureAuxiliarySchema();
     },
   );
@@ -714,6 +737,16 @@ class AppDatabase extends _$AppDatabase {
   /// outside this transaction in the repository.
   Future<void> deleteProductionWithRelations(String id) =>
       transaction(() async {
+        // The key of a queued upload starts with its production.
+        await customUpdate(
+          "DELETE FROM sync_queue_jobs WHERE substr(queue_key, 1, "
+          "length(?1) + 1) = ?1 || '/'",
+          variables: [Variable.withString(id)],
+        );
+        await customUpdate(
+          'DELETE FROM recording_delete_outbox WHERE production_id = ?',
+          variables: [Variable.withString(id)],
+        );
         await deleteRecordingsForProduction(id);
         await deleteScriptLinesForProduction(id);
         await deleteScenesForProduction(id);
@@ -738,7 +771,6 @@ class AppDatabase extends _$AppDatabase {
           'DELETE FROM stt_legacy_migrations WHERE production_id = ?',
           variables: [Variable.withString(id)],
         );
-        // recording_delete_outbox stays: those cloud takes still have to go.
         await customUpdate(
           'DELETE FROM script_push_outbox WHERE production_id = ?',
           variables: [Variable.withString(id)],
@@ -754,6 +786,51 @@ class AppDatabase extends _$AppDatabase {
           );
         }
       });
+
+  /// Take [account] out of a production that still exists for others. Another
+  /// account on this device may have takes or script changes in it, perhaps not
+  /// sent yet; the production is then handed to that account. Without one it is
+  /// deleted and this returns true. Cloud takes [account] asked to delete
+  /// still go.
+  Future<bool> leaveProduction(String id, String account) => transaction(
+    () async {
+      final variables = [Variable.withString(id), Variable.withString(account)];
+      final others = await customSelect(
+        'SELECT account FROM script_push_outbox '
+        'WHERE production_id = ?1 AND account != ?2 '
+        'UNION ALL SELECT owner FROM recordings '
+        'WHERE production_id = ?1 AND owner != ?2 LIMIT 1',
+        variables: variables,
+      ).get();
+      if (others.isEmpty) {
+        final deletes = (await loadRecordingDeletes()).where(
+          (row) => row.productionId == id,
+        );
+        await deleteProductionWithRelations(id);
+        for (final row in deletes) {
+          await addRecordingDelete(row);
+        }
+        return true;
+      }
+      await (delete(recordings)..where(
+            (r) =>
+                r.productionId.equals(id) &
+                (r.owner.isNull() | r.owner.equals(account)),
+          ))
+          .go();
+      await customUpdate(
+        'DELETE FROM script_push_outbox '
+        'WHERE production_id = ?1 AND account = ?2',
+        variables: variables,
+      );
+      await (update(productions)..where((p) => p.id.equals(id))).write(
+        ProductionsCompanion(
+          accountNamespace: Value(others.single.read<String>('account')),
+        ),
+      );
+      return false;
+    },
+  );
 
   /// Move guest and unclaimed legacy productions into [userId]'s namespace after sign-in.
   /// Claims rows the user organizes, rows they joined as cast, and rows
@@ -783,6 +860,13 @@ class AppDatabase extends _$AppDatabase {
           Variable.withString(userId),
         ],
         updates: {productions},
+      );
+      await customUpdate(
+        'UPDATE recordings SET owner = ?1 WHERE owner IS NULL AND '
+        'production_id IN '
+        '(SELECT id FROM productions WHERE account_namespace = ?1)',
+        variables: [Variable.withString(userId)],
+        updates: {recordings},
       );
     });
   }
@@ -867,27 +951,73 @@ class AppDatabase extends _$AppDatabase {
 
   // ── Recordings ──────────────────────────────────────
 
+  /// The takes of everybody who uses this device.
   Future<List<Recording>> getRecordingsForProduction(String productionId) =>
       (select(
         recordings,
       )..where((r) => r.productionId.equals(productionId))).get();
 
-  /// Insert a recording, replacing any existing one for the same
+  /// The account whose takes these are for somebody using [accountNamespace],
+  /// or null. A signed-out person only has a production of an account open when
+  /// that account's session has just ended.
+  Expression<String> _takeOwner(String productionId, String accountNamespace) {
+    if (accountNamespace != '__guest__') return Constant(accountNamespace);
+    return subqueryExpression(
+      selectOnly(productions)
+        ..addColumns([productions.accountNamespace])
+        ..where(
+          productions.id.equals(productionId) &
+              productions.accountNamespace.isNotIn(['__guest__', '__legacy__']),
+        ),
+    );
+  }
+
+  /// The takes of one account, and those that are nobody's yet; the latest
+  /// last.
+  Future<List<Recording>> getRecordingsOf(
+    String productionId,
+    String accountNamespace,
+  ) =>
+      (select(recordings)
+            ..where(
+              (r) =>
+                  r.productionId.equals(productionId) &
+                  (r.owner.isNull() |
+                      r.owner.equalsExp(
+                        _takeOwner(productionId, accountNamespace),
+                      )),
+            )
+            ..orderBy([(r) => OrderingTerm.asc(r.recordedAt)]))
+          .get();
+
+  Future<Recording?> getRecording(String id) =>
+      (select(recordings)..where((r) => r.id.equals(id))).getSingleOrNull();
+
+  /// Insert a recording, replacing its owner's existing one for the same
   /// (production, line). The primary key is the random `id`, so each re-record
   /// gets a new id and `insertOrReplace` alone would pile up duplicate rows for
   /// the same line. The app treats recordings as one-per-line (see
   /// RecordingsNotifier's `Map<lineId, Recording>`), so we delete the line's
   /// prior row(s) first — atomically, in a transaction. Castmates' recordings
   /// live in the in-memory sync cache, not this table, so they're unaffected.
-  Future<int> insertRecording(RecordingsCompanion entry) async {
+  Future<int> insertRecording(
+    RecordingsCompanion entry, {
+    String accountNamespace = '__guest__',
+  }) async {
     return transaction(() async {
       if (entry.productionId.present && entry.scriptLineId.present) {
+        final owner = _takeOwner(entry.productionId.value, accountNamespace);
         await (delete(recordings)..where(
               (r) =>
                   r.productionId.equals(entry.productionId.value) &
-                  r.scriptLineId.equals(entry.scriptLineId.value),
+                  r.scriptLineId.equals(entry.scriptLineId.value) &
+                  (r.owner.isNull() | r.owner.equalsExp(owner)),
             ))
             .go();
+        return into(recordings).insert(
+          RawValuesInsertable({...entry.toColumns(false), 'owner': owner}),
+          mode: InsertMode.insertOrReplace,
+        );
       }
       return into(recordings).insert(entry, mode: InsertMode.insertOrReplace);
     });

@@ -140,9 +140,15 @@ class _DeleteAccountScreenState extends ConsumerState<DeleteAccountScreen> {
     // Back is held while deleting, so this State outlives the request.
     if (!mounted) return;
     final productions = ref.read(productionsProvider.notifier);
+    final account = ref.read(activeAccountNamespaceProvider);
     for (final production in [...ref.read(productionsProvider)]) {
       try {
-        await productions.remove(production.id);
+        await productions.remove(
+          production.id,
+          forEveryone:
+              production.organizerId == account ||
+              isOnThisDeviceOnly(production),
+        );
       } catch (error, stack) {
         _log('Removing a deleted account\'s production failed', error, stack);
       }

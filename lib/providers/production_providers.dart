@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:connectivity_plus/connectivity_plus.dart';
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter/material.dart' show SnackBar, Text;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/legacy.dart';
@@ -24,6 +25,7 @@ import '../data/services/voice_config_service.dart';
 import '../data/services/analytics_service.dart';
 import '../data/services/perf_service.dart';
 import '../data/services/supabase_service.dart';
+import '../data/services/sync_queue.dart';
 import '../data/services/recording_sync_service.dart';
 import '../main.dart';
 import '../core/toast.dart';
@@ -115,10 +117,16 @@ final productionCloudCreationProvider =
     >(
       // Watched, here and below: a notifier kept across an account change would
       // go on reading and writing the previous account's rows.
-      (ref) => ProductionCloudCreationNotifier(
-        ref.watch(productionRepositoryProvider),
-        ref.read(connectivityChangesProvider),
-      ),
+      (ref) {
+        final repository = ref.watch(productionRepositoryProvider);
+        final container = ref.container;
+        return ProductionCloudCreationNotifier(
+          repository,
+          ref.read(connectivityChangesProvider),
+          stopWork: (id) =>
+              _stopWork(container, repository, id, forEveryone: true),
+        );
+      },
     );
 
 /// The list of productions the user has.
@@ -126,14 +134,46 @@ final productionsProvider =
     StateNotifierProvider<ProductionsNotifier, List<Production>>((ref) {
       final repo = ref.watch(productionRepositoryProvider);
       final cloudCreates = ref.watch(productionCloudCreationProvider.notifier);
-      return ProductionsNotifier(repo, cloudCreates);
+      final container = ref.container;
+      return ProductionsNotifier(
+        repo,
+        cloudCreates,
+        stopWork: (id, {required forEveryone}) =>
+            _stopWork(container, repo, id, forEveryone: forEveryone),
+      );
     });
+
+/// End what still runs for a production before it is removed: its uploads would
+/// find no file, and an edit would store its script again.
+Future<void> _stopWork(
+  ProviderContainer container,
+  ProductionRepository repository,
+  String productionId, {
+  required bool forEveryone,
+}) {
+  container.read(scriptSaverProvider).forgetProduction(productionId);
+  return container
+      .read(syncQueueProvider)
+      .forgetProduction(
+        productionId,
+        onlyUser: forEveryone ? null : repository.accountNamespace,
+      );
+}
 
 class ProductionsNotifier extends StateNotifier<List<Production>> {
   final ProductionRepository _repo;
   final ProductionCloudCreationNotifier _cloudCreates;
 
-  ProductionsNotifier(this._repo, this._cloudCreates) : super([]) {
+  /// Ends a production's uploads and edits.
+  final Future<void> Function(String id, {required bool forEveryone})?
+  _stopWork;
+
+  ProductionsNotifier(
+    this._repo,
+    this._cloudCreates, {
+    Future<void> Function(String id, {required bool forEveryone})? stopWork,
+  }) : _stopWork = stopWork,
+       super([]) {
     _cloudCreates.onProductionDeleted = (id) {
       if (!mounted) return;
       state = state.where((production) => production.id != id).toList();
@@ -212,9 +252,12 @@ class ProductionsNotifier extends StateNotifier<List<Production>> {
   Future<void> cloudDeletionCommitted(String id) =>
       _cloudCreates.cloudDeletionCommitted(id);
 
-  Future<void> remove(String id) async {
+  /// Remove a production from this device. [forEveryone] is false when the user
+  /// only left it: other accounts on this device then keep their work in it.
+  Future<void> remove(String id, {bool forEveryone = true}) async {
     await _cloudCreates.beginDeletion(id);
-    await _repo.deleteProduction(id);
+    await _stopWork?.call(id, forEveryone: forEveryone);
+    await _repo.deleteProduction(id, forEveryone: forEveryone);
     _cloudCreates.completeDeletion(id);
     if (!mounted) return;
     state = state.where((p) => p.id != id).toList();
@@ -228,10 +271,16 @@ class ProductionsNotifier extends StateNotifier<List<Production>> {
 
 class ProductionCloudCreationNotifier
     extends StateNotifier<Map<String, ProductionCloudCreateRow>> {
-  ProductionCloudCreationNotifier(this._repo, this._connectivityChanges)
-    : super({}) {
+  ProductionCloudCreationNotifier(
+    this._repo,
+    this._connectivityChanges, {
+    Future<void> Function(String id)? stopWork,
+  }) : _stopWork = stopWork,
+       super({}) {
     unawaited(_initialize());
   }
+
+  final Future<void> Function(String id)? _stopWork;
 
   final ProductionRepository _repo;
   final Stream<List<ConnectivityResult>> _connectivityChanges;
@@ -281,6 +330,7 @@ class ProductionCloudCreationNotifier
   Future<void> _resumeDeletion(String productionId) async {
     try {
       await SupabaseService.instance.deleteProductionEverywhere(productionId);
+      await _stopWork?.call(productionId);
       await _repo.deleteProduction(productionId);
       if (!mounted) return;
       state = Map.from(state)..remove(productionId);
@@ -532,7 +582,8 @@ class RecordingsNotifier extends StateNotifier<Map<String, Recording>> {
     state = {...state, recording.scriptLineId: recording};
   }
 
-  Future<void> remove(String scriptLineId) async {
+  /// Delete a take on this device. Returns its cloud URL, if it had one.
+  Future<String?> remove(String scriptLineId) async {
     final recording = state[scriptLineId];
     // State first, synchronously: the recordings browser calls this from
     // Dismissible.onDismissed, and the row must leave the tree this frame
@@ -541,10 +592,10 @@ class RecordingsNotifier extends StateNotifier<Map<String, Recording>> {
     // reappears on the next load instead of dangling file-less.
     _changes++;
     state = Map.from(state)..remove(scriptLineId);
-    if (recording != null) {
-      await _repo.deleteRecording(recording.id);
-      _changes++;
-    }
+    if (recording == null) return null;
+    final remoteUrl = await _repo.deleteRecording(recording.id);
+    _changes++;
+    return remoteUrl;
   }
 
   /// Drop a downloaded take from the in-memory map.
@@ -1113,6 +1164,28 @@ void _toastUploadProblem(String message) {
   );
 }
 
+/// A background upload does not stop when its take is deleted, so look once it
+/// is done. A newer take of the line replaces the old one by itself.
+@visibleForTesting
+Future<void> deleteCloudCopyIfTakeIsGone({
+  required ProductionRepository repository,
+  required SyncQueue queue,
+  required String productionId,
+  required String lineId,
+  required String audioUrl,
+  required String userId,
+}) async {
+  // Whoever leaves a production does not delete their takes.
+  if (await repository.getProduction(productionId) == null) return;
+  if (await repository.hasRecording(productionId, lineId)) return;
+  await queue.deleteFromCloud(
+    productionId: productionId,
+    lineId: lineId,
+    audioUrl: audioUrl,
+    userId: userId,
+  );
+}
+
 void launchRecordingSync(WidgetRef ref, String productionId, int runToken) {
   bool isCurrent() => RecordingSyncService.instance.isProductionRunCurrent(
     productionId,
@@ -1126,6 +1199,8 @@ void launchRecordingSync(WidgetRef ref, String productionId, int runToken) {
     return;
   }
   final userId = SupabaseService.instance.currentUser?.id;
+  final repository = ref.read(productionRepositoryProvider);
+  final queue = ref.read(syncQueueProvider);
 
   _reportUploads(ref);
 
@@ -1154,13 +1229,24 @@ void launchRecordingSync(WidgetRef ref, String productionId, int runToken) {
             expectedRecordingId: recordingId,
           );
     }
+    ..removeIfDeleted = (lineId, url) async {
+      if (userId == null) return;
+      await deleteCloudCopyIfTakeIsGone(
+        repository: repository,
+        queue: queue,
+        productionId: productionId,
+        lineId: lineId,
+        audioUrl: url,
+        userId: userId,
+      );
+    }
     ..onRecordingRemoved = (lineId) {
       if (isCurrent()) {
         ref.read(understudyRecordingsProvider.notifier).forget(lineId);
       }
     }
     ..characterForLine = _speakerLookup(ref)
-    ..pendingCloudDeletes = ref.read(syncQueueProvider).pendingCloudDeletes
+    ..pendingCloudDeletes = queue.pendingCloudDeletes
     ..subscribe(productionId: productionId, myUserId: userId);
 
   // Full sync in the background — don't block. The caller (app.dart's
