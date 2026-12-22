@@ -74,6 +74,7 @@ class TtsService {
   final Map<String, Map<String, String>> _characterSystemVoices = {};
   final Map<String, double> _characterPitches = {}; // gender-based pitch
   List<dynamic> _availableSystemVoices = [];
+  String _systemLocale = 'en-US';
 
   // Kokoro MLX state
   bool _kokoroLoaded = false;
@@ -153,6 +154,7 @@ class TtsService {
   /// Set the system TTS language to match the production locale.
   /// Also refreshes and logs the filtered voice pool for diagnostics.
   Future<void> setLocale(String locale) async {
+    _systemLocale = locale;
     await _systemTts.setLanguage(locale);
     _availableSystemVoices = await _systemTts.getVoices as List<dynamic>;
     // Log available voices for the locale so we can debug accent/gender issues
@@ -472,32 +474,7 @@ class TtsService {
     // Also assign a system TTS voice as fallback, filtered by locale and gender
     if (_availableSystemVoices.isNotEmpty) {
       final targetLocale = locale ?? 'en-US';
-      // Filter voices matching the requested locale (e.g. en-GB, en-US)
-      final localeVoices = _availableSystemVoices.where((v) {
-        if (v is! Map) return false;
-        final vLocale = v['locale']?.toString() ?? '';
-        return vLocale.replaceAll('_', '-').toLowerCase() ==
-                targetLocale.replaceAll('_', '-').toLowerCase() ||
-            vLocale.split(RegExp(r'[-_]')).first.toLowerCase() ==
-                targetLocale.split(RegExp(r'[-_]')).first.toLowerCase();
-      }).toList();
-
-      // Prefer exact locale match, fall back to same-language voices
-      final exactMatch = localeVoices.where((v) {
-        final vLocale =
-            (v as Map)['locale']
-                ?.toString()
-                .replaceAll('_', '-')
-                .toLowerCase() ??
-            '';
-        return vLocale == targetLocale.replaceAll('_', '-').toLowerCase();
-      }).toList();
-
-      final pool = exactMatch.isNotEmpty
-          ? exactMatch
-          : localeVoices.isNotEmpty
-          ? localeVoices
-          : _availableSystemVoices;
+      final pool = _systemVoicesFor(targetLocale);
 
       // Filter by gender using Google TTS voice name conventions.
       // On-device voices use pattern: en-{cc}-x-{prefix}{letter}-{local|network}
@@ -528,6 +505,51 @@ class TtsService {
       }
     }
     return validVoice;
+  }
+
+  /// The system voices to choose from for [locale]: that very locale if there
+  /// are any, else the same language, else all. A voice on the device goes
+  /// before the right accent, because the others send the line to a server.
+  List<dynamic> _systemVoicesFor(String locale) {
+    String localeOf(dynamic voice) => voice is Map
+        ? (voice['locale']?.toString() ?? '').replaceAll('_', '-').toLowerCase()
+        : '';
+    final target = locale.replaceAll('_', '-').toLowerCase();
+    final language = target.split('-').first;
+    final sameLanguage = _availableSystemVoices
+        .where((v) => localeOf(v).split('-').first == language)
+        .toList();
+    final voices = _onDevice(
+      sameLanguage.isEmpty ? _availableSystemVoices : sameLanguage,
+    );
+    final exact = voices.where((v) => localeOf(v) == target).toList();
+    return exact.isEmpty ? voices : exact;
+  }
+
+  /// Without the voices that need the network, and without those that still
+  /// have to be downloaded, as long as others are left.
+  static List<dynamic> _onDevice(List<dynamic> voices) {
+    final local = voices.where((v) => !_needsNetwork(v)).toList();
+    final installed = local
+        .where((v) => !'${(v as Map)['features']}'.contains('notInstalled'))
+        .toList();
+    if (installed.isNotEmpty) return installed;
+    return local.isNotEmpty ? local : voices;
+  }
+
+  /// Only Android has such voices, and says so for each. Google also puts it
+  /// in the name.
+  static bool _needsNetwork(dynamic voice) =>
+      voice is! Map ||
+      voice['network_required']?.toString() == '1' ||
+      '${voice['name']}'.toLowerCase().endsWith('-network');
+
+  /// For a character without a voice of its own. Null leaves the choice to the
+  /// phone, which is fine where all voices are on the device.
+  Map<String, String>? get _defaultSystemVoice {
+    if (!_availableSystemVoices.any(_needsNetwork)) return null;
+    final voice = _systemVoicesFor(_systemLocale).first;
+    return voice is Map ? Map<String, String>.from(voice) : null;
   }
 
   /// Determine gender of a Google TTS on-device voice from its name.
@@ -691,10 +713,8 @@ class TtsService {
       await PlaybackSession.ensurePlayback();
     }
     dlog.log(LogCategory.tts, 'System TTS requested (chars=${text.length})');
-    if (character != null && _characterSystemVoices.containsKey(character)) {
-      final voice = _characterSystemVoices[character]!;
-      await _systemTts.setVoice(voice);
-    }
+    final voice = _characterSystemVoices[character] ?? _defaultSystemVoice;
+    if (voice != null) await _systemTts.setVoice(voice);
     // Apply gender-based pitch (male=0.8 deeper, female=1.15 higher)
     final pitch =
         (character != null && _characterPitches.containsKey(character))

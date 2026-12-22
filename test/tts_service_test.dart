@@ -40,6 +40,134 @@ void main() {
       expect(service.activeEngine, TtsEngine.system);
     });
 
+    group('system voices', () {
+      const channel = MethodChannel('flutter_tts');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      final tts = TtsService.instance;
+
+      Map<String, String> voice(
+        String name,
+        String locale, {
+        String? network,
+        String features = '',
+      }) => {
+        'name': name,
+        'locale': locale,
+        'network_required': ?network,
+        'features': features,
+      };
+
+      /// The names of the voices that speak when the phone offers [voices].
+      Future<Set<String?>> spokenBy(
+        List<Map<String, String>> voices, {
+        String locale = 'en-GB',
+        bool assigned = true,
+      }) async {
+        final used = <String?>{};
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          if (call.method == 'getVoices') return voices;
+          if (call.method == 'setVoice') {
+            used.add((call.arguments as Map)['name'] as String?);
+          }
+          return 1;
+        });
+        addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+        await tts.init();
+        await tts.setLocale(locale);
+        for (var i = 0; i < 8; i++) {
+          final name = assigned ? 'ROLE $i' : 'NOBODY $i';
+          if (assigned) {
+            tts.assignVoice(name, i, locale: locale, isMale: i.isEven);
+          }
+          await tts.speak('Who is there?', character: name);
+          await tts.stop();
+        }
+        return used;
+      }
+
+      test(
+        'one that needs the network is not used beside a local one',
+        () async {
+          final voices = [
+            voice('en-gb-x-gba-network', 'en-GB', network: '1'),
+            voice('en-gb-x-gbb-network', 'en-GB', network: '1'),
+            voice('en-gb-x-gba-local', 'en-GB', network: '0'),
+            voice('plain-name', 'en-GB', network: '1'),
+            voice('de-de-x-dea-local', 'de-DE', network: '0'),
+          ];
+          expect(await spokenBy(voices), {'en-gb-x-gba-local'});
+          expect(await spokenBy(voices, assigned: false), {
+            'en-gb-x-gba-local',
+          });
+        },
+      );
+
+      test('nor when only its name tells', () async {
+        expect(
+          await spokenBy([
+            voice('en-gb-x-gba-network', 'en-GB'),
+            voice('en-gb-x-gba-local', 'en-GB'),
+          ]),
+          {'en-gb-x-gba-local'},
+        );
+      });
+
+      test('a local voice with another accent comes first', () async {
+        expect(
+          await spokenBy([
+            voice('en-gb-x-gba-network', 'en-GB', network: '1'),
+            voice('en-us-x-iob-local', 'en-US', network: '0'),
+          ]),
+          {'en-us-x-iob-local'},
+        );
+      });
+
+      test('a voice still to be downloaded comes after a local one', () async {
+        const missing = 'networkTimeoutMs\tnotInstalled';
+        final notInstalled = voice(
+          'en-gb-x-gba-local',
+          'en-GB',
+          network: '0',
+          features: missing,
+        );
+        expect(
+          await spokenBy([
+            notInstalled,
+            voice('en-gb-x-gbb-local', 'en-GB', network: '0'),
+          ]),
+          {'en-gb-x-gbb-local'},
+        );
+        expect(
+          await spokenBy([
+            voice('en-gb-x-gbb-network', 'en-GB', network: '1'),
+            notInstalled,
+          ]),
+          {'en-gb-x-gba-local'},
+        );
+      });
+
+      test(
+        'with nothing else for the language the network one speaks',
+        () async {
+          expect(
+            await spokenBy([
+              voice('en-gb-x-gba-network', 'en-GB', network: '1'),
+              voice('de-de-x-dea-local', 'de-DE', network: '0'),
+            ]),
+            {'en-gb-x-gba-network'},
+          );
+        },
+      );
+
+      test('phones without network voices keep their own default', () async {
+        expect(
+          await spokenBy([voice('Daniel', 'en-GB')], assigned: false),
+          isEmpty,
+        );
+      });
+    });
+
     test('TtsEngine enum has expected values', () {
       expect(
         TtsEngine.values,
