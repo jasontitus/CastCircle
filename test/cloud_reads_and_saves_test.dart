@@ -508,5 +508,22 @@ void main() {
         throwsA(isA<RecordingSupersededException>()),
       );
     });
+
+    test('a take whose file has been deleted is reported', () async {
+      rest.functions['save_recording_metadata'] = (_) => _raise(
+        'P0001',
+        'Recording URL must identify the caller-owned uploaded object',
+      );
+      await expectLater(
+        rest.service.saveRecordingMetadata(
+          productionId: _production,
+          lineId: 'line-1',
+          userId: _user,
+          audioUrl: '${bucket}p/lines/line-1/x.m4a',
+          durationMs: 1,
+        ),
+        throwsA(isA<RecordingFileGoneException>()),
+      );
+    });
   });
 }
