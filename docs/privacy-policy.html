@@ -32,11 +32,11 @@
     <h3>On-Device Processing</h3>
     <p>CastCircle uses on-device machine learning for:</p>
     <ul>
-        <li><strong>Text-to-speech (TTS):</strong> Generating spoken lines using on-device models. No audio data is sent to external servers for this feature.</li>
+        <li><strong>Text-to-speech (TTS):</strong> Reading the other parts aloud. The app's own voices always run on your device. If they are not loaded, your device's speech voices read the lines instead; on Android, if the phone has no on-device voice for the language or picks the voice itself, the text of the lines may go to the provider of the phone's speech service, usually Google.</li>
         <li><strong>Speech-to-text (STT):</strong> Transcribing your spoken lines for accuracy checking. This happens on your device when the device supports it for your language. Otherwise your phone's own speech service does it, which may send the sound of your voice to Apple (iPhone, iPad and Mac) or Google (Android). Their privacy policies apply to that.</li>
-        <li><strong>OCR (Optical Character Recognition):</strong> Extracting text from PDF scripts. Processing happens on-device using ML Kit.</li>
+        <li><strong>OCR (Optical Character Recognition):</strong> Extracting text from PDF scripts. Processing happens on-device, using Apple Vision on the Mac and ML Kit on phones and tablets.</li>
     </ul>
-    <p>Apart from that speech service, none of these features send your voice, scripts, or personal data to third-party AI services.</p>
+    <p>Apart from what your device's own speech services may send, as described above, none of these features send your voice, scripts, or personal data to third-party AI services.</p>
 
     <h3>Microphone</h3>
     <p>The app uses the microphone only when you rehearse or record your lines. What you say while rehearsing is turned into text as described above and is not sent to our servers. Recordings you make and keep are uploaded if you are signed in, as described under Scripts and Recordings.</p>

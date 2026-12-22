@@ -10,7 +10,7 @@ COLLABORATE WITH YOUR CAST
 Share a join code with your cast so everyone can access the script. See which lines have been recorded, and rehearse with your castmates' own voices.
 
 YOUR SCRIPTS STAY YOURS
-The voices run on your device. Speech recognition does too when your device supports it; otherwise your device's own speech service (Google) is used. Scripts and recordings are not uploaded unless you sign in. Once you are signed in, your productions are uploaded so you can use them on other devices and share them with your cast.
+The app's own voices run on your device. Speech recognition does too when your device supports it; otherwise your device's own speech service (Google) is used. Scripts and recordings are not uploaded unless you sign in. Once you are signed in, your productions are uploaded so you can use them on other devices and share them with your cast.
 
 WORKS OFFLINE
 Once the voices are downloaded, you can import scripts, rehearse and record without an internet connection. Speech recognition works offline when your device supports it. Cloud sync is optional for backing up and sharing across devices.
