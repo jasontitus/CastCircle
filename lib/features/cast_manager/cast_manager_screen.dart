@@ -1676,7 +1676,9 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
     final production = ref.read(currentProductionProvider);
     final buffer = StringBuffer();
     buffer.writeln('Cast List: ${production?.title ?? script.title}');
-    if (production?.joinCode != null && !isOnThisDeviceOnly(production!)) {
+    if (production?.joinCode != null &&
+        !isOnThisDeviceOnly(production!) &&
+        !ref.read(productionCloudCreationProvider).containsKey(production.id)) {
       buffer.writeln('Join Code: ${production.joinCode}');
     }
     buffer.writeln('=' * 30);
