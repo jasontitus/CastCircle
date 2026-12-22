@@ -17,6 +17,7 @@ import '../../data/services/debug_log_service.dart';
 import '../../data/services/script_export.dart';
 import '../../data/services/supabase_service.dart';
 import '../../providers/production_providers.dart';
+import '../cast_manager/share_production.dart' show isOnThisDeviceOnly;
 import 'line_editor.dart';
 import 'script_edit.dart';
 import 'validation_panel.dart';
@@ -116,6 +117,7 @@ class _ScriptEditorScreenState extends ConsumerState<ScriptEditorScreen> {
     final filteredLines = _memoFilteredLines(script);
     final lowOcrCount = _memoLowOcrCount(script);
     final canEdit = ref.watch(canEditScriptProvider);
+    final shown = ref.watch(currentProductionProvider);
 
     return Scaffold(
       appBar: AppBar(
@@ -126,7 +128,8 @@ class _ScriptEditorScreenState extends ConsumerState<ScriptEditorScreen> {
           onPressed: () => context.pop(),
         ),
         actions: [
-          if (canEdit)
+          // The web editor only sees productions that are online.
+          if (canEdit && shown != null && !isOnThisDeviceOnly(shown))
             IconButton(
               icon: const Icon(Icons.language),
               tooltip: 'Edit on web',
@@ -502,9 +505,6 @@ class _ScriptEditorScreenState extends ConsumerState<ScriptEditorScreen> {
     );
   }
 
-  /// The sheet's own buttons have already saved, or are meant not to.
-  static const _closed = 'closed';
-
   /// The phone's version of the panel.
   void _editLine(BuildContext context, ScriptLine line) {
     var lineId = line.id;
@@ -516,10 +516,10 @@ class _ScriptEditorScreenState extends ConsumerState<ScriptEditorScreen> {
       context: context,
       isScrollControlled: true,
       useSafeArea: true,
-      // When the sheet embeds the page viewer, its drag-to-dismiss fights
-      // InteractiveViewer for every vertical pan (same fix as the OCR
-      // review sheet). The sheet has explicit pop buttons + tap-outside.
-      enableDrag: !hasPage,
+      // A drag would close the sheet even when the line can't be saved, and
+      // fights the page viewer for every vertical pan. There are buttons, and
+      // a tap outside.
+      enableDrag: false,
       constraints: hasPage
           ? BoxConstraints(maxHeight: MediaQuery.of(context).size.height * 0.92)
           : null,
@@ -528,11 +528,8 @@ class _ScriptEditorScreenState extends ConsumerState<ScriptEditorScreen> {
         // like the tablet does, or stay open to say why it can't be saved.
         builder: (sheetContext, setSheetState) => PopScope<Object?>(
           canPop: false,
-          onPopInvokedWithResult: (didPop, result) {
-            if (result == _closed) return;
-            if (controller.commit() && !didPop) {
-              Navigator.pop(sheetContext, _closed);
-            }
+          onPopInvokedWithResult: (didPop, _) {
+            if (!didPop && controller.commit()) Navigator.pop(sheetContext);
           },
           child: Padding(
             padding: EdgeInsets.only(
@@ -548,7 +545,7 @@ class _ScriptEditorScreenState extends ConsumerState<ScriptEditorScreen> {
               screenRef: ref,
               pdfPath: pdfPath,
               onShowLine: (id) => setSheetState(() => lineId = id),
-              onClose: () => Navigator.pop(sheetContext, _closed),
+              onClose: () => Navigator.pop(sheetContext),
             ),
           ),
         ),

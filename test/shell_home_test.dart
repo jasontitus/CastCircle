@@ -165,15 +165,30 @@ void main() {
   });
 
   testWidgets('the web editor link can be shared on an iPad', (tester) async {
+    await FakeBackend.instance.signIn(tester);
     for (final size in [phone, tablet]) {
       final app = await pumpShell(tester, size: size);
-      await addProductions(app, ['My Play']);
-      await app.tap(find.byTooltip('More for My Play'));
+      final productions = app.container.read(productionsProvider.notifier);
+      await productions.add(
+        testProduction(
+          id: 'shared',
+          title: 'Shared',
+          organizerId: FakeBackend.userId,
+        ),
+      );
+      await productions.add(testProduction(id: 'here', title: 'Only Here'));
+      await app.settle();
+      await app.tap(find.byTooltip('More for Only Here'));
+      expect(find.text('Edit on Web'), findsNothing);
+      await tester.tapAt(const Offset(2, 2));
+      await app.settle();
+      await app.tap(find.byTooltip('More for Shared'));
       await app.tap(find.text('Edit on Web'));
       expect(app.errors, isEmpty);
       expect(sharedTexts, hasLength(1));
       expect(sharedWithOrigin, isTrue);
       await app.close();
     }
+    await FakeBackend.instance.signOut(tester);
   });
 }

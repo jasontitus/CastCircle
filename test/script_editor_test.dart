@@ -770,14 +770,6 @@ void main() {
     for (final (name, leave) in <(String, Future<void> Function(AppHarness))>[
       ('a tap outside', (app) => app.tester.tapAt(const Offset(200, 40))),
       ('Back', (app) => app.tester.binding.handlePopRoute()),
-      (
-        'dragging it down',
-        (app) => app.tester.fling(
-          find.textContaining('Edit Line'),
-          const Offset(0, 600),
-          2000,
-        ),
-      ),
     ]) {
       testWidgets('$name keeps what was typed', (t) async {
         final app = await openEditor(t);
@@ -795,6 +787,24 @@ void main() {
         await app.close();
       });
     }
+
+    testWidgets('dragging it down does not close it', (t) async {
+      final app = await openEditor(t);
+      await openLine(app, firstOf(app.script, LineType.dialogue));
+      for (final text in ['Typed on the phone', '']) {
+        await t.enterText(lineText, text);
+        await t.fling(
+          find.textContaining('Edit Line'),
+          const Offset(0, 600),
+          2000,
+        );
+        await app.settle();
+        expect(lineText, findsOneWidget);
+        expect(t.widget<TextField>(lineText).controller!.text, text);
+      }
+      await tap(app, find.widgetWithText(TextButton, 'Cancel'));
+      await app.close();
+    });
 
     testWidgets('Cancel still drops it', (t) async {
       final app = await openEditor(t);
@@ -889,5 +899,20 @@ void main() {
       expect(stored, isEmpty);
       await app.close();
     });
+  });
+
+  testWidgets('only a production that is online offers the web editor', (
+    t,
+  ) async {
+    for (final (organizer, offered) in [
+      ('local', findsNothing),
+      ('me', findsOneWidget),
+    ]) {
+      final app = await openEditor(t, organizerId: organizer);
+      app.container.read(activeAccountNamespaceProvider.notifier).state = 'me';
+      await app.settle(2);
+      expect(find.byTooltip('Edit on web'), offered);
+      await app.close();
+    }
   });
 }

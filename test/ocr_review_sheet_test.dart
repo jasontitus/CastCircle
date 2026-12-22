@@ -248,4 +248,48 @@ void main() {
     expect(find.text('Undo'), findsNothing);
     await tester.pump(const Duration(seconds: 6));
   });
+
+  testWidgets('an emptied line is taken out', (tester) async {
+    OcrReviewResult? result;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Builder(
+          builder: (context) => TextButton(
+            onPressed: () async => result = await Navigator.of(context).push(
+              MaterialPageRoute<OcrReviewResult>(
+                builder: (_) => OcrReviewScreen(
+                  lines: [
+                    _line('1', 'smudge', 3),
+                    _line('2', 'stain', 3),
+                    _line('3', 'A real line', 4),
+                  ],
+                ),
+              ),
+            ),
+            child: const Text('Open'),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('Open'));
+    await tester.pumpAndSettle();
+
+    await tester.enterText(find.byType(TextField).first, '');
+    await tester.tap(find.widgetWithText(FilledButton, 'Save').first);
+    await tester.pumpAndSettle();
+    expect(find.text('Line removed'), findsOneWidget);
+    await tester.tap(find.text('Undo'));
+    await tester.pumpAndSettle();
+    expect(find.text('smudge'), findsOneWidget);
+
+    // Saved with its button, and with Done.
+    await tester.enterText(find.byType(TextField).first, '');
+    await tester.tap(find.widgetWithText(FilledButton, 'Save').first);
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField).first, ' ');
+    await tester.tap(find.text('Done'));
+    await tester.pumpAndSettle();
+    expect(result!.lines.map((l) => l.id), ['3']);
+    await tester.pump(const Duration(seconds: 6));
+  });
 }

@@ -20,6 +20,15 @@ final canEditScriptProvider = Provider<bool>((ref) {
       production.organizerId == ref.watch(activeAccountNamespaceProvider);
 });
 
+/// Whether voice style and dialect go to the cast. On anyone else's phone, and
+/// in a production that is not shared, they are settings of this device.
+final voicesGoToCastProvider = Provider<bool>((ref) {
+  final production = ref.watch(currentProductionProvider);
+  return production != null &&
+      !isOnThisDeviceOnly(production) &&
+      ref.watch(canEditScriptProvider);
+});
+
 /// For an edit whose character or scene is gone by the time it is confirmed.
 void sayScriptChanged(BuildContext context) {
   ScriptUndo.withdraw();

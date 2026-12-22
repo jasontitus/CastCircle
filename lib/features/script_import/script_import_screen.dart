@@ -20,6 +20,7 @@ import '../../data/services/script_parser.dart';
 import '../../data/services/supabase_service.dart';
 import '../../data/services/voice_config_service.dart';
 import '../../providers/production_providers.dart';
+import '../script_editor/script_edit.dart' show voicesGoToCastProvider;
 import 'ocr_review_screen.dart';
 import '../../core/toast.dart';
 
@@ -68,7 +69,7 @@ class _ScriptImportScreenState extends ConsumerState<ScriptImportScreen> {
 
   Future<void> _restorePendingDialect() async {
     final production = ref.read(currentProductionProvider);
-    if (production == null) return;
+    if (production == null || !ref.read(voicesGoToCastProvider)) return;
     final generation = _dialectGeneration;
     try {
       final pending = await VoiceConfigService.instance
@@ -594,6 +595,7 @@ class _ScriptImportScreenState extends ConsumerState<ScriptImportScreen> {
     final productions = ref.read(productionsProvider.notifier);
     final voiceConfig = VoiceConfigService.instance;
     final supa = SupabaseService.instance;
+    final goesToCast = ref.read(voicesGoToCastProvider);
     var productionSaved = false;
     var presetSaved = false;
 
@@ -609,16 +611,18 @@ class _ScriptImportScreenState extends ConsumerState<ScriptImportScreen> {
     try {
       // Persist desired convergence first. A process death between either
       // local write still leaves enough information to finish the operation.
-      await voiceConfig.markVoiceCloudSyncPending(
-        production.id,
-        presetId: presetId,
-        locale: locale,
-      );
+      if (goesToCast) {
+        await voiceConfig.markVoiceCloudSyncPending(
+          production.id,
+          presetId: presetId,
+          locale: locale,
+        );
+      }
       await productions.update(updated);
       productionSaved = true;
       await voiceConfig.setPreset(production.id, presetId);
       presetSaved = true;
-      if (!supa.isSignedIn) {
+      if (goesToCast && !supa.isSignedIn) {
         if (!mounted || generation != _dialectGeneration) return;
         setState(() {
           _dialectSaving = false;
@@ -626,15 +630,17 @@ class _ScriptImportScreenState extends ConsumerState<ScriptImportScreen> {
         });
         return;
       }
-      await Future.wait([
-        supa.saveLocale(productionId: production.id, locale: locale),
-        supa.saveVoicePreset(productionId: production.id, presetId: presetId),
-      ]);
-      await voiceConfig.clearPendingVoiceCloudSyncIfMatches(
-        production.id,
-        presetId: presetId,
-        locale: locale,
-      );
+      if (goesToCast) {
+        await Future.wait([
+          supa.saveLocale(productionId: production.id, locale: locale),
+          supa.saveVoicePreset(productionId: production.id, presetId: presetId),
+        ]);
+        await voiceConfig.clearPendingVoiceCloudSyncIfMatches(
+          production.id,
+          presetId: presetId,
+          locale: locale,
+        );
+      }
       if (!mounted || generation != _dialectGeneration) return;
       setState(() {
         _dialectSaving = false;
