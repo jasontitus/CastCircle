@@ -4,7 +4,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/legacy.dart';
 import 'package:go_router/go_router.dart';
 
-import 'package:supabase_flutter/supabase_flutter.dart' show OtpType;
+import 'package:supabase_flutter/supabase_flutter.dart'
+    show AuthException, AuthRetryableFetchException, OtpType;
 
 import '../../app.dart';
 import '../../data/services/debug_log_service.dart';
@@ -18,6 +19,13 @@ final authStateProvider = StateProvider<bool>((ref) {
   return SupabaseService.instance.isSignedIn;
 });
 
+/// Leave guest mode for the sign-in screen. The router only shows it while the
+/// auth gate is closed.
+void openSignIn(BuildContext context, WidgetRef ref) {
+  ref.read(authGatePassedProvider.notifier).state = false;
+  context.go('/auth');
+}
+
 class AuthScreen extends ConsumerStatefulWidget {
   const AuthScreen({super.key});
 
@@ -29,9 +37,17 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
   static const _minimumPasswordLength = 12;
   final _emailController = TextEditingController();
   final _passwordController = TextEditingController();
-  bool _isSignUp = false;
+
+  /// Null until the person chooses. Most people with an invite are new, so an
+  /// invite starts them on "Create account".
+  bool? _chosenSignUp;
+  bool get _isSignUp => _chosenSignUp ?? ref.read(pendingJoinProvider) != null;
   bool _isLoading = false;
+  bool _showPassword = false;
   String? _error;
+
+  /// Good news to show in place of an error, such as "reset link sent".
+  String? _notice;
 
   /// Set once a signup succeeds but returns no session (email confirmation
   /// required), or a sign-in is rejected for an unconfirmed address. Drives
@@ -80,7 +96,10 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
                                   Text(
-                                    'You\'ve been invited!',
+                                    pendingJoin.characterName != null
+                                        ? 'You\'re invited to play '
+                                              '${pendingJoin.characterName}'
+                                        : 'You\'re joining a production',
                                     style: Theme.of(context)
                                         .textTheme
                                         .titleSmall
@@ -93,15 +112,16 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
                                   ),
                                   const SizedBox(height: 2),
                                   Text(
-                                    pendingJoin.characterName != null
-                                        ? 'Join as ${pendingJoin.characterName}'
-                                        : 'Sign in to join the production',
-                                    style: Theme.of(context).textTheme.bodySmall
+                                    'Create an account or sign in to join. '
+                                    'We\'ve kept your code: '
+                                    '${pendingJoin.code}',
+                                    style: Theme.of(context)
+                                        .textTheme
+                                        .bodyMedium
                                         ?.copyWith(
-                                          color: Theme.of(context)
-                                              .colorScheme
-                                              .onPrimaryContainer
-                                              .withValues(alpha: 0.8),
+                                          color: Theme.of(
+                                            context,
+                                          ).colorScheme.onPrimaryContainer,
                                         ),
                                   ),
                                 ],
@@ -131,7 +151,7 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
                     'Your scene partner in your pocket',
                     style: Theme.of(
                       context,
-                    ).textTheme.bodyMedium?.copyWith(color: Colors.grey[600]),
+                    ).textTheme.bodyMedium?.copyWith(color: Colors.grey[400]),
                   ),
                   const SizedBox(height: 48),
                   // Email field
@@ -153,7 +173,7 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
                         // Password field
                         TextField(
                           controller: _passwordController,
-                          obscureText: true,
+                          obscureText: !_showPassword,
                           autofillHints: _isSignUp
                               ? const [AutofillHints.newPassword]
                               : const [AutofillHints.password],
@@ -165,13 +185,35 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
                                       'a passphrase works well.'
                                 : null,
                             border: const OutlineInputBorder(),
+                            helperMaxLines: 3,
                             prefixIcon: const Icon(Icons.lock_outlined),
+                            suffixIcon: IconButton(
+                              icon: Icon(
+                                _showPassword
+                                    ? Icons.visibility_off_outlined
+                                    : Icons.visibility_outlined,
+                              ),
+                              tooltip: _showPassword
+                                  ? 'Hide password'
+                                  : 'Show password',
+                              onPressed: () => setState(
+                                () => _showPassword = !_showPassword,
+                              ),
+                            ),
                           ),
                           onSubmitted: (_) => _submit(),
                         ),
                       ],
                     ),
                   ),
+                  if (!_isSignUp)
+                    Align(
+                      alignment: Alignment.centerRight,
+                      child: TextButton(
+                        onPressed: _isLoading ? null : _sendPasswordReset,
+                        child: const Text('Forgot password?'),
+                      ),
+                    ),
                   // Signup succeeded but the account needs email confirmation
                   // before it has a session — say so instead of silently
                   // doing nothing when the button is tapped.
@@ -231,7 +273,7 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
                                       ? null
                                       : () => setState(() {
                                           _awaitingConfirmationFor = null;
-                                          _isSignUp = false;
+                                          _chosenSignUp = false;
                                           _error = null;
                                         }),
                                   child: const Text('I confirmed — sign in'),
@@ -245,13 +287,20 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
                   ],
                   if (_error != null) ...[
                     const SizedBox(height: 12),
-                    Text(
-                      _error!,
-                      style: TextStyle(
-                        color: Theme.of(context).colorScheme.error,
-                        fontSize: 13,
+                    Semantics(
+                      liveRegion: true,
+                      child: Text(
+                        _error!,
+                        style: TextStyle(
+                          color: Theme.of(context).colorScheme.error,
+                          fontSize: 13,
+                        ),
                       ),
                     ),
+                  ],
+                  if (_notice != null) ...[
+                    const SizedBox(height: 12),
+                    Semantics(liveRegion: true, child: Text(_notice!)),
                   ],
                   const SizedBox(height: 24),
                   // Submit button
@@ -272,8 +321,9 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
                   // Toggle sign in / sign up
                   TextButton(
                     onPressed: () => setState(() {
-                      _isSignUp = !_isSignUp;
+                      _chosenSignUp = !_isSignUp;
                       _error = null;
+                      _notice = null;
                     }),
                     child: Text(
                       _isSignUp
@@ -283,27 +333,22 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
                   ),
                   const SizedBox(height: 24),
                   // Skip auth for local-only usage
-                  if (pendingJoin != null) ...[
-                    Text(
-                      'An account is required to join shared productions.',
-                      textAlign: TextAlign.center,
-                      style: Theme.of(
-                        context,
-                      ).textTheme.bodySmall?.copyWith(color: Colors.grey[600]),
-                    ),
-                  ] else ...[
-                    OutlinedButton(
-                      onPressed: _skipAuth,
-                      child: const Text('Continue without account'),
-                    ),
-                    const SizedBox(height: 8),
-                    Text(
-                      'You can sign in later to sync with your cast',
-                      style: Theme.of(
-                        context,
-                      ).textTheme.bodySmall?.copyWith(color: Colors.grey[600]),
-                    ),
-                  ],
+                  OutlinedButton(
+                    onPressed: _skipAuth,
+                    child: const Text('Continue without account'),
+                  ),
+                  const SizedBox(height: 8),
+                  Text(
+                    // The invite stays put, so this is not a dead end.
+                    pendingJoin != null
+                        ? 'Joining needs an account. Your code will be waiting '
+                              'under Join Production.'
+                        : 'You can sign in later to sync with your cast',
+                    textAlign: TextAlign.center,
+                    style: Theme.of(
+                      context,
+                    ).textTheme.bodySmall?.copyWith(color: Colors.grey[400]),
+                  ),
                 ],
               ),
             ),
@@ -332,6 +377,7 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
     setState(() {
       _isLoading = true;
       _error = null;
+      _notice = null;
     });
 
     try {
@@ -369,7 +415,13 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
           context.go('/');
         }
       }
-    } catch (e) {
+    } catch (e, stack) {
+      DebugLogService.instance.logError(
+        LogCategory.network,
+        'Sign-in or sign-up failed',
+        e,
+        stack,
+      );
       if (mounted) {
         setState(() => _error = _friendlyAuthError(e, email));
       }
@@ -400,7 +452,70 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
     if (text.contains('password') && text.contains('characters')) {
       return 'Use a password of at least $_minimumPasswordLength characters.';
     }
-    return e.toString();
+    if (_isBadEmail(e)) return _badEmailMessage;
+    if (e is AuthException && e.statusCode == '429') {
+      return 'Too many tries. Wait a few minutes, then try again.';
+    }
+    if (_neverReachedServer(e)) return _offlineMessage;
+    return _isSignUp
+        ? 'Couldn\'t create your account. Please try again.'
+        : 'Couldn\'t sign you in. Please try again.';
+  }
+
+  static const _badEmailMessage = 'Check your email address and try again.';
+  static const _offlineMessage =
+      'Couldn\'t reach the server. Check your connection and try again.';
+
+  static bool _isBadEmail(Object e) =>
+      e is AuthException &&
+      (e.code == 'validation_failed' || e.code == 'email_address_invalid');
+
+  static bool _neverReachedServer(Object e) =>
+      e is! AuthException || e is AuthRetryableFetchException;
+
+  Future<void> _sendPasswordReset() async {
+    final email = _emailController.text.trim();
+    if (!email.contains('@')) {
+      setState(() {
+        _notice = null;
+        _error = 'Enter your email address above, then tap "Forgot password?"';
+      });
+      return;
+    }
+    setState(() {
+      _isLoading = true;
+      _error = null;
+      _notice = null;
+    });
+    String? error;
+    try {
+      await SupabaseService.instance.sendPasswordReset(email);
+    } catch (e, stack) {
+      DebugLogService.instance.logError(
+        LogCategory.network,
+        'Password reset request failed',
+        e,
+        stack,
+      );
+      // Anything else the server says, such as "you asked a minute ago", only
+      // happens for a real account. Repeating it here would tell a stranger
+      // who has one.
+      error = _isBadEmail(e)
+          ? _badEmailMessage
+          : _neverReachedServer(e)
+          ? _offlineMessage
+          : null;
+    }
+    if (!mounted) return;
+    setState(() {
+      _isLoading = false;
+      _error = error;
+      if (error == null) {
+        _notice =
+            'If that email has an account, we\'ve sent a reset link. Open it '
+            'to choose a new password, then sign in here.';
+      }
+    });
   }
 
   Future<void> _resendConfirmation() async {
@@ -424,7 +539,10 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
         e,
       );
       if (mounted) {
-        setState(() => _error = "Couldn't resend the email: $e");
+        setState(
+          () => _error =
+              'Couldn\'t resend the email. Wait a minute, then try again.',
+        );
       }
     } finally {
       if (mounted) setState(() => _isLoading = false);
