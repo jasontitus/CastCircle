@@ -1,6 +1,4 @@
 import 'dart:async';
-import 'dart:isolate';
-import 'dart:convert';
 
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter/material.dart' show SnackBar, Text;
@@ -8,7 +6,6 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/legacy.dart';
 
 import '../data/services/debug_log_service.dart';
-import 'package:shared_preferences/shared_preferences.dart';
 import 'package:uuid/uuid.dart';
 
 import '../data/database/app_database.dart'
@@ -16,7 +13,9 @@ import '../data/database/app_database.dart'
 import '../data/models/cast_member_model.dart';
 import '../data/models/production_models.dart';
 import '../data/models/script_models.dart';
+import '../data/models/script_sync_models.dart';
 import '../data/repositories/production_repository.dart';
+import '../data/repositories/script_backup.dart';
 import '../data/services/deep_link_service.dart';
 import '../data/services/demo_production_service.dart';
 import '../data/services/script_import_service.dart';
@@ -26,12 +25,9 @@ import '../data/services/analytics_service.dart';
 import '../data/services/perf_service.dart';
 import '../data/services/supabase_service.dart';
 import '../data/services/recording_sync_service.dart';
-import '../data/services/sync_queue.dart';
 import '../main.dart';
 import '../core/toast.dart';
-
-/// Maximum size (in bytes) for a SharedPreferences script backup.
-const _maxBackupBytes = 5 * 1024 * 1024; // 5 MB
+import 'script_saver.dart';
 
 /// Pending join data from a deep link. Consumed by the join screen.
 final pendingJoinProvider = StateProvider<PendingJoin?>((ref) => null);
@@ -87,6 +83,19 @@ Future<void> setAccountIdentity(WidgetRef ref, String? userId) async {
   }
   if (generation != _identityGeneration) return;
   await database.claimLegacyProductions(namespace);
+  if (generation != _identityGeneration) return;
+  // The list may have been read before the claim gave it more productions.
+  await ref.read(productionsProvider.notifier).reload();
+  if (generation != _identityGeneration) return;
+  if (ref.read(scriptCloudProvider).userId != userId) return;
+
+  // Everything this account still has to send. Uploads were stopped when the
+  // previous account signed out.
+  _reportUploads(ref);
+  ref.read(syncQueueProvider).start();
+  ref.read(scriptSaverProvider).signedIn();
+  unawaited(ref.read(productionCloudCreationProvider.notifier).retryAll());
+  unawaited(ref.read(pendingCastInvitationProvider.notifier).retryAll());
 }
 
 /// Repository provider — bridges Drift DB with domain models.
@@ -104,8 +113,10 @@ final productionCloudCreationProvider =
       ProductionCloudCreationNotifier,
       Map<String, ProductionCloudCreateRow>
     >(
+      // Watched, here and below: a notifier kept across an account change would
+      // go on reading and writing the previous account's rows.
       (ref) => ProductionCloudCreationNotifier(
-        ref.read(productionRepositoryProvider),
+        ref.watch(productionRepositoryProvider),
         ref.read(connectivityChangesProvider),
       ),
     );
@@ -113,8 +124,8 @@ final productionCloudCreationProvider =
 /// The list of productions the user has.
 final productionsProvider =
     StateNotifierProvider<ProductionsNotifier, List<Production>>((ref) {
-      final repo = ref.read(productionRepositoryProvider);
-      final cloudCreates = ref.read(productionCloudCreationProvider.notifier);
+      final repo = ref.watch(productionRepositoryProvider);
+      final cloudCreates = ref.watch(productionCloudCreationProvider.notifier);
       return ProductionsNotifier(repo, cloudCreates);
     });
 
@@ -124,13 +135,27 @@ class ProductionsNotifier extends StateNotifier<List<Production>> {
 
   ProductionsNotifier(this._repo, this._cloudCreates) : super([]) {
     _cloudCreates.onProductionDeleted = (id) {
+      if (!mounted) return;
       state = state.where((production) => production.id != id).toList();
     };
-    _load();
+    unawaited(
+      reload().catchError((Object error) {
+        DebugLogService.instance.logError(
+          LogCategory.error,
+          'Loading the production list failed',
+          error,
+        );
+      }),
+    );
   }
 
-  Future<void> _load() async {
-    state = await _repo.getAllProductions();
+  int _reads = 0;
+
+  /// Read the list again. An older read that finishes late is ignored.
+  Future<void> reload() async {
+    final read = ++_reads;
+    final productions = await _repo.getAllProductions();
+    if (mounted && read == _reads) state = productions;
   }
 
   /// Save [productions] to Drift and reload once. Used by the cloud restore.
@@ -138,7 +163,7 @@ class ProductionsNotifier extends StateNotifier<List<Production>> {
     for (final production in productions) {
       await _repo.saveProduction(production);
     }
-    state = await _repo.getAllProductions();
+    await reload();
   }
 
   Future<void> add(Production production) async {
@@ -150,7 +175,7 @@ class ProductionsNotifier extends StateNotifier<List<Production>> {
     );
     await _repo.saveProduction(production);
     // Reload from DB to guarantee no duplicates (DB uses insertOrReplace).
-    state = await _repo.getAllProductions();
+    await reload();
     dlog.log(
       LogCategory.general,
       'ProductionsNotifier.add: after reload, state has ${state.length} items',
@@ -161,13 +186,14 @@ class ProductionsNotifier extends StateNotifier<List<Production>> {
   /// entry before returning control to the UI.
   Future<void> addPendingCloudCreation(Production production) async {
     await _repo.saveProductionPendingCloudCreate(production);
-    state = await _repo.getAllProductions();
+    await reload();
     await _cloudCreates.reload();
     unawaited(_cloudCreates.retry(production.id));
   }
 
   Future<void> update(Production production) async {
     await _repo.saveProduction(production);
+    if (!mounted) return;
     state = [
       for (final p in state)
         if (p.id == production.id) production else p,
@@ -190,6 +216,7 @@ class ProductionsNotifier extends StateNotifier<List<Production>> {
     await _cloudCreates.beginDeletion(id);
     await _repo.deleteProduction(id);
     _cloudCreates.completeDeletion(id);
+    if (!mounted) return;
     state = state.where((p) => p.id != id).toList();
   }
 
@@ -217,6 +244,7 @@ class ProductionCloudCreationNotifier
   Future<void> _initialize() async {
     await reload();
     await retryAll();
+    if (!mounted) return; // disposed meanwhile; nobody would cancel it
     _connectivitySubscription = _connectivityChanges.listen((results) {
       if (results.any((result) => result != ConnectivityResult.none)) {
         unawaited(retryAll());
@@ -226,14 +254,16 @@ class ProductionCloudCreationNotifier
 
   Future<void> reload() async {
     final rows = await _repo.getProductionCloudCreates();
+    if (!mounted) return;
     state = {for (final row in rows) row.productionId: row};
   }
 
   Future<void> retryAll() async {
-    if (_retrying || !SupabaseService.instance.isSignedIn) return;
+    if (!mounted || _retrying || !SupabaseService.instance.isSignedIn) return;
     _retrying = true;
     try {
       for (final productionId in state.keys.toList()) {
+        if (!mounted) return;
         final row = state[productionId];
         if (row?.status == 'deleting') {
           if (!_deleting.contains(productionId)) {
@@ -252,6 +282,7 @@ class ProductionCloudCreationNotifier
     try {
       await SupabaseService.instance.deleteProductionEverywhere(productionId);
       await _repo.deleteProduction(productionId);
+      if (!mounted) return;
       state = Map.from(state)..remove(productionId);
       onProductionDeleted?.call(productionId);
     } catch (error) {
@@ -292,14 +323,14 @@ class ProductionCloudCreationNotifier
 
   Future<void> cloudDeletionCommitted(String productionId) async {
     await _repo.cancelProductionCloudCreate(productionId);
-    if (state.containsKey(productionId)) {
+    if (mounted && state.containsKey(productionId)) {
       state = Map.from(state)..remove(productionId);
     }
   }
 
   void completeDeletion(String productionId) {
     _deleting.remove(productionId);
-    if (state.containsKey(productionId)) {
+    if (mounted && state.containsKey(productionId)) {
       state = Map.from(state)..remove(productionId);
     }
   }
@@ -308,13 +339,13 @@ class ProductionCloudCreationNotifier
     if (!_deleting.remove(productionId)) return;
     await _repo.resumeProductionCloudCreate(productionId);
     await reload();
-    if (state.containsKey(productionId)) {
+    if (mounted && state.containsKey(productionId)) {
       unawaited(retry(productionId));
     }
   }
 
   Future<bool> _retry(String productionId) async {
-    if (_deleting.contains(productionId)) return false;
+    if (!mounted || _deleting.contains(productionId)) return false;
     if (!state.containsKey(productionId)) return true;
     if (state[productionId]?.status == 'deleting') return false;
     if (!SupabaseService.instance.isSignedIn) return false;
@@ -333,6 +364,7 @@ class ProductionCloudCreationNotifier
         );
       }
       await _repo.markProductionCloudCreateSynced(productionId);
+      if (!mounted) return true;
       state = Map.from(state)..remove(productionId);
       return true;
     } catch (error) {
@@ -380,7 +412,51 @@ Future<Production> shareLocalProduction(
   WidgetRef ref,
   Production production,
 ) async {
-  throw UnimplementedError();
+  final userId = ref.read(scriptCloudProvider).userId;
+  final repository = ref.read(productionRepositoryProvider);
+  final productions = ref.read(productionsProvider.notifier);
+  final creations = ref.read(productionCloudCreationProvider.notifier);
+  final invitations = ref.read(pendingCastInvitationProvider.notifier);
+  final current = ref.read(currentProductionProvider.notifier);
+  final saver = ref.read(scriptSaverProvider);
+
+  if (production.id == DemoProductionService.productionId) {
+    throw const ScriptCloudException(
+      'The demo stays on this device. Create your own production to share it.',
+    );
+  }
+  if (userId == null || repository.accountNamespace != userId) {
+    throw const ScriptCloudException('Sign in to share this production.');
+  }
+  if (production.organizerId == userId) return production; // already shared
+  if (production.organizerId != 'local') {
+    throw const ScriptCloudException(
+      'Only the organizer can share this production.',
+    );
+  }
+
+  // What is stored is what gets shared.
+  await saver.flush();
+  final shared = production.copyWith(
+    organizerId: userId,
+    joinCode: production.joinCode ?? SupabaseService.generateJoinCode(),
+  );
+  final open = await repository.getCastMembers(production.id);
+  await repository.shareLocalProduction(shared, [
+    for (final member in open)
+      if (!member.hasJoined &&
+          member.role != CastRole.organizer &&
+          member.characterName.isNotEmpty)
+        member,
+  ]);
+  if (current.state?.id == shared.id) current.state = shared;
+  await productions.reload();
+  await creations.reload();
+  await invitations.reload();
+  // The create goes first; the script, invitations and takes follow it.
+  unawaited(saver.drain());
+  unawaited(creations.retry(shared.id));
+  return shared;
 }
 
 /// Script import service.
@@ -391,26 +467,68 @@ final scriptImportServiceProvider = Provider<ScriptImportService>((ref) {
 /// All recordings for the current production, keyed by script line ID.
 final recordingsProvider =
     StateNotifierProvider<RecordingsNotifier, Map<String, Recording>>((ref) {
-      final repo = ref.read(productionRepositoryProvider);
-      return RecordingsNotifier(repo);
+      final repo = ref.watch(productionRepositoryProvider);
+      final notifier = RecordingsNotifier(
+        repo,
+        currentProductionId: () => ref.read(currentProductionProvider)?.id,
+      );
+      notifier._loadCurrent();
+      return notifier;
     });
 
 class RecordingsNotifier extends StateNotifier<Map<String, Recording>> {
   final ProductionRepository _repo;
   String? _productionId;
 
-  RecordingsNotifier(this._repo) : super({});
+  final String? Function()? _currentProductionId;
+
+  RecordingsNotifier(this._repo, {String? Function()? currentProductionId})
+    : _currentProductionId = currentProductionId,
+      super({});
+
+  /// Changes made while the rows were being read; they win over the read.
+  int _changes = 0;
+
+  /// The provider is rebuilt when the account changes, with a production open.
+  void _loadCurrent() {
+    final id = _currentProductionId?.call();
+    if (id == null) return;
+    unawaited(
+      loadForProduction(id).catchError((Object error) {
+        DebugLogService.instance.logError(
+          LogCategory.error,
+          'Loading recordings failed',
+          error,
+        );
+      }),
+    );
+  }
 
   /// Load recordings for a given production from the database.
   Future<void> loadForProduction(String productionId) async {
     _productionId = productionId;
-    state = await _repo.getRecordings(productionId);
+    while (true) {
+      final changes = _changes;
+      final recordings = await _repo.getRecordings(productionId);
+      if (!mounted || _productionId != productionId) return;
+      if (changes != _changes) continue;
+      state = recordings;
+      return;
+    }
   }
 
+  /// Save [recording] and show it. Throws when it could not be stored: a take
+  /// that only exists in memory would be gone at the next start.
   Future<void> add(Recording recording) async {
-    if (_productionId != null) {
-      await _repo.saveRecording(_productionId!, recording);
+    final productionId = _productionId ?? _currentProductionId?.call();
+    if (productionId == null) {
+      throw StateError('No production to save the recording in');
     }
+    _changes++;
+    await _repo.saveRecording(productionId, recording);
+    _changes++;
+    if (!mounted) return;
+    if (_productionId != null && _productionId != productionId) return;
     state = {...state, recording.scriptLineId: recording};
   }
 
@@ -421,10 +539,18 @@ class RecordingsNotifier extends StateNotifier<Map<String, Recording>> {
     // or Flutter throws "A dismissed Dismissible widget is still part of
     // the tree". The DB row follows; if that fails the row simply
     // reappears on the next load instead of dangling file-less.
+    _changes++;
     state = Map.from(state)..remove(scriptLineId);
     if (recording != null) {
       await _repo.deleteRecording(recording.id);
+      _changes++;
     }
+  }
+
+  /// Drop a downloaded take from the in-memory map.
+  void forget(String scriptLineId) {
+    if (!state.containsKey(scriptLineId)) return;
+    state = Map.from(state)..remove(scriptLineId);
   }
 
   /// Load recordings from a pre-built map (e.g. from recording sync cache).
@@ -449,7 +575,8 @@ class RecordingsNotifier extends StateNotifier<Map<String, Recording>> {
       expectedRecordingId: expectedRecordingId,
       expectedRecordedAt: expectedRecordedAt,
     );
-    if (!changed) return;
+    if (!changed || !mounted) return;
+    _changes++;
     final existing = state[scriptLineId];
     final identityMatches = expectedRecordingId != null
         ? existing?.id == expectedRecordingId
@@ -471,6 +598,8 @@ class RecordingsNotifier extends StateNotifier<Map<String, Recording>> {
 /// when the primary actor hasn't recorded a line.
 final understudyRecordingsProvider =
     StateNotifierProvider<RecordingsNotifier, Map<String, Recording>>((ref) {
+      // Only holds downloaded takes, never database rows, so it does not have
+      // to follow the account.
       final repo = ref.read(productionRepositoryProvider);
       return RecordingsNotifier(repo);
     });
@@ -484,7 +613,7 @@ final pendingCastInvitationProvider =
       List<PendingCastInvitationRow>
     >(
       (ref) => PendingCastInvitationNotifier(
-        ref.read(productionRepositoryProvider),
+        ref.watch(productionRepositoryProvider),
         ref.read(connectivityChangesProvider),
       ),
     );
@@ -492,9 +621,22 @@ final pendingCastInvitationProvider =
 /// Cast members for the current production, backed by Drift + Supabase sync.
 final castMembersProvider =
     StateNotifierProvider<CastMembersNotifier, List<CastMemberModel>>((ref) {
-      final repo = ref.read(productionRepositoryProvider);
-      final pending = ref.read(pendingCastInvitationProvider.notifier);
-      return CastMembersNotifier(repo, pending);
+      final repo = ref.watch(productionRepositoryProvider);
+      final pending = ref.watch(pendingCastInvitationProvider.notifier);
+      final notifier = CastMembersNotifier(repo, pending);
+      final productionId = ref.read(currentProductionProvider)?.id;
+      if (productionId != null) {
+        unawaited(
+          notifier.loadForProduction(productionId).catchError((Object error) {
+            DebugLogService.instance.logError(
+              LogCategory.error,
+              'Loading the cast failed',
+              error,
+            );
+          }),
+        );
+      }
+      return notifier;
     });
 
 class CastMembersNotifier extends StateNotifier<List<CastMemberModel>> {
@@ -507,12 +649,24 @@ class CastMembersNotifier extends StateNotifier<List<CastMemberModel>> {
   /// Load cast members from Drift for the given production.
   Future<void> loadForProduction(String productionId) async {
     _productionId = productionId;
-    state = await _repo.getCastMembers(productionId);
+    while (true) {
+      final changes = _changes;
+      final members = await _repo.getCastMembers(productionId);
+      if (!mounted || _productionId != productionId) return;
+      if (changes != _changes) continue;
+      state = members;
+      return;
+    }
   }
+
+  /// Changes made while the rows were being read; they win over the read.
+  int _changes = 0;
 
   /// Add or update a cast member in Drift and state.
   Future<void> save(CastMemberModel member) async {
     await _repo.saveCastMember(member);
+    _changes++;
+    if (!mounted) return;
     final idx = state.indexWhere((m) => m.id == member.id);
     if (idx >= 0) {
       state = [
@@ -523,6 +677,11 @@ class CastMembersNotifier extends StateNotifier<List<CastMemberModel>> {
       state = [...state, member];
     }
   }
+
+  /// Invite one person. Durable like [savePendingInvitations]: it is sent
+  /// again until the cloud has it.
+  Future<void> saveInvitation(CastMemberModel member) =>
+      savePendingInvitations([member]);
 
   /// Save a bulk setup as one transaction and emit one state change. Each
   /// member remains backed by an inspectable invitation outbox row until the
@@ -539,6 +698,8 @@ class CastMembersNotifier extends StateNotifier<List<CastMemberModel>> {
     }
     _productionId = productionId;
     await _repo.savePendingCastInvitations(members);
+    _changes++;
+    if (!mounted) return;
     final byId = {for (final member in state) member.id: member};
     for (final member in members) {
       byId[member.id] = member;
@@ -568,6 +729,8 @@ class CastMembersNotifier extends StateNotifier<List<CastMemberModel>> {
   ) async {
     if (reconciliations.isEmpty) return;
     await _repo.reconcileCastInvitations(reconciliations);
+    _changes++;
+    if (!mounted) return;
     final replacedIds = {
       for (final item in reconciliations) item.localMemberId,
     };
@@ -581,6 +744,8 @@ class CastMembersNotifier extends StateNotifier<List<CastMemberModel>> {
   /// Remove a cast member.
   Future<void> remove(String id) async {
     await _repo.deleteCastMember(id);
+    _changes++;
+    if (!mounted) return;
     state = state.where((m) => m.id != id).toList();
   }
 
@@ -641,6 +806,7 @@ class PendingCastInvitationNotifier
   Future<void> _initialize() async {
     await reload();
     await retryAll();
+    if (!mounted) return; // disposed meanwhile; nobody would cancel it
     _connectivitySubscription = _connectivityChanges.listen((results) {
       if (results.any((result) => result != ConnectivityResult.none)) {
         unawaited(retryAll());
@@ -649,7 +815,8 @@ class PendingCastInvitationNotifier
   }
 
   Future<void> reload() async {
-    state = await _repo.getPendingCastInvitations();
+    final rows = await _repo.getPendingCastInvitations();
+    if (mounted) state = rows;
   }
 
   Future<void> retryAll() {
@@ -658,7 +825,7 @@ class PendingCastInvitationNotifier
       _retryRequested = true;
       return active;
     }
-    if (state.isEmpty || !_signedIn) return Future.value();
+    if (!mounted || state.isEmpty || !_signedIn) return Future.value();
 
     _retryRequested = true;
     final drain = _drainRetryRequests();
@@ -681,17 +848,18 @@ class PendingCastInvitationNotifier
   Future<void> _drainRetryRequests() async {
     while (_retryRequested) {
       _retryRequested = false;
-      if (state.isEmpty || !_signedIn) return;
+      if (!mounted || state.isEmpty || !_signedIn) return;
       await _retryAllPending();
     }
   }
 
   Future<void> _retryAllPending() async {
     final successes = <({String localMemberId, CastMemberModel cloudMember})>[];
-    for (var offset = 0; offset < state.length; offset += 4) {
+    final rows = state;
+    for (var offset = 0; offset < rows.length; offset += 4) {
       final candidateEnd = offset + 4;
-      final end = candidateEnd < state.length ? candidateEnd : state.length;
-      final batch = state.sublist(offset, end);
+      final end = candidateEnd < rows.length ? candidateEnd : rows.length;
+      final batch = rows.sublist(offset, end);
       final results = await Future.wait([
         for (final invitation in batch)
           _sendInvitation?.call(invitation) ?? _send(invitation),
@@ -710,7 +878,7 @@ class PendingCastInvitationNotifier
     final active = _retryFuture;
     if (active != null) {
       await active;
-      return !state.any((row) => row.localMemberId == localMemberId);
+      return mounted && !state.any((row) => row.localMemberId == localMemberId);
     }
     final matches = state
         .where((row) => row.localMemberId == localMemberId)
@@ -727,12 +895,13 @@ class PendingCastInvitationNotifier
     return true;
   }
 
-  Future<({String localMemberId, CastMemberModel cloudMember})?> _send(
+  Future<Map<String, dynamic>> _createInvitation(
     PendingCastInvitationRow invitation,
+    CastRole role,
   ) async {
+    final supabase = SupabaseService.instance;
     try {
-      final role = CastRole.values.byName(invitation.role);
-      final row = await SupabaseService.instance.createCastInvitation(
+      return await supabase.createCastInvitation(
         productionId: invitation.productionId,
         characterName: invitation.characterName,
         displayName: invitation.displayName,
@@ -740,6 +909,26 @@ class PendingCastInvitationNotifier
         role: role.toSupabaseString(),
         id: invitation.localMemberId,
       );
+    } catch (error) {
+      if (!error.toString().contains('already in use')) rethrow;
+      // An earlier attempt arrived, and the invitation has been accepted
+      // since. Older servers then refuse the retry; the roster has the row.
+      final roster = await supabase.fetchCastMembers(invitation.productionId);
+      for (final row in roster) {
+        if (row['id'] == invitation.localMemberId) {
+          return {...row, 'production_id': invitation.productionId};
+        }
+      }
+      rethrow;
+    }
+  }
+
+  Future<({String localMemberId, CastMemberModel cloudMember})?> _send(
+    PendingCastInvitationRow invitation,
+  ) async {
+    try {
+      final role = CastRole.values.byName(invitation.role);
+      final row = await _createInvitation(invitation, role);
       if (row['id'] != invitation.localMemberId ||
           row['production_id'] != invitation.productionId) {
         throw StateError('Cloud invitation confirmed a different identity');
@@ -812,32 +1001,22 @@ Future<ScriptPersistResult> persistScript(WidgetRef ref) async {
       return const ScriptPersistResult(ScriptPersistStatus.nothingToSave);
     }
 
-    await persistScriptLocally(ref, production.id, script);
-
-    final myUserId = SupabaseService.instance.currentUser?.id;
-    if (myUserId == null || production.organizerId != myUserId) {
-      DebugLogService.instance.log(
-        LogCategory.network,
-        'Script cloud push skipped — not the organizer',
-      );
-      return const ScriptPersistResult(ScriptPersistStatus.cloudSkipped);
+    final result = await ref
+        .read(scriptSaverProvider)
+        .save(production, script, askAgain: true);
+    switch (result.status) {
+      case ScriptPersistStatus.cloudSynced:
+        AnalyticsService.instance.logCloudSynced(direction: 'push');
+      case ScriptPersistStatus.cloudSkipped:
+        DebugLogService.instance.log(
+          LogCategory.network,
+          'Script cloud push skipped — not the organizer',
+        );
+      case ScriptPersistStatus.nothingToSave:
+      case ScriptPersistStatus.cloudFailed:
+        break;
     }
-
-    try {
-      await pushScriptToCloud(ref);
-      AnalyticsService.instance.logCloudSynced(direction: 'push');
-      return const ScriptPersistResult(ScriptPersistStatus.cloudSynced);
-    } catch (error) {
-      DebugLogService.instance.logError(
-        LogCategory.network,
-        'Script cloud push failed — local save remains durable',
-        error,
-      );
-      return ScriptPersistResult(
-        ScriptPersistStatus.cloudFailed,
-        cloudError: error,
-      );
-    }
+    return result;
   } finally {
     trace?.stop();
   }
@@ -845,131 +1024,43 @@ Future<ScriptPersistResult> persistScript(WidgetRef ref) async {
 
 // ── Script edit autosave ───────────────────────────────
 //
-// Editor screens (script/character/scene editors, gender toggles) only wrote
-// currentScriptProvider, which is in-memory: an app kill — or simply opening
-// another production — silently threw away every edit, and castmates never saw
-// them. Any screen that mutates the script now calls scheduleScriptSave(), and
-// this debounces the real persist so rapid edits don't thrash Drift/cloud.
-Timer? _scriptSaveTimer;
-bool _scriptSaveInFlight = false;
-bool _scriptSaveQueued = false;
+// Editor screens (script/character/scene editors, gender toggles) only write
+// currentScriptProvider, which is in-memory. Any screen that mutates the script
+// calls scheduleScriptSave(); [ScriptSaver] stores the edit and sends it.
 
 /// Persist the current script soon (debounced). Safe to call on every edit.
+/// The script and its production are captured now, so leaving the screen or
+/// opening another production cannot lose the edit or save it elsewhere.
 void scheduleScriptSave(
   WidgetRef ref, {
   Duration delay = const Duration(milliseconds: 800),
 }) {
-  _scriptSaveTimer?.cancel();
-  // The timer closure can outlive the scheduling widget; a disposed
-  // WidgetRef throws from ref.read and the pending save would be lost with
-  // an unhandled zone error. Editor screens flush on dispose, so the only
-  // work lost here is a save something else already superseded.
-  _scriptSaveTimer = Timer(delay, () async {
-    try {
-      await _runScriptSave(ref);
-    } catch (e) {
-      DebugLogService.instance.logError(
-        LogCategory.general,
-        'Debounced script save failed (screen disposed?)',
-        e,
-      );
-    }
-  });
+  final script = ref.read(currentScriptProvider);
+  final production = ref.read(currentProductionProvider);
+  if (script == null || production == null) return;
+  ref.read(scriptSaverProvider).schedule(production, script, delay);
 }
 
 /// Persist immediately (e.g. leaving an editor screen), skipping the debounce.
-Future<void> flushScriptSave(WidgetRef ref) async {
-  _scriptSaveTimer?.cancel();
-  _scriptSaveTimer = null;
-  await _runScriptSave(ref);
+/// Completes when the edits are stored and one attempt to send them was made.
+/// Never throws; problems are shown to the user.
+Future<void> flushScriptSave(WidgetRef ref) {
+  scheduleScriptSave(ref);
+  return ref.read(scriptSaverProvider).flush();
 }
 
-Future<void> _runScriptSave(WidgetRef ref) async {
-  if (_scriptSaveInFlight) {
-    _scriptSaveQueued = true;
-    return;
-  }
-  _scriptSaveInFlight = true;
-  try {
-    final result = await persistScript(ref);
-    if (result.status == ScriptPersistStatus.cloudFailed) {
-      rootScaffoldMessengerKey.currentState?.showAutoToast(
-        const SnackBar(
-          content: Text(
-            "Couldn't sync script changes to the cast — your edits "
-            'are saved on this device and will retry on the next save.',
-          ),
-          duration: Duration(seconds: 6),
-        ),
-      );
-    }
-  } catch (e) {
-    DebugLogService.instance.logError(
-      LogCategory.error,
-      'Script autosave failed',
-      e,
-    );
-    rootScaffoldMessengerKey.currentState?.showAutoToast(
-      const SnackBar(
-        content: Text(
-          "Couldn't save script changes — they're still on screen; "
-          'try again or check your connection.',
-        ),
-        duration: Duration(seconds: 6),
-      ),
-    );
-  } finally {
-    _scriptSaveInFlight = false;
-    if (_scriptSaveQueued) {
-      _scriptSaveQueued = false;
-      unawaited(_runScriptSave(ref));
-    }
-  }
-}
-
-/// Save [script] to Drift and the SharedPreferences backup WITHOUT pushing to
-/// the cloud. Use for scripts that just came FROM the cloud (join, refresh) —
-/// pushing those back is at best redundant and at worst a destructive
-/// delete+reinsert racing the organizer.
-Future<void> persistScriptLocally(
+/// Save [script] on this device WITHOUT pushing to the cloud. Use for scripts
+/// that just came FROM the cloud (join, refresh) — pushing those back is at
+/// best redundant and at worst racing the organizer.
+///
+/// Throws, and stores nothing, when that would overwrite edits that have not
+/// been sent yet and [script] is not the one on screen. Returns false when
+/// only another account's unsent edits kept it from being stored.
+Future<bool> persistScriptLocally(
   WidgetRef ref,
   String productionId,
   ParsedScript script,
-) async {
-  final repo = ref.read(productionRepositoryProvider);
-  await repo.saveScriptLines(productionId, script.lines);
-  await repo.saveScenes(productionId, script.scenes);
-
-  // Save a JSON backup to SharedPreferences as a second local copy
-  try {
-    final jsonList = script.lines.map((l) => l.toJson()).toList();
-    // Isolate.run: encoding a full play is a multi-MB synchronous JSON pass
-    // that ran on the UI isolate inside the debounced autosave.
-    final jsonString = await Isolate.run(() => jsonEncode(jsonList));
-    if (jsonString.length <= _maxBackupBytes) {
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.setString('script_backup_$productionId', jsonString);
-      DebugLogService.instance.log(
-        LogCategory.general,
-        'Script backup saved to SharedPreferences for $productionId '
-        '(${script.lines.length} lines, ${jsonString.length} bytes)',
-      );
-    } else {
-      DebugLogService.instance.log(
-        LogCategory.general,
-        'Script backup skipped — JSON too large '
-        '(${jsonString.length} bytes > $_maxBackupBytes)',
-      );
-    }
-  } catch (e) {
-    DebugLogService.instance.logError(
-      LogCategory.error,
-      'SharedPreferences script backup failed',
-      e,
-    );
-    // Non-fatal — Drift save already succeeded
-  }
-}
+) => ref.read(scriptSaverProvider).storeWithoutPush(productionId, script);
 
 /// Wire up recording sync for a production: persist remote URLs on upload,
 /// subscribe to realtime so castmates' new recordings download as they arrive,
@@ -986,12 +1077,47 @@ int activateRecordingProduction(String? productionId) => productionId == null
     ? RecordingSyncService.instance.deactivateProduction()
     : RecordingSyncService.instance.activateProduction(productionId);
 
-void launchRecordingSync(WidgetRef ref, String productionId, int runToken) {
-  bool isCurrent() =>
-      RecordingSyncService.instance.isProductionRunCurrent(
-        productionId,
-        runToken,
+void _reportUploads(WidgetRef ref) {
+  ref.read(syncQueueProvider)
+    // Persist remote URLs locally when queued uploads complete so recordings
+    // aren't re-uploaded and sync status stays accurate.
+    ..onUploaded = (job, url) {
+      return ref
+          .read(recordingsProvider.notifier)
+          .markUploaded(
+            job.productionId,
+            job.lineId,
+            url,
+            expectedRecordingId: job.recordingId,
+            expectedRecordedAt: job.recordedAt,
+          );
+    }
+    // A recording that keeps failing must be loud, not just a debug-log line.
+    ..onGaveUp = (job, error) {
+      _toastUploadProblem(
+        'A ${job.characterName} recording could not be sent to your cast yet. '
+        "It is saved on this device and we'll keep trying.",
       );
+    }
+    ..onFileMissing = (job) {
+      _toastUploadProblem(
+        'A ${job.characterName} recording is missing from this device and '
+        'could not be sent to your cast. Please record that line again.',
+      );
+    };
+}
+
+void _toastUploadProblem(String message) {
+  rootScaffoldMessengerKey.currentState?.showAutoToast(
+    SnackBar(content: Text(message), duration: const Duration(seconds: 8)),
+  );
+}
+
+void launchRecordingSync(WidgetRef ref, String productionId, int runToken) {
+  bool isCurrent() => RecordingSyncService.instance.isProductionRunCurrent(
+    productionId,
+    runToken,
+  );
   // The built-in demo is local-only and deliberately uses a readable,
   // non-UUID id. Sending it to Supabase produces a PostgreSQL UUID error and
   // a false connection warning during first-run model setup.
@@ -1001,31 +1127,7 @@ void launchRecordingSync(WidgetRef ref, String productionId, int runToken) {
   }
   final userId = SupabaseService.instance.currentUser?.id;
 
-  // Persist remote URLs locally when queued uploads complete so recordings
-  // aren't re-uploaded and sync status stays accurate.
-  SyncQueue.instance.onUploaded = (job, url) => ref
-      .read(recordingsProvider.notifier)
-      .markUploaded(
-        job.productionId,
-        job.lineId,
-        url,
-        expectedRecordingId: job.recordingId,
-        expectedRecordedAt: job.recordedAt,
-      );
-
-  // A recording the queue abandons after all retries never reaches castmates —
-  // that must be loud, not just a debug-log line.
-  SyncQueue.instance.onGaveUp = (job, error) {
-    rootScaffoldMessengerKey.currentState?.showAutoToast(
-      SnackBar(
-        content: Text(
-          'Upload failed for a "${job.characterName}" recording — castmates '
-          "won't hear it. Check your connection and re-record the line.",
-        ),
-        duration: const Duration(seconds: 8),
-      ),
-    );
-  };
+  _reportUploads(ref);
 
   RecordingSyncService.instance
     ..onRecordingReady = (lineId, path) {
@@ -1042,11 +1144,23 @@ void launchRecordingSync(WidgetRef ref, String productionId, int runToken) {
         });
       }
     }
-    ..onLocalUploaded = (lineId, url) async {
+    ..onLocalUploaded = (lineId, url, recordingId) async {
       await ref
           .read(recordingsProvider.notifier)
-          .markUploaded(productionId, lineId, url);
+          .markUploaded(
+            productionId,
+            lineId,
+            url,
+            expectedRecordingId: recordingId,
+          );
     }
+    ..onRecordingRemoved = (lineId) {
+      if (isCurrent()) {
+        ref.read(understudyRecordingsProvider.notifier).forget(lineId);
+      }
+    }
+    ..characterForLine = _speakerLookup(ref)
+    ..pendingCloudDeletes = ref.read(syncQueueProvider).pendingCloudDeletes
     ..subscribe(productionId: productionId, myUserId: userId);
 
   // Full sync in the background — don't block. The caller (app.dart's
@@ -1091,6 +1205,22 @@ void launchRecordingSync(WidgetRef ref, String productionId, int runToken) {
       e,
     );
   });
+}
+
+String? Function(String lineId) _speakerLookup(WidgetRef ref) {
+  ParsedScript? indexed;
+  var speakers = const <String, String>{};
+  return (lineId) {
+    final script = ref.read(currentScriptProvider);
+    if (!identical(script, indexed)) {
+      indexed = script;
+      speakers = {
+        for (final line in script?.lines ?? const <ScriptLine>[])
+          line.id: line.character,
+      };
+    }
+    return speakers[lineId];
+  };
 }
 
 /// Restore productions this user belongs to from the cloud into Drift.
@@ -1140,39 +1270,27 @@ Future<void> restoreCloudProductions(WidgetRef ref) async {
   }
 }
 
-/// Fetch cloud script lines for a production. Returns null if Supabase
-/// is not initialized or no lines exist in the cloud.
-Future<List<ScriptLine>?> fetchCloudScriptLines(String productionId) async {
+/// Fetch the shared script, complete and from one revision. Null when nothing
+/// has been shared yet. Throws when it cannot be loaded, so "no script" and
+/// "no connection" are never mixed up.
+Future<CloudScript?> fetchCloudScript(String productionId) async {
   final supa = SupabaseService.instance;
-  if (!supa.isInitialized || !supa.isSignedIn) return null;
+  if (!supa.isInitialized || !supa.isSignedIn) {
+    throw const ScriptCloudException('Sign in to load the script.');
+  }
+  final cloud = await supa.fetchScript(productionId);
+  if (cloud.lines.isEmpty) return null;
+  ScriptSaver.tagCloudLines(cloud);
+  return cloud;
+}
 
+/// [fetchCloudScript] for callers that treat every problem as "nothing".
+/// Prefer [fetchCloudScript]: null here also means the read failed.
+Future<List<ScriptLine>?> fetchCloudScriptLines(String productionId) async {
   try {
-    final rows = await supa.fetchScriptLines(productionId);
-    if (rows.isEmpty) return null;
-
-    return rows
-        .map(
-          (row) => ScriptLine(
-            id: row['id'] as String,
-            act: row['act'] as String? ?? '',
-            scene: row['scene'] as String? ?? '',
-            lineNumber: row['line_number'] as int? ?? 0,
-            orderIndex: row['order_index'] as int? ?? 0,
-            character: row['character'] as String? ?? '',
-            text: row['line_text'] as String? ?? '',
-            // asNameMap fallback: one unknown line_type (newer app version, bad
-            // row) degrades that line to dialogue instead of nulling the whole
-            // script — byName would throw and abort the entire fetch.
-            lineType:
-                LineType.values.asNameMap()[row['line_type'] as String? ??
-                    'dialogue'] ??
-                LineType.dialogue,
-            stageDirection: row['stage_direction'] as String? ?? '',
-            multiCharacters:
-                (row['multi_characters'] as List?)?.cast<String>() ?? const [],
-          ),
-        )
-        .toList();
+    return (await fetchCloudScript(productionId))?.lines;
+  } on ScriptCloudException {
+    return null;
   } catch (e) {
     DebugLogService.instance.logError(
       LogCategory.network,
@@ -1183,141 +1301,73 @@ Future<List<ScriptLine>?> fetchCloudScriptLines(String productionId) async {
   }
 }
 
-/// Push the current script to the cloud.
+/// Save the current script and send it to the cast. Throws, with a message
+/// for the user, when the cast does not have it afterwards.
 Future<void> pushScriptToCloud(WidgetRef ref) async {
   final script = ref.read(currentScriptProvider);
   final production = ref.read(currentProductionProvider);
-  final supa = SupabaseService.instance;
   if (script == null || production == null) return;
-  if (!supa.isInitialized || !supa.isSignedIn) return;
-
-  try {
-    final rows = script.lines
-        .asMap()
-        .entries
-        .map(
-          (e) => {
-            // Preserve the line id so it's STABLE across the cast. Without this the
-            // cloud regenerates ids on every push, and recordings (keyed by line id)
-            // are orphaned for everyone who later pulls the script — they fall back
-            // to TTS because no line matches. See pull side: ScriptLine(id: row['id']).
-            'id': e.value.id,
-            'production_id': production.id,
-            'order_index': e.key,
-            'act': e.value.act,
-            'scene': e.value.scene,
-            'line_number': e.value.lineNumber,
-            'character': e.value.character,
-            'line_text': e.value.text,
-            'line_type': e.value.lineType.name,
-            'stage_direction': e.value.stageDirection,
-            // Shared/ensemble lines ("BOTH", "MACBETH AND LENNOX") lose their
-            // character list without this — joiners then never see those lines
-            // under "my lines" and are never prompted to record them.
-            'multi_characters': e.value.multiCharacters.isEmpty
-                ? null
-                : e.value.multiCharacters,
-          },
-        )
-        .toList();
-
-    final sceneRows = script.scenes
-        .asMap()
-        .entries
-        .map(
-          (e) => {
-            'id': e.value.id,
-            'production_id': production.id,
-            'sort_order': e.key,
-            'scene_name': e.value.sceneName,
-            'act': e.value.act,
-            'location': e.value.location,
-            'description': e.value.description,
-            'start_line_index': e.value.startLineIndex,
-            'end_line_index': e.value.endLineIndex,
-            'characters': e.value.characters.join(','),
-          },
-        )
-        .toList();
-
-    await supa.saveScript(
-      productionId: production.id,
-      lines: rows,
-      scenes: sceneRows,
-    );
-  } catch (e) {
-    DebugLogService.instance.logError(
-      LogCategory.network,
-      'Cloud script push failed for ${production.id}',
-      e,
-    );
-    rethrow;
+  final userId = ref.read(scriptCloudProvider).userId;
+  final result = await ref
+      .read(scriptSaverProvider)
+      .save(production, script, askAgain: true);
+  switch (result.status) {
+    case ScriptPersistStatus.cloudSynced:
+      return;
+    case ScriptPersistStatus.cloudFailed:
+      final error = result.cloudError!;
+      if (error is ScriptCloudException || ScriptSaver.isDecision(error)) {
+        throw error;
+      }
+      throw const ScriptCloudException(
+        "Your changes are saved on this device. We'll send them to your cast "
+        'as soon as we can.',
+      );
+    case ScriptPersistStatus.nothingToSave:
+    case ScriptPersistStatus.cloudSkipped:
+      throw ScriptCloudException(
+        userId == null
+            ? 'Sign in to share the script with your cast.'
+            : production.organizerId == 'local'
+            ? 'Share this production first.'
+            : 'Only the organizer can share the script.',
+      );
   }
 }
 
-/// [buildParsedScript], then overlay cloud scene metadata when available.
-///
-/// Scene names/descriptions edited in the scene editor sync via the
-/// script_scenes table; productions pushed before that table existed (or
-/// with an unreachable cloud) keep the tag-derived scenes.
+/// [buildParsedScript] for lines from [fetchCloudScriptLines], with the scene
+/// names and descriptions that came with them. Scripts shared by early
+/// versions have no scenes in the cloud; those are derived from line tags.
 Future<ParsedScript> buildParsedScriptWithCloudScenes(
   String title,
   List<ScriptLine> lines,
   String productionId,
-) async {
-  // Explicit gender choices win over inference, on every path out of this
-  // function — including the early returns below.
+) async => scriptFromCloud(
+  title,
+  ScriptSaver.cloudVersionOf(lines) ??
+      CloudScript(revision: null, lines: lines, scenes: const []),
+  // Explicit gender choices win over inference.
+  savedGenders: await VoiceConfigService.instance.getGenders(productionId),
+);
+
+ParsedScript scriptFromCloud(
+  String title,
+  CloudScript cloud, {
+  Map<String, CharacterGender> savedGenders = const {},
+}) {
   final base = buildParsedScript(
     title,
-    lines,
-    savedGenders: await VoiceConfigService.instance.getGenders(productionId),
+    ScriptSaver.tagCloudLines(cloud),
+    savedGenders: savedGenders,
   );
-  final supa = SupabaseService.instance;
-  if (!supa.isInitialized || !supa.isSignedIn) return base;
-  try {
-    final rows = await supa.fetchScriptScenes(productionId);
-    if (rows.isEmpty) return base;
-    final scenes = <ScriptScene>[];
-    for (final r in rows) {
-      final start = r['start_line_index'] as int? ?? 0;
-      final end = r['end_line_index'] as int? ?? -1;
-      // Ranges are positional into THIS line list; anything inconsistent
-      // (e.g. scenes pushed against a different revision of the lines)
-      // falls back wholesale to tag-derived scenes rather than serving a
-      // wrong slice to rehearsal.
-      if (start < 0 || end < start || end >= lines.length) return base;
-      scenes.add(
-        ScriptScene(
-          id: r['id'] as String,
-          act: r['act'] as String? ?? '',
-          sceneName: r['scene_name'] as String? ?? '',
-          location: r['location'] as String? ?? '',
-          description: r['description'] as String? ?? '',
-          startLineIndex: start,
-          endLineIndex: end,
-          characters: (r['characters'] as String? ?? '')
-              .split(',')
-              .where((c) => c.isNotEmpty)
-              .toList(),
-        ),
-      );
-    }
-    if (scenes.isEmpty) return base;
-    return ParsedScript(
-      title: base.title,
-      lines: base.lines,
-      characters: base.characters,
-      scenes: scenes,
-      rawText: base.rawText,
-    );
-  } catch (e) {
-    DebugLogService.instance.logError(
-      LogCategory.network,
-      'Cloud scene fetch failed for $productionId — using tag-derived',
-      e,
-    );
-    return base;
-  }
+  if (cloud.scenes.isEmpty) return base;
+  return ParsedScript(
+    title: base.title,
+    lines: base.lines,
+    characters: base.characters,
+    scenes: cloud.scenes,
+    rawText: base.rawText,
+  );
 }
 
 /// Build a ParsedScript from a list of ScriptLine objects.
@@ -1440,7 +1490,7 @@ List<ScriptScene> _buildScenesFromLines(List<ScriptLine> lines) {
 }
 
 /// Load a saved script from the database for the given production.
-/// Falls back to SharedPreferences backup if the Drift DB returns empty.
+/// Falls back to the backup copy if the Drift DB returns empty.
 /// (Cloud fallback is handled by the join flow, not here.)
 Future<ParsedScript?> loadPersistedScript(
   WidgetRef ref,
@@ -1450,36 +1500,28 @@ Future<ParsedScript?> loadPersistedScript(
   var lines = await repo.getScriptLines(productionId);
   final scenes = await repo.getScenes(productionId);
 
-  // If Drift DB returned no lines, try recovering from SharedPreferences backup
+  // If Drift DB returned no lines, try the backup copy
   if (lines.isEmpty) {
     try {
-      final prefs = await SharedPreferences.getInstance();
-      final backupJson = prefs.getString('script_backup_$productionId');
-      if (backupJson != null && backupJson.isNotEmpty) {
-        final jsonList = jsonDecode(backupJson) as List<dynamic>;
-        lines = jsonList
-            .map((e) => ScriptLine.fromJson(e as Map<String, dynamic>))
-            .toList();
-
+      lines = await ScriptBackup.read(productionId);
+      if (lines.isNotEmpty) {
         DebugLogService.instance.log(
           LogCategory.error,
           'WARNING: Drift DB empty for $productionId — '
-          'recovered ${lines.length} lines from SharedPreferences backup',
+          'recovered ${lines.length} lines from the backup copy',
         );
 
         // Re-persist recovered lines back to Drift so future loads are normal
-        if (lines.isNotEmpty) {
-          await repo.saveScriptLines(productionId, lines);
-          DebugLogService.instance.log(
-            LogCategory.general,
-            'Re-persisted ${lines.length} recovered lines back to Drift DB',
-          );
-        }
+        await repo.saveScriptLines(productionId, lines);
+        DebugLogService.instance.log(
+          LogCategory.general,
+          'Re-persisted ${lines.length} recovered lines back to Drift DB',
+        );
       }
     } catch (e) {
       DebugLogService.instance.logError(
         LogCategory.error,
-        'SharedPreferences backup recovery failed for $productionId',
+        'Script backup recovery failed for $productionId',
         e,
       );
     }
@@ -1556,12 +1598,11 @@ Future<void> teardownAccountState(WidgetRef ref) async {
   final pendingJoin = ref.read(pendingJoinProvider.notifier);
   final accountNamespace = ref.read(activeAccountNamespaceProvider.notifier);
   final recordingSync = RecordingSyncService.instance;
-  final syncQueue = SyncQueue.instance;
+  final syncQueue = ref.read(syncQueueProvider);
 
-  _scriptSaveTimer?.cancel();
-  _scriptSaveTimer = null;
-  _scriptSaveQueued = false;
-  _scriptSaveInFlight = false;
+  // Edits hold their own script, production and account, so clearing the
+  // screen below cannot touch them.
+  final saving = ref.read(scriptSaverProvider).prepareForSignOut();
 
   productions.clear();
   currentProduction.state = null;
@@ -1579,5 +1620,5 @@ Future<void> teardownAccountState(WidgetRef ref) async {
   final recordingTeardown = recordingSync.teardownAccount();
   final queueTeardown = syncQueue.teardownAccount();
   accountNamespace.state = guestAccountNamespace;
-  await Future.wait([recordingTeardown, queueTeardown]);
+  await Future.wait([saving, recordingTeardown, queueTeardown]);
 }

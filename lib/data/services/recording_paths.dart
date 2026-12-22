@@ -27,6 +27,18 @@ class RecordingPaths {
     return p.join(currentDirectory, p.basename(stored));
   }
 
+  /// [resolve] against wherever takes live now. Returns [stored] when that
+  /// folder cannot be found.
+  static Future<String> locate(String stored) async {
+    if (stored.isEmpty || File(stored).existsSync()) return stored;
+    try {
+      final docs = await getApplicationDocumentsDirectory();
+      return resolve(stored, p.join(docs.path, directoryName));
+    } catch (_) {
+      return stored;
+    }
+  }
+
   /// A fresh file name for a finished take. Every take gets its own file, so
   /// saving one can never damage the take it replaces or an upload in flight.
   static String takeFileName(String lineId) =>

@@ -1,12 +1,16 @@
 import 'dart:io';
 
+import 'package:collection/collection.dart';
 import 'package:drift/drift.dart';
 
 import '../database/app_database.dart';
 import '../models/cast_member_model.dart' as models;
 import '../models/production_models.dart' as models;
 import '../models/script_models.dart' as models;
+import '../models/script_sync_models.dart';
 import '../services/debug_log_service.dart';
+import '../services/recording_paths.dart';
+import 'script_backup.dart';
 
 const guestAccountNamespace = '__guest__';
 
@@ -16,13 +20,16 @@ class ProductionRepository {
   final AppDatabase _db;
   final String accountNamespace;
   final Future<void> Function(String path) _deleteRecordingFile;
+  final Future<String> Function(String path) _resolveRecordingPath;
 
   ProductionRepository(
     this._db, {
     this.accountNamespace = guestAccountNamespace,
     Future<void> Function(String path)? deleteRecordingFile,
+    Future<String> Function(String path)? resolveRecordingPath,
   }) : _deleteRecordingFile =
-           deleteRecordingFile ?? _deleteRecordingFileFromDisk;
+           deleteRecordingFile ?? _deleteRecordingFileFromDisk,
+       _resolveRecordingPath = resolveRecordingPath ?? RecordingPaths.locate;
 
   static Future<void> _deleteRecordingFileFromDisk(String path) async {
     final file = File(path);
@@ -67,13 +74,25 @@ class ProductionRepository {
 
   Future<void> deleteProduction(String id) async {
     final recordings = await _db.getRecordingsForProduction(id);
-    final paths = recordings.map((recording) => recording.localPath).toList();
+    final paths = [
+      for (final recording in recordings)
+        await _resolveRecordingPath(recording.localPath),
+    ];
 
     // The relational state is the source of truth and commits atomically.
     // Files are only unlinked after commit so a failed transaction leaves a
     // completely usable production.
     await _db.deleteProductionWithRelations(id);
 
+    try {
+      await ScriptBackup.delete(id);
+    } catch (error) {
+      DebugLogService.instance.logError(
+        LogCategory.error,
+        'Production deletion committed, but its script backup remains',
+        error,
+      );
+    }
     for (final path in paths) {
       try {
         await _deleteRecordingFile(path);
@@ -93,7 +112,21 @@ class ProductionRepository {
   }
 
   Future<List<ProductionCloudCreateRow>> getProductionCloudCreates() =>
-      _db.loadProductionCloudCreates();
+      _db.loadProductionCloudCreates(account: accountNamespace);
+
+  /// Turn a production made while signed out into one of [production]'s
+  /// organizer, and queue everything the cloud needs for it: the production,
+  /// its script and its open invitations. All of it or none.
+  Future<void> shareLocalProduction(
+    models.Production production,
+    List<models.CastMemberModel> invitations,
+  ) => _db.transaction(() async {
+    await saveProductionPendingCloudCreate(production);
+    if (invitations.isNotEmpty) await savePendingCastInvitations(invitations);
+    if ((await _db.getScriptLines(production.id)).isNotEmpty) {
+      await _db.addScriptPush(production.id, production.organizerId);
+    }
+  });
 
   Future<void> markProductionCloudCreateFailed(
     String productionId,
@@ -174,7 +207,10 @@ class ProductionRepository {
 
   Future<List<PendingCastInvitationRow>> getPendingCastInvitations({
     String? productionId,
-  }) => _db.loadPendingCastInvitations(productionId: productionId);
+  }) => _db.loadPendingCastInvitations(
+    productionId: productionId,
+    account: accountNamespace,
+  );
 
   Future<void> markCastInvitationFailed(String localMemberId, Object error) =>
       _db.markCastInvitationFailed(localMemberId, error);
@@ -216,34 +252,193 @@ class ProductionRepository {
     String productionId,
     List<models.ScriptLine> lines,
   ) async {
-    final companions = lines
-        .map(
-          (l) => ScriptLinesCompanion(
-            id: Value(l.id),
-            productionId: Value(productionId),
-            act: Value(l.act),
-            scene: Value(l.scene),
-            lineNumber: Value(l.lineNumber),
-            orderIndex: Value(l.orderIndex),
-            character: Value(l.character),
-            lineText: Value(l.text),
-            lineType: Value(l.lineType.name),
-            stageDirection: Value(l.stageDirection),
-            ocrConfidence: Value(l.ocrConfidence),
-            sourcePage: Value(l.sourcePage),
-            sourceLineOnPage: Value(l.sourceLineOnPage),
-            multiCharacters: Value(l.multiCharacters.join(',')),
-          ),
-        )
-        .toList();
-    // Atomic delete + re-insert: a crash/throw between the two would otherwise
-    // leave the production with ALL its script lines deleted and none restored
-    // (permanent data loss). The transaction makes it all-or-nothing.
+    // One transaction: a crash/throw part-way would otherwise leave the
+    // production with part of its script (permanent data loss).
     await _db.transaction(() async {
-      await _db.deleteScriptLinesForProduction(productionId);
-      await _db.insertScriptLines(companions);
+      await _captureBaseline(productionId);
+      await _writeScriptLines(productionId, lines);
     });
   }
+
+  /// Write only the lines that differ from what is stored. The position in
+  /// [lines] is stored as the order, so two lines can never share one.
+  Future<void> _writeScriptLines(
+    String productionId,
+    List<models.ScriptLine> lines,
+  ) async {
+    final stored = {
+      for (final row in await _db.getScriptLines(productionId)) row.id: row,
+    };
+    final changed = <ScriptLinesCompanion>[];
+    final added = <String>[];
+    final kept = <String>{};
+    for (final (index, line) in lines.indexed) {
+      if (!kept.add(line.id)) {
+        throw StateError('Script line ${line.id} occurs twice');
+      }
+      final row = ScriptLine(
+        id: line.id,
+        productionId: productionId,
+        act: line.act,
+        scene: line.scene,
+        lineNumber: line.lineNumber,
+        orderIndex: index,
+        character: line.character,
+        lineText: line.text,
+        lineType: line.lineType.name,
+        stageDirection: line.stageDirection,
+        ocrConfidence: line.ocrConfidence,
+        sourcePage: line.sourcePage,
+        sourceLineOnPage: line.sourceLineOnPage,
+        multiCharacters: line.multiCharacters.join(','),
+      );
+      final before = stored[line.id];
+      if (before == null) added.add(line.id);
+      if (before != row) changed.add(row.toCompanion(false));
+    }
+    final foreign = await _db.findForeignScriptLines(productionId, added);
+    if (foreign.isNotEmpty) {
+      throw StateError(
+        '${foreign.length} script lines belong to another production',
+      );
+    }
+    final removed = stored.keys.whereNot(kept.contains).toList();
+    if (removed.isNotEmpty) await _db.deleteScriptLines(removed);
+    if (changed.isNotEmpty) await _db.insertScriptLines(changed);
+  }
+
+  /// Save an edited script: lines and scenes together, and, when it has to
+  /// reach the cloud, the note that it still must. [account] is the organizer
+  /// who will push it, or null for scripts that are not pushed.
+  ///
+  /// Nothing is noted when the script is what the cloud already has. Returns
+  /// false, and stores nothing, when another account on this device has edits
+  /// that are not in the cloud yet.
+  Future<bool> saveEditedScript(
+    String productionId,
+    List<models.ScriptLine> lines,
+    List<models.ScriptScene> scenes, {
+    required String? account,
+  }) => _db.transaction(() async {
+    final unsent = await getScriptPush(productionId);
+    if (unsent != null && unsent.account != account) {
+      DebugLogService.instance.log(
+        LogCategory.general,
+        'Script not stored: another account on this device has unsent edits',
+      );
+      return false;
+    }
+    if (account != null) await _captureBaseline(productionId);
+    await _writeScriptLines(productionId, lines);
+    await _writeScenes(productionId, scenes);
+    if (account == null) return true;
+    final synced = (await getScriptSyncState(productionId))?.content;
+    final content = ScriptContent.of(lines, scenes);
+    if (unsent == null &&
+        synced != null &&
+        synced.sameLines(content) &&
+        synced.scenes == content.scenes) {
+      return true;
+    }
+    await _db.addScriptPush(productionId, account);
+    return true;
+  });
+
+  /// Scripts saved by a version that kept no sync state: what is stored before
+  /// the first change is the best guess of what the cloud has. The first push
+  /// checks it.
+  Future<void> _captureBaseline(String productionId) async {
+    if (await _db.loadScriptSyncState(productionId) != null) return;
+    final before = await getScriptLines(productionId);
+    if (before.isEmpty) return;
+    await _saveSyncState(
+      productionId,
+      ScriptSyncState(
+        content: ScriptContent.of(before, await getScenes(productionId)),
+      ),
+    );
+  }
+
+  /// Whether [productionId] has any of the lines [ids].
+  Future<bool> hasAnyScriptLine(String productionId, Iterable<String> ids) =>
+      _db.hasAnyScriptLine(productionId, ids.toList());
+
+  /// Store a script exactly as the cloud has it.
+  ///
+  /// Returns false and stores nothing when another account on this device has
+  /// edits to this script that are not in the cloud yet.
+  Future<bool> saveSyncedScript(
+    String productionId,
+    List<models.ScriptLine> lines,
+    List<models.ScriptScene> scenes, {
+    required String account,
+    required String? revision,
+    required ScriptContent content,
+  }) => _db.transaction(() async {
+    final unsynced = await getScriptPush(productionId);
+    if (unsynced != null && unsynced.account != account) return false;
+    await _writeScriptLines(productionId, lines);
+    await _writeScenes(productionId, scenes);
+    await _saveSyncState(
+      productionId,
+      ScriptSyncState(revision: revision, content: content),
+    );
+    await _db.removeScriptPush(productionId);
+    return true;
+  });
+
+  Future<ScriptPushRow?> getScriptPush(String productionId) async =>
+      (await _db.loadScriptPushes(productionId: productionId)).firstOrNull;
+
+  /// Scripts [account] saved on this device that the cloud does not have yet.
+  Future<List<ScriptPushRow>> getScriptPushes(String account) =>
+      _db.loadScriptPushes(account: account);
+
+  Future<int> addScriptPush(String productionId, String account) =>
+      _db.addScriptPush(productionId, account);
+
+  Future<void> markScriptPushFailed(String productionId, Object error) =>
+      _db.markScriptPushFailed(productionId, error);
+
+  Future<ScriptSyncState?> getScriptSyncState(String productionId) async {
+    final row = await _db.loadScriptSyncState(productionId);
+    if (row == null) return null;
+    return ScriptSyncState(
+      revision: row.revision,
+      content: ScriptContent.decode(row.content),
+      inFlight: ScriptContent.decode(row.inFlight),
+    );
+  }
+
+  Future<void> saveScriptSyncState(
+    String productionId,
+    ScriptSyncState state,
+  ) => _saveSyncState(productionId, state);
+
+  Future<void> _saveSyncState(String productionId, ScriptSyncState state) =>
+      _db.saveScriptSyncState(
+        productionId,
+        ScriptSyncStateRow(
+          revision: state.revision,
+          content: state.content?.encode(),
+          inFlight: state.inFlight?.encode(),
+        ),
+      );
+
+  /// The cloud now has [content] as [revision]. Edits saved after [version]
+  /// stay in the outbox.
+  Future<void> markScriptPushed(
+    String productionId, {
+    required int version,
+    required String? revision,
+    required ScriptContent content,
+  }) => _db.transaction(() async {
+    await _saveSyncState(
+      productionId,
+      ScriptSyncState(revision: revision, content: content),
+    );
+    await _db.removeScriptPush(productionId, version: version);
+  });
 
   models.ScriptLine _scriptLineFromRow(ScriptLine row) {
     return models.ScriptLine(
@@ -278,6 +473,13 @@ class ProductionRepository {
   ) async {
     // Delete + reinsert must be atomic (same guarantee saveScriptLines
     // makes): a crash between the two would permanently lose every scene.
+    await _db.transaction(() => _writeScenes(productionId, scenes));
+  }
+
+  Future<void> _writeScenes(
+    String productionId,
+    List<models.ScriptScene> scenes,
+  ) async {
     final companions = scenes
         .asMap()
         .entries
@@ -296,10 +498,8 @@ class ProductionRepository {
           ),
         )
         .toList();
-    await _db.transaction(() async {
-      await _db.deleteScenesForProduction(productionId);
-      await _db.insertScenes(companions);
-    });
+    await _db.deleteScenesForProduction(productionId);
+    await _db.insertScenes(companions);
   }
 
   models.ScriptScene _sceneFromRow(Scene row) {
@@ -323,7 +523,10 @@ class ProductionRepository {
     final rows = await _db.getRecordingsForProduction(productionId);
     final map = <String, models.Recording>{};
     for (final row in rows) {
-      map[row.scriptLineId] = _recordingFromRow(row);
+      map[row.scriptLineId] = _recordingFromRow(
+        row,
+        await _resolveRecordingPath(row.localPath),
+      );
     }
     return map;
   }
@@ -350,6 +553,11 @@ class ProductionRepository {
     await _db.deleteRecording(id);
   }
 
+  /// Queue the deletion of a take's cloud copy, so it happens even if the app
+  /// is offline or closed right after.
+  Future<void> addRecordingDelete(RecordingDeleteRow row) =>
+      _db.addRecordingDelete(row);
+
   /// Persist the remote URL when the local take has not been superseded.
   Future<bool> markRecordingUploaded(
     String productionId,
@@ -375,12 +583,12 @@ class ProductionRepository {
     return changed == 1;
   }
 
-  models.Recording _recordingFromRow(Recording row) {
+  models.Recording _recordingFromRow(Recording row, String localPath) {
     return models.Recording(
       id: row.id,
       scriptLineId: row.scriptLineId,
       character: row.character,
-      localPath: row.localPath,
+      localPath: localPath,
       remoteUrl: row.remoteUrl,
       durationMs: row.durationMs,
       recordedAt: row.recordedAt,

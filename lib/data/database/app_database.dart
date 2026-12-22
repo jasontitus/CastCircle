@@ -139,6 +139,52 @@ class ProductionCloudCreateRow {
   });
 }
 
+/// A script saved on this device that the cloud does not have yet.
+class ScriptPushRow {
+  final String productionId;
+
+  /// The signed-in user who made the edit; nobody else may push it.
+  final String account;
+
+  /// Goes up with every save, so a push only clears the edits it carried.
+  final int version;
+  final int attemptCount;
+  final String? lastError;
+
+  const ScriptPushRow({
+    required this.productionId,
+    required this.account,
+    required this.version,
+    this.attemptCount = 0,
+    this.lastError,
+  });
+}
+
+class ScriptSyncStateRow {
+  final String? revision;
+  final String? content;
+  final String? inFlight;
+
+  const ScriptSyncStateRow({this.revision, this.content, this.inFlight});
+}
+
+/// A take deleted on this device whose cloud copy still has to go.
+class RecordingDeleteRow {
+  final String productionId;
+  final String lineId;
+  final String userId;
+  final String audioUrl;
+  final int attemptCount;
+
+  const RecordingDeleteRow({
+    required this.productionId,
+    required this.lineId,
+    required this.userId,
+    required this.audioUrl,
+    this.attemptCount = 0,
+  });
+}
+
 class SttSampleRow {
   final String productionId;
   final String actorId;
@@ -219,7 +265,7 @@ class AppDatabase extends _$AppDatabase {
   AppDatabase.forTestingFile(File file) : super(_openDatabaseFile(file));
 
   @override
-  int get schemaVersion => 12;
+  int get schemaVersion => 13;
 
   Future<bool> _columnExists(String table, String column) async {
     final rows = await customSelect('PRAGMA table_info("$table")').get();
@@ -397,6 +443,37 @@ class AppDatabase extends _$AppDatabase {
       CREATE INDEX IF NOT EXISTS idx_pending_cast_invitations_production
       ON pending_cast_invitations (production_id)
     ''');
+    await customStatement('''
+      CREATE TABLE IF NOT EXISTS script_push_outbox (
+        production_id TEXT PRIMARY KEY NOT NULL,
+        account TEXT NOT NULL,
+        version INTEGER NOT NULL,
+        attempt_count INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT,
+        updated_at INTEGER NOT NULL
+      )
+    ''');
+    await customStatement('''
+      CREATE TABLE IF NOT EXISTS script_sync_state (
+        production_id TEXT PRIMARY KEY NOT NULL,
+        revision TEXT,
+        content TEXT,
+        in_flight TEXT,
+        updated_at INTEGER NOT NULL
+      )
+    ''');
+    await customStatement('''
+      CREATE TABLE IF NOT EXISTS recording_delete_outbox (
+        production_id TEXT NOT NULL,
+        line_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        audio_url TEXT NOT NULL,
+        attempt_count INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (production_id, line_id, user_id, audio_url)
+      )
+    ''');
 
     const required = <String, List<String>>{
       'sync_queue_jobs': [
@@ -441,6 +518,30 @@ class AppDatabase extends _$AppDatabase {
         'attempt_count',
         'last_error',
       ],
+      'script_push_outbox': [
+        'production_id',
+        'account',
+        'version',
+        'attempt_count',
+        'last_error',
+        'updated_at',
+      ],
+      'script_sync_state': [
+        'production_id',
+        'revision',
+        'content',
+        'in_flight',
+        'updated_at',
+      ],
+      'recording_delete_outbox': [
+        'production_id',
+        'line_id',
+        'user_id',
+        'audio_url',
+        'attempt_count',
+        'last_error',
+        'updated_at',
+      ],
     };
     for (final entry in required.entries) {
       for (final column in entry.value) {
@@ -476,10 +577,13 @@ class AppDatabase extends _$AppDatabase {
 
   @override
   MigrationStrategy get migration => MigrationStrategy(
-    onCreate: (migrator) async {
+    // All or nothing, with the version: closing the app during the first start
+    // would otherwise leave half a schema that can never be created again.
+    onCreate: (migrator) => transaction(() async {
       await migrator.createAll();
       await _ensureAuxiliarySchema();
-    },
+      await customStatement('PRAGMA user_version = $schemaVersion');
+    }),
     onUpgrade: (migrator, from, to) async {
       if (from < 2) {
         await _ensureColumn(
@@ -634,6 +738,15 @@ class AppDatabase extends _$AppDatabase {
           'DELETE FROM stt_legacy_migrations WHERE production_id = ?',
           variables: [Variable.withString(id)],
         );
+        // recording_delete_outbox stays: those cloud takes still have to go.
+        await customUpdate(
+          'DELETE FROM script_push_outbox WHERE production_id = ?',
+          variables: [Variable.withString(id)],
+        );
+        await customUpdate(
+          'DELETE FROM script_sync_state WHERE production_id = ?',
+          variables: [Variable.withString(id)],
+        );
         final deleted = await deleteProduction(id);
         if (deleted != 1) {
           throw StateError(
@@ -684,6 +797,51 @@ class AppDatabase extends _$AppDatabase {
     await batch((b) {
       b.insertAll(scriptLines, entries, mode: InsertMode.insertOrReplace);
     });
+  }
+
+  Future<void> deleteScriptLines(Iterable<String> ids) => batch((b) {
+    for (final id in ids) {
+      b.deleteWhere(scriptLines, (l) => l.id.equals(id));
+    }
+  });
+
+  Future<bool> hasAnyScriptLine(String productionId, List<String> ids) async {
+    for (var i = 0; i < ids.length; i += 500) {
+      final chunk = ids.sublist(i, i + 500 > ids.length ? ids.length : i + 500);
+      final match =
+          await (selectOnly(scriptLines)
+                ..addColumns([scriptLines.id])
+                ..where(
+                  scriptLines.id.isIn(chunk) &
+                      scriptLines.productionId.equals(productionId),
+                )
+                ..limit(1))
+              .get();
+      if (match.isNotEmpty) return true;
+    }
+    return false;
+  }
+
+  /// Which of [ids] already belong to a production other than [productionId].
+  /// Writing them would silently take the lines away from that production.
+  Future<List<String>> findForeignScriptLines(
+    String productionId,
+    List<String> ids,
+  ) async {
+    final foreign = <String>[];
+    for (var i = 0; i < ids.length; i += 500) {
+      final chunk = ids.sublist(i, i + 500 > ids.length ? ids.length : i + 500);
+      final query = selectOnly(scriptLines)
+        ..addColumns([scriptLines.id])
+        ..where(
+          scriptLines.id.isIn(chunk) &
+              scriptLines.productionId.equals(productionId).not(),
+        );
+      foreign.addAll([
+        for (final row in await query.get()) row.read(scriptLines.id)!,
+      ]);
+    }
+    return foreign;
   }
 
   Future<int> deleteScriptLinesForProduction(String productionId) => (delete(
@@ -841,6 +999,179 @@ class AppDatabase extends _$AppDatabase {
   Future<void> clearSyncQueueRows() =>
       customStatement('DELETE FROM sync_queue_jobs');
 
+  static String _accountJoin(String? account) => account == null
+      ? 'WHERE 1'
+      : 'LEFT JOIN productions p ON p.id = o.production_id '
+            'WHERE (p.id IS NULL OR p.account_namespace = ?)';
+
+  // ── Script sync state and outbox ────────────────────
+
+  Future<ScriptSyncStateRow?> loadScriptSyncState(String productionId) async {
+    final row = await customSelect(
+      'SELECT revision, content, in_flight FROM script_sync_state '
+      'WHERE production_id = ?',
+      variables: [Variable.withString(productionId)],
+    ).getSingleOrNull();
+    if (row == null) return null;
+    return ScriptSyncStateRow(
+      revision: row.readNullable<String>('revision'),
+      content: row.readNullable<String>('content'),
+      inFlight: row.readNullable<String>('in_flight'),
+    );
+  }
+
+  Future<void> saveScriptSyncState(
+    String productionId,
+    ScriptSyncStateRow state,
+  ) => customStatement(
+    'INSERT INTO script_sync_state '
+    '(production_id, revision, content, in_flight, updated_at) '
+    'VALUES (?, ?, ?, ?, ?) ON CONFLICT(production_id) DO UPDATE SET '
+    'revision=excluded.revision, content=excluded.content, '
+    'in_flight=excluded.in_flight, updated_at=excluded.updated_at',
+    [
+      productionId,
+      state.revision,
+      state.content,
+      state.inFlight,
+      DateTime.now().millisecondsSinceEpoch,
+    ],
+  );
+
+  Future<List<ScriptPushRow>> loadScriptPushes({
+    String? productionId,
+    String? account,
+  }) async {
+    final rows = await customSelect(
+      'SELECT production_id, account, version, attempt_count, last_error '
+      'FROM script_push_outbox WHERE 1 '
+      '${productionId == null ? '' : 'AND production_id = ? '}'
+      '${account == null ? '' : 'AND account = ? '}'
+      'ORDER BY updated_at',
+      variables: [
+        if (productionId != null) Variable.withString(productionId),
+        if (account != null) Variable.withString(account),
+      ],
+    ).get();
+    return [
+      for (final row in rows)
+        ScriptPushRow(
+          productionId: row.read<String>('production_id'),
+          account: row.read<String>('account'),
+          version: row.read<int>('version'),
+          attemptCount: row.read<int>('attempt_count'),
+          lastError: row.readNullable<String>('last_error'),
+        ),
+    ];
+  }
+
+  /// Note that [productionId] has edits to push and return their version.
+  Future<int> addScriptPush(String productionId, String account) async {
+    await customStatement(
+      'INSERT INTO script_push_outbox '
+      '(production_id, account, version, updated_at) VALUES (?, ?, 1, ?) '
+      'ON CONFLICT(production_id) DO UPDATE SET account=excluded.account, '
+      'version=script_push_outbox.version + 1, attempt_count=0, '
+      'last_error=NULL, updated_at=excluded.updated_at',
+      [productionId, account, DateTime.now().millisecondsSinceEpoch],
+    );
+    return (await loadScriptPushes(productionId: productionId)).single.version;
+  }
+
+  Future<void> markScriptPushFailed(String productionId, Object error) =>
+      customUpdate(
+        'UPDATE script_push_outbox SET attempt_count = attempt_count + 1, '
+        'last_error = ? WHERE production_id = ?',
+        variables: [
+          Variable.withString(error.toString()),
+          Variable.withString(productionId),
+        ],
+      );
+
+  /// Clear the outbox row. With [version], only if nothing was saved since.
+  Future<void> removeScriptPush(String productionId, {int? version}) =>
+      customUpdate(
+        'DELETE FROM script_push_outbox WHERE production_id = ?'
+        '${version == null ? '' : ' AND version = ?'}',
+        variables: [
+          Variable.withString(productionId),
+          if (version != null) Variable.withInt(version),
+        ],
+      );
+
+  /// Productions made while signed out, or whose cloud copy is still to be
+  /// created.
+  Future<Set<String>> loadProductionsNotInCloud() async => {
+    for (final row in await customSelect(
+      "SELECT id FROM productions WHERE organizer_id = 'local' "
+      'UNION SELECT production_id FROM production_cloud_creates',
+    ).get())
+      row.read<String>('id'),
+  };
+
+  Future<Set<String>> loadProductionsOfOtherAccounts(String account) async => {
+    for (final row in await customSelect(
+      'SELECT id FROM productions WHERE account_namespace != ?',
+      variables: [Variable.withString(account)],
+    ).get())
+      row.read<String>('id'),
+  };
+
+  // ── Recording cloud-delete outbox ───────────────────
+
+  Future<void> addRecordingDelete(RecordingDeleteRow row) => customStatement(
+    'INSERT INTO recording_delete_outbox '
+    '(production_id, line_id, user_id, audio_url, updated_at) '
+    'VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING',
+    [
+      row.productionId,
+      row.lineId,
+      row.userId,
+      row.audioUrl,
+      DateTime.now().millisecondsSinceEpoch,
+    ],
+  );
+
+  Future<List<RecordingDeleteRow>> loadRecordingDeletes() async => [
+    for (final row in await customSelect(
+      'SELECT production_id, line_id, user_id, audio_url, attempt_count '
+      'FROM recording_delete_outbox ORDER BY updated_at',
+    ).get())
+      RecordingDeleteRow(
+        productionId: row.read<String>('production_id'),
+        lineId: row.read<String>('line_id'),
+        userId: row.read<String>('user_id'),
+        audioUrl: row.read<String>('audio_url'),
+        attemptCount: row.read<int>('attempt_count'),
+      ),
+  ];
+
+  Future<void> markRecordingDeleteFailed(
+    RecordingDeleteRow row,
+    Object error,
+  ) => customUpdate(
+    'UPDATE recording_delete_outbox SET attempt_count = attempt_count + 1, '
+    'last_error = ? WHERE production_id = ? AND line_id = ? '
+    'AND user_id = ? AND audio_url = ?',
+    variables: [
+      Variable.withString(error.toString()),
+      ..._recordingDeleteKey(row),
+    ],
+  );
+
+  Future<void> removeRecordingDelete(RecordingDeleteRow row) => customUpdate(
+    'DELETE FROM recording_delete_outbox WHERE production_id = ? '
+    'AND line_id = ? AND user_id = ? AND audio_url = ?',
+    variables: _recordingDeleteKey(row),
+  );
+
+  static List<Variable> _recordingDeleteKey(RecordingDeleteRow row) => [
+    Variable.withString(row.productionId),
+    Variable.withString(row.lineId),
+    Variable.withString(row.userId),
+    Variable.withString(row.audioUrl),
+  ];
+
   // ── Production cloud-create outbox ──────────────────
 
   Future<void> insertProductionWithCloudCreate(
@@ -859,10 +1190,16 @@ class AppDatabase extends _$AppDatabase {
     );
   });
 
-  Future<List<ProductionCloudCreateRow>> loadProductionCloudCreates() async {
+  /// With [account], leaves out productions that belong to another account on
+  /// this device.
+  Future<List<ProductionCloudCreateRow>> loadProductionCloudCreates({
+    String? account,
+  }) async {
     final rows = await customSelect(
-      'SELECT production_id, status, attempt_count, last_error '
-      'FROM production_cloud_creates ORDER BY updated_at',
+      'SELECT o.production_id, o.status, o.attempt_count, o.last_error '
+      'FROM production_cloud_creates o '
+      '${_accountJoin(account)} ORDER BY o.updated_at',
+      variables: [if (account != null) Variable.withString(account)],
     ).get();
     return [
       for (final row in rows)
@@ -1126,16 +1463,19 @@ class AppDatabase extends _$AppDatabase {
 
   Future<List<PendingCastInvitationRow>> loadPendingCastInvitations({
     String? productionId,
+    String? account,
   }) async {
     final rows = await customSelect(
-      'SELECT local_member_id, production_id, character_name, display_name, '
-      'contact_info, role, created_at, attempt_count, last_error '
-      'FROM pending_cast_invitations '
-      '${productionId == null ? '' : 'WHERE production_id = ? '}'
-      'ORDER BY created_at',
-      variables: productionId == null
-          ? const []
-          : [Variable.withString(productionId)],
+      'SELECT o.local_member_id, o.production_id, o.character_name, '
+      'o.display_name, o.contact_info, o.role, o.created_at, '
+      'o.attempt_count, o.last_error '
+      'FROM pending_cast_invitations o ${_accountJoin(account)} '
+      '${productionId == null ? '' : 'AND o.production_id = ? '}'
+      'ORDER BY o.created_at',
+      variables: [
+        if (account != null) Variable.withString(account),
+        if (productionId != null) Variable.withString(productionId),
+      ],
     ).get();
     return [
       for (final row in rows)

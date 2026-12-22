@@ -67,6 +67,89 @@ void main() {
     );
   }
 
+  test('an interrupted first start can be repeated', () async {
+    final file = File('${tempDir.path}/interrupted.sqlite');
+    // A table name that is taken makes the end of the creation fail.
+    var db = AppDatabase.forTesting(
+      NativeDatabase(
+        file,
+        setup: (raw) => raw.execute(
+          'CREATE VIEW IF NOT EXISTS recording_delete_outbox AS SELECT 1',
+        ),
+      ),
+    );
+    await expectLater(db.getAllProductions('__guest__'), throwsA(anything));
+    await db.close();
+
+    db = AppDatabase.forTesting(
+      NativeDatabase(
+        file,
+        setup: (raw) =>
+            raw.execute('DROP VIEW IF EXISTS recording_delete_outbox'),
+      ),
+    );
+    expect(await db.getAllProductions('__guest__'), isEmpty);
+    await db.close();
+  });
+
+  test('v12 keeps every row and gains the sync tables', () async {
+    const added = [
+      'script_push_outbox',
+      'script_sync_state',
+      'recording_delete_outbox',
+    ];
+    final file = File('${tempDir.path}/v12.sqlite');
+    var db = open(file);
+    await db.customStatement(
+      'INSERT INTO productions (id, title, organizer_id, account_namespace) '
+      "VALUES ('p', 'Hamlet', 'alice', 'alice')",
+    );
+    await db.customStatement(
+      'INSERT INTO script_lines '
+      '(id, production_id, line_number, order_index, line_text, line_type) '
+      "VALUES ('l1', 'p', 1, 0, 'To be', 'dialogue')",
+    );
+    await db.customStatement(
+      'INSERT INTO recordings '
+      '(id, production_id, script_line_id, character, local_path, duration_ms) '
+      "VALUES ('r1', 'p', 'l1', 'HAMLET', '/old/r1.m4a', 900)",
+    );
+    await db.customStatement(
+      'INSERT INTO production_cloud_creates '
+      '(production_id, status, attempt_count, updated_at) '
+      "VALUES ('p', 'pending', 2, 1700000000)",
+    );
+    await db.customStatement(
+      'INSERT INTO sync_queue_jobs (queue_key, payload, state, updated_at) '
+      "VALUES ('p-l1', '{}', 'pending', 1700000000)",
+    );
+    for (final table in added) {
+      await db.customStatement('DROP TABLE $table');
+    }
+    await db.customStatement('PRAGMA user_version = 12');
+    await db.close();
+
+    for (var attempt = 0; attempt < 2; attempt++) {
+      db = open(file);
+      final repository = ProductionRepository(db, accountNamespace: 'alice');
+      expect((await repository.getAllProductions()).single.title, 'Hamlet');
+      expect((await repository.getScriptLines('p')).single.text, 'To be');
+      expect((await repository.getRecordings('p')).keys, ['l1']);
+      expect(await repository.getProductionCloudCreates(), hasLength(1));
+      expect(
+        await db.customSelect('SELECT * FROM sync_queue_jobs').get(),
+        hasLength(1),
+      );
+      // Nothing is known about earlier pushes, and that is what it says.
+      expect(await repository.getScriptSyncState('p'), isNull);
+      expect(await repository.getScriptPushes('alice'), isEmpty);
+      expect(await db.loadRecordingDeletes(), isEmpty);
+      final version = await db.customSelect('PRAGMA user_version').getSingle();
+      expect(version.read<int>('user_version'), 13);
+      await db.close();
+    }
+  });
+
   test('bad namespace index does not advance version or erase rows', () async {
     final file = File('${tempDir.path}/namespace-index-failure.sqlite');
     var db = open(file);
