@@ -16,7 +16,6 @@ import 'data/services/supabase_service.dart';
 import 'data/services/model_download_service.dart';
 import 'data/services/tts_service.dart';
 import 'data/services/stt_service.dart';
-import 'data/services/stt_adaptation_service.dart';
 import 'data/services/debug_log_service.dart';
 import 'data/services/frame_stats_service.dart';
 import 'data/services/sync_queue.dart';

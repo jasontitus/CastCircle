@@ -610,7 +610,6 @@ class TtsService {
   /// "Mr." off as its own one-word chunk, multiplying per-chunk playback
   /// gaps: the "slow playthrough" complaint). Expanding to the full word
   /// removes the false boundary at every layer and pins the pronunciation.
-  @visibleForTesting
   static final _abbrevRe = RegExp(
     r'\b(Mr|Mrs|Ms|Dr|Prof|Rev|Capt|Col|Lt|Sgt|Jr|Sr|St)\.',
   );
@@ -887,7 +886,7 @@ class TtsService {
         String? audioPath;
         if (usePrecomputed) {
           consumedPrecomputed = i + 1;
-          audioPath = await precomputedChunks![i];
+          audioPath = await precomputedChunks[i];
         } else {
           audioPath =
               await (nextOnDemand ??
@@ -1073,9 +1072,7 @@ class TtsService {
       if (queued != null) {
         unawaited(releasePreparedKokoro([queued]));
       }
-      if (usePrecomputed &&
-          precomputedChunks != null &&
-          consumedPrecomputed < precomputedChunks.length) {
+      if (usePrecomputed && consumedPrecomputed < precomputedChunks.length) {
         unawaited(
           releasePreparedKokoro(precomputedChunks.sublist(consumedPrecomputed)),
         );

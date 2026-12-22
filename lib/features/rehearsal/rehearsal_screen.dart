@@ -3660,7 +3660,7 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
     if (scene == null || myCharacter == null) return;
 
     final myLines = dialogueLines
-        .where((l) => myCharacter != null && l.isForCharacter(myCharacter))
+        .where((l) => l.isForCharacter(myCharacter))
         .length;
     final completedLines = _lineAttempts.where((a) => !a.skipped).length;
     final avgScore = _lineAttempts.isEmpty
