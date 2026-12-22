@@ -118,12 +118,13 @@ PYEOF
 else
   bad "$IMG/icon.png missing"
 fi
-# The store graphics are generated from the source artwork; if that artwork is
-# newer, the listing would ship the previous icon. (This shipped the stock
+# The store graphics are generated from the source artwork; if that artwork
+# changed, the listing would ship the previous icon. (This shipped the stock
 # Flutter logo once, because nobody had replaced the placeholder icons.)
+# Compares pictures, not dates: git gives a file it moved a new date.
 ART=branding/castcircleicon.jpeg
-if [[ -f "$ART" && -f "$IMG/icon.png" ]] && (( $(stat -f %m "$ART") > $(stat -f %m "$IMG/icon.png") )); then
-  bad "$ART is newer than the generated icons — run: python3 scripts/generate-icons.py"
+if [[ -f "$ART" && -f "$IMG/icon.png" ]] && ! python3 scripts/generate-icons.py --check; then
+  bad "the icons do not match $ART — run: python3 scripts/generate-icons.py, then commit"
 fi
 if [[ -f "$IMG/featureGraphic.png" ]]; then
   read -r W Hh <<<"$(sips -g pixelWidth -g pixelHeight "$IMG/featureGraphic.png" 2>/dev/null | awk '/pixel/{print $2}' | tr '\n' ' ')"
