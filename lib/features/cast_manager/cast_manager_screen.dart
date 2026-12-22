@@ -136,27 +136,35 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
       };
       // Only what was here before asking: a row added meanwhile is not in the
       // answer either.
-      final known = {
-        for (final member in await repository.getCastMembers(productionId))
-          member.id,
-      }.difference(await unsent());
+      final known = await repository.getCastMembers(productionId);
       final cloudMembers = await supa.fetchCastMembers(productionId);
       if (!mounted || generation != _castSyncGeneration) return;
       final cloudIds = <String>{};
+      final cloudPlaces = <(String, CastRole)>{};
 
       for (final cm in cloudMembers) {
         final member = castMemberFromCloud(productionId, cm);
         cloudIds.add(member.id);
+        cloudPlaces.add((member.characterName, member.role));
         await notifier.save(member);
         if (!mounted || generation != _castSyncGeneration) return;
       }
 
-      // The roster is complete, so whoever is missing has left, deleted their
-      // account or was removed. Invitations still to be sent are not there yet.
-      final gone = known.difference(cloudIds).difference(await unsent());
-      for (final id in gone) {
+      // The roster is complete, so whoever had joined and is missing has left,
+      // deleted their account or was removed. An invitation that is missing may
+      // never have been sent (build 168 did not queue them): it stays, for the
+      // organizer to send or remove, unless its place has been given away.
+      final waiting = await unsent();
+      for (final member in known) {
+        if (cloudIds.contains(member.id) || waiting.contains(member.id)) {
+          continue;
+        }
+        if (!member.hasJoined &&
+            !cloudPlaces.contains((member.characterName, member.role))) {
+          continue;
+        }
         if (!mounted || generation != _castSyncGeneration) return;
-        await notifier.remove(id);
+        await notifier.remove(member.id);
       }
       if (!mounted || generation != _castSyncGeneration) return;
 

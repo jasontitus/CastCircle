@@ -404,7 +404,7 @@ void main() {
       return app;
     }
 
-    testWidgets('leave the list, unsent invitations stay', (tester) async {
+    testWidgets('leave the list, invitations never sent stay', (tester) async {
       await backend.signIn(tester);
       final stays = _member('m1', 'BARNARDO', joined: true);
       roster = [cloudRow(stays)];
@@ -415,11 +415,16 @@ void main() {
         local: [
           stays,
           _member('m2', 'HORATIO', name: 'Gone', joined: true),
-          _member('m3', 'MARCELLUS', name: 'Withdrawn'),
+          // Left behind by build 168, which did not queue invitations.
+          _member('m3', 'MARCELLUS', name: 'Never sent'),
+          _member('m5', 'BARNARDO', name: 'Replaced'),
         ],
         queued: _member('m4', 'FRANCISCO', name: 'Queued'),
       );
-      expect(members(app).map((m) => m.id), unorderedEquals(['m1', 'm4']));
+      expect(
+        members(app).map((m) => m.id),
+        unorderedEquals(['m1', 'm3', 'm4']),
+      );
       await app.close();
       await backend.signOut(tester);
     });
