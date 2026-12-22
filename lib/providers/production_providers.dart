@@ -1053,8 +1053,9 @@ Future<void> flushScriptSave(WidgetRef ref) {
 /// that just came FROM the cloud (join, refresh) — pushing those back is at
 /// best redundant and at worst racing the organizer.
 ///
-/// Returns false, and stores nothing, when that would overwrite edits that
-/// have not been sent yet and [script] is not the one on screen.
+/// Throws, and stores nothing, when that would overwrite edits that have not
+/// been sent yet and [script] is not the one on screen. Returns false when
+/// only another account's unsent edits kept it from being stored.
 Future<bool> persistScriptLocally(
   WidgetRef ref,
   String productionId,

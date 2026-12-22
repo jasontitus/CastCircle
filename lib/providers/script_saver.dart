@@ -391,7 +391,9 @@ class ScriptSaver with WidgetsBindingObserver {
 
   /// Store a script without sending it to the cloud. A script that came from
   /// the cloud never replaces edits the user has not sent yet, unless the user
-  /// already has it on screen (they chose it). Returns whether it was stored.
+  /// already has it on screen (they chose it): this throws, so that it is not
+  /// put on screen either. Returns false when another account on this device
+  /// has unsent edits; the script can be shown but was not stored.
   Future<bool> storeWithoutPush(String productionId, ParsedScript script) {
     final cloud = cloudVersionOf(script.lines);
     final repository = _ref.read(productionRepositoryProvider);
@@ -427,20 +429,20 @@ class ScriptSaver with WidgetsBindingObserver {
     CloudScript cloud, {
     required bool overwriteEdits,
   }) async {
+    final me = _cloud.userId ?? repository.accountNamespace;
     if (!overwriteEdits &&
         (_pending.containsKey(productionId) ||
-            await repository.getScriptPush(productionId) != null)) {
-      _log.log(
-        LogCategory.general,
-        'Kept unsent script edits instead of the cloud version',
+            (await repository.getScriptPush(productionId))?.account == me)) {
+      throw const ScriptCloudException(
+        'This device has changes to the script that your cast does not have '
+        'yet, so it was not replaced.',
       );
-      return false;
     }
     final stored = await repository.saveSyncedScript(
       productionId,
       script.lines,
       script.scenes,
-      account: _cloud.userId ?? repository.accountNamespace,
+      account: me,
       revision: cloud.revision,
       content: cloud.content,
     );

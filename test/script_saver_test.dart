@@ -519,9 +519,9 @@ void main() {
 
       final cloud = await server.fetchScript('p');
       final downloaded = scriptFromCloud('Hamlet', cloud);
-      expect(
-        await app.read(scriptSaverProvider).storeWithoutPush('p', downloaded),
-        isFalse,
+      await expectLater(
+        app.read(scriptSaverProvider).storeWithoutPush('p', downloaded),
+        throwsA(isA<ScriptCloudException>()),
       );
       expect(await stored('p'), contains('mine'));
 
