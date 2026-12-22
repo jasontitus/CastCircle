@@ -55,8 +55,17 @@ Apply migration `20261222120000` before shipping; see `docs/RELEASING.md`.
   keyboard too. Unsaved text is kept when switching productions.
 
 ### Project
-- CI compiles iOS and Android and runs every test. Both ship scripts run the
-  same checks first. Flutter is pinned to 3.44.9.
+- CI compiles iOS and Android and runs the Flutter, Python, database and web
+  editor tests. The native iOS and macOS tests and the tests that need a device
+  still have to be run by hand.
+- Both ship scripts, and the fastlane lanes that call them, run the same tests
+  first. They insist on Flutter 3.44.9, as CI does, and upload exactly the
+  Android bundle that was verified.
+- The first iPhone build no longer leaves a changed file behind that stopped the
+  next release step. Play release notes no longer stop the Android release, and
+  neither does the icon check after an update of the project folder.
+- `docs/RELEASING.md` now covers the server steps from the start, with a backup
+  before the migration, which cannot be undone.
 - The licensed script PDF is no longer in the tree. It is still in history.
 
 ## 0.1.1+167 — 2026-09-07

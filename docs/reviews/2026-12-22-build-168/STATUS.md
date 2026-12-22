@@ -10,8 +10,10 @@ checks are at the end.
 ## Second review
 
 Three independent reviews of the fixes found 29 more defects, 28 of which are
-fixed, each with a test. The other is a wording decision for the owner: the
-privacy policy does not mention Firebase Analytics, Crashlytics or Performance.
+fixed, most of them with a test. Changes in the iPhone and Android recorder code
+were only read and compiled, not run. The other defect is a wording decision for
+the owner: the privacy policy does not mention Firebase Analytics, Crashlytics
+or Performance.
 
 The main ones fixed:
 
@@ -32,6 +34,15 @@ A last check of the data fixes found no take that is lost when updating from
 build 168, and two rare defects, now fixed: "Keep old" while the new take was
 still uploading left the cast with the new take, and on a shared device takes in
 a very old joined production could go to the next account that signed in.
+
+## Adversarial review
+
+A third review tried to break the result: the server, the data on the phone,
+rehearsal, the screens, the web editor, and the tests and release steps. It found
+69 problems, some of them older than this work. It also broke the code on purpose
+in 87 places to see whether a test would notice; 31 of those went unnoticed.
+
+The fixes are listed in the [changelog](../../../CHANGELOG.md).
 
 ## Reliability
 
