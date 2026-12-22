@@ -574,12 +574,33 @@ class ProductionRepository {
     return url;
   });
 
-  /// Whether this account has a take of [scriptLineId].
-  Future<bool> hasRecording(String productionId, String scriptLineId) async =>
-      (await _db.getRecordingsOf(
-        productionId,
-        accountNamespace,
-      )).any((row) => row.scriptLineId == scriptLineId);
+  /// This account's take of [scriptLineId], if it has one.
+  Future<models.Recording?> getRecording(
+    String productionId,
+    String scriptLineId,
+  ) async {
+    final row = (await _db.getRecordingsOf(
+      productionId,
+      accountNamespace,
+    )).lastWhereOrNull((row) => row.scriptLineId == scriptLineId);
+    if (row == null) return null;
+    return _recordingFromRow(row, await _resolveRecordingPath(row.localPath));
+  }
+
+  /// Make [take] the latest of its line again, not uploaded yet. Returns null
+  /// when it has been deleted or replaced meanwhile.
+  Future<models.Recording?> resendRecording(models.Recording take) async {
+    final now = DateTime.now();
+    if (await _db.resendRecording(take.id, now) == 0) return null;
+    return models.Recording(
+      id: take.id,
+      scriptLineId: take.scriptLineId,
+      character: take.character,
+      localPath: take.localPath,
+      durationMs: take.durationMs,
+      recordedAt: now,
+    );
+  }
 
   /// Queue the deletion of a take's cloud copy, so it happens even if the app
   /// is offline or closed right after.

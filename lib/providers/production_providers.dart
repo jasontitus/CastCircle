@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter/foundation.dart' show visibleForTesting;
@@ -602,6 +603,14 @@ class RecordingsNotifier extends StateNotifier<Map<String, Recording>> {
     return remoteUrl;
   }
 
+  /// Show the stored state of a take that is still the line's.
+  void refresh(String productionId, Recording take) {
+    if (!mounted || _productionId != productionId) return;
+    _changes++;
+    if (state[take.scriptLineId]?.id != take.id) return;
+    state = {...state, take.scriptLineId: take};
+  }
+
   /// Drop a downloaded take from the in-memory map.
   void forget(String scriptLineId) {
     if (!state.containsKey(scriptLineId)) return;
@@ -1168,20 +1177,46 @@ void _toastUploadProblem(String message) {
   );
 }
 
-/// A background upload does not stop when its take is deleted, so look once it
-/// is done. A newer take of the line replaces the old one by itself.
+/// A background upload does not stop when its take is deleted, or given up for
+/// the one it replaced ("Keep old"), so look once it is done. A newer take of
+/// the line replaces the old one by itself.
 @visibleForTesting
-Future<void> deleteCloudCopyIfTakeIsGone({
+Future<void> reconcileUploadedTake({
   required ProductionRepository repository,
   required SyncQueue queue,
   required String productionId,
-  required String lineId,
+  required Recording uploaded,
   required String audioUrl,
   required String userId,
+  required void Function(Recording take) onResend,
 }) async {
   // Whoever leaves a production does not delete their takes.
   if (await repository.getProduction(productionId) == null) return;
-  if (await repository.hasRecording(productionId, lineId)) return;
+  final lineId = uploaded.scriptLineId;
+  final current = await repository.getRecording(productionId, lineId);
+  if (current != null) {
+    if (current.id == uploaded.id ||
+        !current.recordedAt.isBefore(uploaded.recordedAt)) {
+      return;
+    }
+    // The cast now has the take that was given up. The server keeps the latest,
+    // so the one that was kept has to go up again as the latest.
+    if (!await File(current.localPath).exists()) return;
+    final take = await repository.resendRecording(current);
+    if (take == null) return;
+    onResend(take);
+    queue.enqueue(
+      account: userId,
+      productionId: productionId,
+      characterName: take.character,
+      lineId: lineId,
+      recordingId: take.id,
+      localPath: take.localPath,
+      durationMs: take.durationMs,
+      recordedAt: take.recordedAt,
+    );
+    return;
+  }
   await queue.deleteFromCloud(
     productionId: productionId,
     lineId: lineId,
@@ -1233,15 +1268,18 @@ void launchRecordingSync(WidgetRef ref, String productionId, int runToken) {
             expectedRecordingId: recordingId,
           );
     }
-    ..removeIfDeleted = (lineId, url) async {
+    ..reconcileUploaded = (take, url) async {
       if (userId == null) return;
-      await deleteCloudCopyIfTakeIsGone(
+      await reconcileUploadedTake(
         repository: repository,
         queue: queue,
         productionId: productionId,
-        lineId: lineId,
+        uploaded: take,
         audioUrl: url,
         userId: userId,
+        onResend: (take) => ref
+            .read(recordingsProvider.notifier)
+            .refresh(productionId, take),
       );
     }
     ..onRecordingRemoved = (lineId) {

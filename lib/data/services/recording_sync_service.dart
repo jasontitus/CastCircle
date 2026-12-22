@@ -266,8 +266,8 @@ class RecordingSyncService {
   onLocalUploaded;
 
   /// Called after [onLocalUploaded] with a take this device put in the cloud. It
-  /// may have been deleted here while it was being sent.
-  Future<void> Function(String lineId, String remoteUrl)? removeIfDeleted;
+  /// may have been deleted, or given up for an older one, while it was sent.
+  Future<void> Function(Recording take, String remoteUrl)? reconcileUploaded;
 
   /// A downloaded take was deleted by its owner and is gone from the cache.
   void Function(String lineId)? onRecordingRemoved;
@@ -339,7 +339,7 @@ class RecordingSyncService {
   }) async {
     // Another production's sync replaces these while this one still runs.
     final onLocalUploaded = this.onLocalUploaded;
-    final removeIfDeleted = this.removeIfDeleted;
+    final reconcileUploaded = this.reconcileUploaded;
     // Restore the on-disk cache index first so already-downloaded files are
     // recognized (and skipped) instead of re-downloaded.
     await hydrateCache();
@@ -476,7 +476,7 @@ class RecordingSyncService {
           recording.id,
         );
         if (entry.sameTake) {
-          await removeIfDeleted?.call(recording.scriptLineId, entry.url);
+          await reconcileUploaded?.call(recording, entry.url);
         }
       } catch (e) {
         localStampFailures++;
@@ -512,7 +512,7 @@ class RecordingSyncService {
         cloudSaved = true;
         uploaded++;
         await onLocalUploaded?.call(lineId, url, recording.id);
-        await removeIfDeleted?.call(lineId, url);
+        await reconcileUploaded?.call(recording, url);
         _dlog.log(
           LogCategory.general,
           'RecordingSync: upload complete line=$lineId',

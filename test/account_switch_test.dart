@@ -39,13 +39,13 @@ Production _production(String id, {String organizer = 'local'}) => Production(
   status: ProductionStatus.scriptImported,
 );
 
-Recording _take(String id) => Recording(
+Recording _take(String id, {String? path, DateTime? at}) => Recording(
   id: id,
   scriptLineId: 'l1',
   character: 'HAMLET',
-  localPath: '/nowhere/$id.m4a',
+  localPath: path ?? '/nowhere/$id.m4a',
   durationMs: 1,
-  recordedAt: DateTime(2026),
+  recordedAt: at ?? DateTime(2026),
 );
 
 void main() {
@@ -383,6 +383,36 @@ void main() {
     });
   });
 
+  testWidgets('takes in a production found again belong to who found it', (
+    tester,
+  ) async {
+    final ref = await launch(tester);
+    await real(tester, () async {
+      // Joined in a very old version, which stored neither account nor cast.
+      final production = _production('p', organizer: 'director');
+      final old = ProductionRepository(db, accountNamespace: '__legacy__');
+      await old.saveProduction(production);
+      await db.customStatement(
+        'INSERT INTO recordings (id, production_id, script_line_id, '
+        'character, local_path, duration_ms, recorded_at) '
+        "VALUES ('annas', 'p', 'l1', 'HAMLET', '/nowhere/a.m4a', 1, 0)",
+      );
+      Future<Iterable<String>> takesOf(String user) async {
+        await signIn(ref, user);
+        await ref.read(productionsProvider.notifier).addAll([production]);
+        final takes = await ref
+            .read(productionRepositoryProvider)
+            .getRecordings('p');
+        await signOut(ref);
+        return takes.values.map((take) => take.id);
+      }
+
+      expect(await takesOf('anna'), ['annas']);
+      expect(await takesOf('ben'), isEmpty);
+      expect(await takesOf('anna'), ['annas']);
+    });
+  });
+
   group('takes', () {
     late ProductionRepository repository;
     late RecordingsNotifier notifier;
@@ -407,7 +437,7 @@ void main() {
       expect((await repository.getRecordings('p'))['l1']!.remoteUrl, isNull);
     });
 
-    group('deleted while a background upload was running', () {
+    group('changed while a background upload was running', () {
       const url = 'https://x/recordings/take1.m4a';
       late SyncQueue queue;
 
@@ -421,14 +451,15 @@ void main() {
         addTearDown(queue.reset);
       });
 
-      Future<Set<String>> uploaded() async {
-        await deleteCloudCopyIfTakeIsGone(
+      Future<Set<String>> uploaded([Recording? take]) async {
+        await reconcileUploadedTake(
           repository: repository,
           queue: queue,
           productionId: 'p',
-          lineId: 'l1',
+          uploaded: take ?? _take('take1'),
           audioUrl: url,
           userId: 'anna',
+          onResend: (take) => notifier.refresh('p', take),
         );
         return queue.pendingCloudDeletes();
       }
@@ -445,6 +476,51 @@ void main() {
         await notifier.remove('l1');
         await notifier.add(_take('take2'));
         expect(await uploaded(), isEmpty);
+      });
+
+      group('and the actor kept the old take:', () {
+        final rejected = _take('take2', at: DateTime(2026, 2));
+        late Recording old;
+        setUp(() {
+          final file = File('${documents.path}/take1.m4a')..createSync();
+          old = _take('take1', path: file.path);
+        });
+
+        for (final shared in [true, false]) {
+          test('the old one goes up again as the latest '
+              '(shared before: $shared)', () async {
+            await notifier.add(shared ? old.copyWith(remoteUrl: url) : old);
+            expect(await uploaded(rejected), isEmpty);
+
+            final job = queue.pending.single;
+            expect(job.recordingId, 'take1');
+            expect(job.localPath, old.localPath);
+            expect(job.userId, 'anna');
+            expect(job.recordedAt.isAfter(rejected.recordedAt), isTrue);
+            // Not uploaded yet, so a sync sends it if this job is lost.
+            for (final take in [
+              notifier.state['l1']!,
+              (await repository.getRecordings('p'))['l1']!,
+            ]) {
+              expect(take.id, 'take1');
+              expect(take.remoteUrl, isNull);
+              expect(take.recordedAt.isAfter(rejected.recordedAt), isTrue);
+            }
+          });
+        }
+
+        test('nothing is sent when its file is gone', () async {
+          await notifier.add(_take('take1').copyWith(remoteUrl: url));
+          await uploaded(rejected);
+          expect(queue.pending, isEmpty);
+          expect(notifier.state['l1']!.remoteUrl, url);
+        });
+
+        test('nothing is sent while the actor still has the new one', () async {
+          await notifier.add(rejected.copyWith(remoteUrl: url));
+          await uploaded(rejected);
+          expect(queue.pending, isEmpty);
+        });
       });
 
       test('leaving the production is not deleting the take', () async {

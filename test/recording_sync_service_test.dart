@@ -793,7 +793,8 @@ void main() {
       final events = <String>[];
       service
         ..onLocalUploaded = ((line, _, _) async => events.add('stamp $line'))
-        ..removeIfDeleted = (line, url) async => events.add('check $line $url');
+        ..reconcileUploaded = (take, url) async =>
+            events.add('check ${take.scriptLineId} $url');
       Future<void> sync(Recording take) => service.syncForProduction(
         productionId: productionId,
         localRecordings: {take.scriptLineId: take},

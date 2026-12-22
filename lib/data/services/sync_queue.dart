@@ -563,6 +563,7 @@ class SyncQueue {
   }
 
   void enqueue({
+    String? account,
     required String productionId,
     required String characterName,
     required String lineId,
@@ -573,7 +574,7 @@ class SyncQueue {
   }) {
     // The demo exists on this device only.
     if (productionId == DemoProductionService.productionId) return;
-    final userId = _account;
+    final userId = account ?? _account;
     bool sameLine(SyncJob job) => job.isTakeOf(productionId, lineId, userId);
     final priorJobs = [..._pending.where(sameLine), ..._failed.where(sameLine)];
     final replaced = priorJobs.isNotEmpty;
