@@ -339,12 +339,13 @@ class SupabaseService {
       'delete_production',
       params: {'p_production_id': productionId},
     );
-    if (result is! Map || result['deleted'] is! bool) {
+    if (result is! Map || !result.containsKey('deleted')) {
       throw StateError(
         'The production deletion service returned an invalid response.',
       );
     }
-    final deleted = result['deleted'] as bool;
+    // Older servers answer null when the production is already gone.
+    final deleted = result['deleted'] == true;
     await flushRecordingCleanup(productionId: productionId, userId: userId);
     _dlog.log(
       LogCategory.network,

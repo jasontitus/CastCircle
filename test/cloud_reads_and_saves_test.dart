@@ -429,6 +429,25 @@ void main() {
     });
   });
 
+  group('deleting a production', () {
+    Future<bool> deleteWithReply(Object? reply) async {
+      await rest.signIn();
+      rest.functions['delete_production'] = (_) => reply;
+      rest.functions['claim_recording_cleanup'] = (_) => [];
+      return rest.service.deleteProductionEverywhere(_production);
+    }
+
+    test('one that is already gone can be removed here too', () async {
+      expect(await deleteWithReply({'deleted': false}), isFalse);
+      // Servers before the migration of December 2026 answer null.
+      expect(await deleteWithReply({'deleted': null}), isFalse);
+    });
+
+    test('an answer that says nothing is an error', () async {
+      await expectLater(deleteWithReply({}), throwsStateError);
+    });
+  });
+
   group('recording objects', () {
     const bucket =
         'http://127.0.0.1:54321/storage/v1/object/public/recordings/';
