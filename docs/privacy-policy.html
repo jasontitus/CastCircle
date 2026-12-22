@@ -23,6 +23,9 @@
     <h3>Account Information</h3>
     <p>If you create an account, we collect your email address and display name through our authentication provider (Supabase Auth). Account creation is optional; you may use the app without signing in.</p>
 
+    <h3>Cast Details</h3>
+    <p>When someone sets up or joins a production, we store each cast member's name and part. The director can add contact details, such as an email address or phone number, for people they invite. If you are named in a production and want your details removed, ask its director or contact us.</p>
+
     <h3>Scripts and Recordings</h3>
     <p>Scripts you import and audio recordings you make are stored locally on your device. They are not uploaded unless you sign in. Once you are signed in, your productions, with their scripts and recordings, are uploaded to our servers (hosted on Supabase) so you can access them across devices and share them with cast members.</p>
 
@@ -30,25 +33,25 @@
     <p>CastCircle uses on-device machine learning for:</p>
     <ul>
         <li><strong>Text-to-speech (TTS):</strong> Generating spoken lines using on-device models. No audio data is sent to external servers for this feature.</li>
-        <li><strong>Speech-to-text (STT):</strong> Transcribing your spoken lines for accuracy checking. All speech recognition runs locally on your device.</li>
+        <li><strong>Speech-to-text (STT):</strong> Transcribing your spoken lines for accuracy checking. This happens on your device when the device supports it for your language. Otherwise your phone's own speech service does it, which may send the sound of your voice to Apple (iPhone, iPad and Mac) or Google (Android). Their privacy policies apply to that.</li>
         <li><strong>OCR (Optical Character Recognition):</strong> Extracting text from PDF scripts. Processing happens on-device using ML Kit.</li>
     </ul>
-    <p>None of these features send your voice, scripts, or personal data to third-party AI services.</p>
+    <p>Apart from that speech service, none of these features send your voice, scripts, or personal data to third-party AI services.</p>
 
     <h3>Microphone</h3>
-    <p>The app requests microphone access only when you choose to record your lines during rehearsal. Microphone data is processed locally and is never streamed to external servers.</p>
+    <p>The app uses the microphone only when you rehearse or record your lines. What you say while rehearsing is turned into text as described above and is not sent to our servers. Recordings you make and keep are uploaded if you are signed in, as described under Scripts and Recordings.</p>
 
     <h2>How We Use Your Information</h2>
     <ul>
         <li>To provide the line-learning and rehearsal features of the app</li>
         <li>To sync your scripts, recordings, and production data across your devices (if you opt in by signing in)</li>
-        <li>To enable cast collaboration features (sharing scripts and tracking rehearsal progress within a production)</li>
+        <li>To enable cast collaboration features (sharing scripts and recordings, and showing which lines have been recorded)</li>
     </ul>
 
     <h2>Data Sharing</h2>
     <p>We do not sell, rent, or share your personal information with third parties for marketing purposes. Your data may be shared only in these circumstances:</p>
     <ul>
-        <li><strong>Cast collaboration:</strong> If you join a production, other cast members and the organizer can see your display name and rehearsal progress for that production.</li>
+        <li><strong>Cast collaboration:</strong> If you join a production, everyone in it can see your name, your part and any contact details entered for you, and can play the recordings you make for it. Your rehearsal history stays on your device.</li>
         <li><strong>Legal requirements:</strong> If required by law or to protect our rights.</li>
     </ul>
 
