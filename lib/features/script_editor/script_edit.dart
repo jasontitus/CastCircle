@@ -6,6 +6,50 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/toast.dart';
 import '../../data/models/script_models.dart';
 import '../../providers/production_providers.dart';
+import '../cast_manager/share_production.dart';
+
+/// Whether this account may change the open script. A cast member's changes
+/// would reach nobody, and the next update from the director would replace
+/// them.
+final canEditScriptProvider = Provider<bool>((ref) {
+  final production = ref.watch(currentProductionProvider);
+  return production == null ||
+      isOnThisDeviceOnly(production) ||
+      // The account the app works for, not the session: an organizer whose
+      // session ends while typing keeps the editor.
+      production.organizerId == ref.watch(activeAccountNamespaceProvider);
+});
+
+/// For an edit whose character or scene is gone by the time it is confirmed.
+void sayScriptChanged(BuildContext context) {
+  ScriptUndo.withdraw();
+  ScaffoldMessenger.of(context)
+    ..clearSnackBars()
+    ..showAutoToast(
+      const SnackBar(
+        content: Text('The script has just been updated. Please try again.'),
+      ),
+    );
+}
+
+/// Says why a script screen has nothing to change on it.
+class ScriptReadOnlyNotice extends StatelessWidget {
+  const ScriptReadOnlyNotice({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    return Container(
+      width: double.infinity,
+      color: colors.secondaryContainer,
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+      child: Text(
+        'Only your director can change this script.',
+        style: TextStyle(color: colors.onSecondaryContainer),
+      ),
+    );
+  }
+}
 
 /// Below this OCR confidence a line is offered for checking.
 const lowOcrConfidence = 0.85;
