@@ -5,6 +5,7 @@ import 'package:castcircle/features/cast_manager/cast_manager_screen.dart';
 import 'package:castcircle/features/cast_manager/invite_text.dart';
 import 'package:castcircle/features/cast_manager/share_production.dart';
 import 'package:castcircle/main.dart' show databaseProvider;
+import 'package:castcircle/data/services/voice_config_service.dart';
 import 'package:castcircle/providers/production_providers.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -701,6 +702,214 @@ void main() {
       expect(await done, isFalse);
       expect(find.textContaining('still safe on this device'), findsOneWidget);
       expect(find.textContaining('no route'), findsNothing);
+      await app.close();
+      await backend.signOut(tester);
+    });
+  });
+
+  group('bulk setup', () {
+    Future<ShellApp> openSetup(WidgetTester tester, String organizer) async {
+      final app = await open(
+        tester,
+        organizerId: organizer,
+        id: organizer == 'local' ? 'p1' : _productionId,
+      );
+      app.router.push('/cast-setup');
+      await app.settle();
+      return app;
+    }
+
+    Future<void> save(ShellApp app, String name) async {
+      await app.tester.enterText(
+        find.widgetWithText(TextField, 'Actor name').first,
+        name,
+      );
+      await app.settle(2);
+      await app.tap(find.widgetWithText(FilledButton, 'Save'));
+      await app.settle();
+    }
+
+    for (final organizer in ['local', FakeBackend.userId]) {
+      testWidgets('saving twice adds nobody twice ($organizer)', (
+        tester,
+      ) async {
+        await backend.signIn(tester);
+        final app = await openSetup(tester, organizer);
+        await save(app, 'Ann');
+        if (organizer != 'local') {
+          expect(find.text('Send Invites'), findsOneWidget);
+          await tester.tapAt(const Offset(200, 60)); // beside the sheet
+          await app.settle();
+        }
+        expect(find.textContaining('0 of 10'), findsOneWidget);
+        await save(app, 'Bob');
+        if (organizer != 'local') {
+          expect(find.text('Bob'), findsWidgets);
+          expect(find.text('Ann'), findsNothing);
+        }
+        expect(members(app).map((m) => m.displayName), ['Ann', 'Bob']);
+        expect(members(app).map((m) => m.characterName).toSet(), hasLength(2));
+        await app.close();
+        await backend.signOut(tester);
+      });
+    }
+
+    testWidgets('hands out no codes before the production is online', (
+      tester,
+    ) async {
+      await backend.signIn(tester);
+      backend.rpc['create_production'] = (_) =>
+          FakeBackend.jsonResponse({'message': 'offline'}, 503);
+      final app = await openSetup(tester, FakeBackend.userId);
+      await tester.runAsync(
+        () => app.container
+            .read(productionsProvider.notifier)
+            .addPendingCloudCreation(
+              testProduction(
+                id: _productionId,
+                organizerId: FakeBackend.userId,
+                joinCode: 'ABC234',
+              ),
+            ),
+      );
+      await app.settle();
+      await save(app, 'Ann');
+      expect(find.text('Send Invites'), findsNothing);
+      expect(find.textContaining('isn\'t online yet'), findsOneWidget);
+      expect(members(app).single.displayName, 'Ann');
+      await app.close();
+      await backend.signOut(tester);
+    });
+  });
+
+  group('members the list of characters does not show', () {
+    final others = [
+      _member('m1', '', name: 'Kim', joined: true),
+      _member('m2', 'YORICK', name: 'Lee', joined: true),
+      _member('m3', 'BARNARDO', name: 'Max', joined: true),
+      _member('m4', 'BARNARDO', name: 'Noa', joined: true),
+    ];
+
+    testWidgets('can be seen, given a part and removed', (tester) async {
+      await backend.signIn(tester);
+      final app = await open(tester, cast: others);
+      expect(find.text('Other members'), findsOneWidget);
+      expect(find.text('Kim'), findsOneWidget);
+      expect(find.text('No part yet'), findsOneWidget);
+      expect(find.text('YORICK is no longer in the script'), findsOneWidget);
+      expect(find.text('Also plays BARNARDO'), findsOneWidget);
+
+      // Refused at first.
+      backend.tables['cast_members'] = (_) =>
+          FakeBackend.jsonResponse({'message': 'boom'}, 500);
+      await app.tap(find.text('Give a part').first);
+      expect(
+        find.widgetWithText(SimpleDialogOption, 'BARNARDO'),
+        findsNothing,
+        reason: 'taken',
+      );
+      await app.tap(find.widgetWithText(SimpleDialogOption, 'HORATIO'));
+      expect(find.textContaining('Couldn\'t give Kim'), findsOneWidget);
+      expect(find.text('No part yet'), findsOneWidget);
+
+      backend.tables['cast_members'] = (_) => [
+        {'id': 'm1'},
+      ];
+      await app.tap(find.text('Give a part').first);
+      await app.tap(find.widgetWithText(SimpleDialogOption, 'HORATIO'));
+      expect(
+        members(app).singleWhere((m) => m.id == 'm1').characterName,
+        'HORATIO',
+      );
+      expect(find.text('No part yet'), findsNothing);
+
+      await app.tap(find.byTooltip('Remove Lee'));
+      expect(find.textContaining('lose access'), findsOneWidget);
+      await app.tap(find.widgetWithText(FilledButton, 'Remove'));
+      expect(members(app).map((m) => m.id), isNot(contains('m2')));
+      await app.close();
+      await backend.signOut(tester);
+    });
+
+    testWidgets('are shown to the cast without buttons', (tester) async {
+      await backend.signIn(tester);
+      final app = await open(tester, organizerId: 'someone-else', cast: others);
+      expect(find.text('Kim'), findsOneWidget);
+      expect(find.text('Give a part'), findsNothing);
+      expect(find.byTooltip('Remove Kim'), findsNothing);
+      await app.close();
+      await backend.signOut(tester);
+    });
+
+    for (final size in [smallPhone, landscapePhone]) {
+      testWidgets('fit at 200 % text on $size', (tester) async {
+        await backend.signIn(tester);
+        final app = await open(tester, cast: others);
+        tester.view.physicalSize = size;
+        tester.platformDispatcher.textScaleFactorTestValue = 2;
+        await app.settle();
+        await tester.scrollUntilVisible(find.text('Kim'), 100);
+        await app.tap(find.text('Give a part').first);
+        expect(app.overflows, isEmpty);
+        await app.close();
+        await backend.signOut(tester);
+      });
+    }
+  });
+
+  group('voice style and dialect', () {
+    Future<ShellApp> openVoices(WidgetTester tester, String organizer) async {
+      await backend.signIn(tester);
+      final id = 'voices-$organizer';
+      await tester.runAsync(
+        () => VoiceConfigService.instance.setPreset(id, 'modern_american'),
+      );
+      final app = await open(tester, organizerId: organizer, id: id);
+      app.router.push('/voice-config');
+      await app.settle();
+      return app;
+    }
+
+    for (final organizer in ['local', 'the-director']) {
+      testWidgets('stay on this device for $organizer', (tester) async {
+        var writes = 0;
+        backend.tables['productions'] = (request) {
+          if (request.method == 'PATCH') writes++;
+          return const <Object?>[]; // no such row, or not theirs
+        };
+        final app = await openVoices(tester, organizer);
+        expect(find.textContaining('syncs to all'), findsNothing);
+        await app.tap(find.text('British English'));
+        expect(app.container.read(currentProductionProvider)!.locale, 'en-GB');
+        await app.tap(find.text('Shakespearean'));
+        expect(writes, 0);
+        expect(find.textContaining('synced'), findsNothing);
+        final (preset, pending) = (await tester.runAsync(() async {
+          final voices = VoiceConfigService.instance;
+          return (
+            await voices.getPreset('voices-$organizer'),
+            await voices.getPendingVoiceCloudSync('voices-$organizer'),
+          );
+        }))!;
+        expect(preset.id, 'shakespearean');
+        expect(pending, isNull);
+        await app.close();
+        await backend.signOut(tester);
+      });
+    }
+
+    testWidgets('go to the cast for the organizer', (tester) async {
+      final sent = <String>[];
+      backend.tables['productions'] = (request) {
+        if (request.method == 'PATCH') sent.add(request.body);
+        return [
+          {'id': 'voices-${FakeBackend.userId}'},
+        ];
+      };
+      final app = await openVoices(tester, FakeBackend.userId);
+      expect(find.textContaining('syncs to all'), findsOneWidget);
+      await app.tap(find.text('British English'));
+      expect(sent, hasLength(2));
       await app.close();
       await backend.signOut(tester);
     });

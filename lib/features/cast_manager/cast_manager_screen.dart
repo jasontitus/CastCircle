@@ -23,6 +23,7 @@ import '../auth/auth_screen.dart' show openSignIn;
 import '../home/home_screen.dart' show isOwnProduction;
 import 'cloud_cast.dart';
 import 'invite_text.dart';
+import '../script_editor/script_edit.dart' show canEditScriptProvider;
 import 'share_production.dart';
 
 class CastManagerScreen extends ConsumerStatefulWidget {
@@ -281,6 +282,19 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
     }
     final linesByChar = _memoLinesByChar(script);
 
+    // Everyone no card below shows: no part yet, a part that has left the
+    // script, or a second actor for the same place.
+    final shown = {
+      for (final char in script.characters) ...[
+        primaryByChar[char.name]?.id,
+        understudyByChar[char.name]?.id,
+      ],
+    };
+    final others = [
+      for (final m in castMembers)
+        if (m.role != CastRole.organizer && !shown.contains(m.id)) m,
+    ];
+
     // Check if any characters still need actors assigned
     final unassignedCount = script.characters
         .where((char) => !primaryByChar.containsKey(char.name))
@@ -523,10 +537,16 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
       ),
       body: ListView.builder(
         padding: const EdgeInsets.only(bottom: 16),
-        itemCount: script.characters.length + 1,
+        itemCount: script.characters.length + 2,
         itemBuilder: (context, index) {
           if (index == 0) return header;
-          final char = script.characters[index - 1];
+          // First, because the organizer has something to do here.
+          if (index == 1) {
+            return others.isEmpty
+                ? const SizedBox.shrink()
+                : _buildOthers(context, others, script, canManage: canManage);
+          }
+          final char = script.characters[index - 2];
           final color = AppTheme.colorForCharacter(char.colorIndex);
           final primary = primaryByChar[char.name];
           final understudy = understudyByChar[char.name];
@@ -562,6 +582,150 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
         },
       ),
     );
+  }
+
+  /// Cast members without a place of their own in the list of characters.
+  Widget _buildOthers(
+    BuildContext context,
+    List<CastMemberModel> others,
+    ParsedScript script, {
+    required bool canManage,
+  }) {
+    final theme = Theme.of(context);
+    final names = {for (final char in script.characters) char.name};
+    return ContentConstraint(
+      maxWidth: 720,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+        child: Card(
+          margin: const EdgeInsets.only(bottom: 12),
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(16, 12, 8, 8),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('Other members', style: theme.textTheme.titleMedium),
+                for (final member in others) ...[
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Wrap(
+                              spacing: 6,
+                              crossAxisAlignment: WrapCrossAlignment.center,
+                              children: [
+                                Text(_nameOf(member)),
+                                _statusBadge(member),
+                              ],
+                            ),
+                            Text(
+                              _placeOf(member, names),
+                              style: theme.textTheme.bodySmall,
+                            ),
+                          ],
+                        ),
+                      ),
+                      if (canManage)
+                        IconButton(
+                          icon: const Icon(Icons.close, size: 20),
+                          tooltip: 'Remove ${_nameOf(member)}',
+                          onPressed: () => _confirmUnassign(member),
+                        ),
+                    ],
+                  ),
+                  if (canManage && !names.contains(member.characterName))
+                    OutlinedButton.icon(
+                      onPressed: () => _givePart(member),
+                      icon: const Icon(Icons.add, size: 16),
+                      label: const Text('Give a part'),
+                    ),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  static String _placeOf(CastMemberModel member, Set<String> names) {
+    final part = member.characterName;
+    if (part.isEmpty) return 'No part yet';
+    if (!names.contains(part)) return '$part is no longer in the script';
+    return member.role == CastRole.understudy
+        ? 'Also understudies $part'
+        : 'Also plays $part';
+  }
+
+  /// Give [member] a character whose place is still free.
+  Future<void> _givePart(CastMemberModel member) async {
+    final production = ref.read(currentProductionProvider);
+    final script = ref.read(currentScriptProvider);
+    if (production == null || script == null) return;
+    final taken = {
+      for (final m in ref.read(castMembersProvider))
+        if (m.role == member.role) m.characterName,
+    };
+    final free = [
+      for (final char in script.characters)
+        if (!taken.contains(char.name)) char.name,
+    ];
+    final messenger = ScaffoldMessenger.of(context);
+    if (free.isEmpty) {
+      messenger.showAutoToast(
+        const SnackBar(
+          content: Text(
+            'Every part is taken. Remove someone from a part first.',
+          ),
+        ),
+      );
+      return;
+    }
+    final cast = ref.read(castMembersProvider.notifier);
+    final who = _nameOf(member);
+    final part = await showDialog<String>(
+      context: context,
+      builder: (context) => SimpleDialog(
+        title: Text('Which part does $who play?'),
+        children: [
+          for (final name in free)
+            SimpleDialogOption(
+              padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 14),
+              onPressed: () => Navigator.pop(context, name),
+              child: Text(name),
+            ),
+        ],
+      ),
+    );
+    if (part == null) return;
+    try {
+      if (!isOnThisDeviceOnly(production)) {
+        await SupabaseService.instance.renameCastCharacter(
+          castMemberId: member.id,
+          characterName: part,
+        );
+      }
+      await cast.save(member.copyWith(characterName: part));
+    } catch (error, stack) {
+      DebugLogService.instance.logError(
+        LogCategory.network,
+        'Giving a cast member a part failed',
+        error,
+        stack,
+      );
+      messenger.showAutoToast(
+        SnackBar(
+          content: Text(
+            'Couldn\'t give $who the part. Check your connection and try '
+            'again.',
+          ),
+          duration: const Duration(seconds: 6),
+        ),
+      );
+    }
   }
 
   Widget _buildCharacterCard(
@@ -1320,8 +1484,10 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
       messenger.showAutoToast(
         SnackBar(
           content: Text(
-            '${_nameOf(member)} is no longer invited to play '
-            '${member.characterName}.',
+            member.characterName.isEmpty
+                ? '${_nameOf(member)} is no longer invited.'
+                : '${_nameOf(member)} is no longer invited to play '
+                      '${member.characterName}.',
           ),
           duration: const Duration(seconds: 6),
           action: SnackBarAction(label: 'Undo', onPressed: undo),
@@ -1332,10 +1498,15 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
 
     final production = ref.read(currentProductionProvider);
     final title = production?.title ?? 'this production';
-    final isMe = member.userId == SupabaseService.instance.currentUser?.id;
-    final keepsOthers = ref
-        .read(castMembersProvider)
-        .any((m) => m.id != member.id && m.userId == member.userId);
+    // Without a part there is nothing to stop playing.
+    final isMe =
+        member.characterName.isNotEmpty &&
+        member.userId == SupabaseService.instance.currentUser?.id;
+    final keepsOthers =
+        member.characterName.isNotEmpty &&
+        ref
+            .read(castMembersProvider)
+            .any((m) => m.id != member.id && m.userId == member.userId);
     final who = _nameOf(member);
     final confirmed = await showDialog<bool>(
       context: context,
@@ -1600,7 +1771,8 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
       );
       // Editor mutations used to live in memory only — an app kill, or
       // simply opening another production, silently discarded them.
-      scheduleScriptSave(ref);
+      // For a cast member this is only a voice choice, saved above.
+      if (ref.read(canEditScriptProvider)) scheduleScriptSave(ref);
     }
   }
 

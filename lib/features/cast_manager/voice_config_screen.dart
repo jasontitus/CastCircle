@@ -12,6 +12,8 @@ import '../../data/services/tts_service.dart';
 import '../../data/services/voice_config_service.dart';
 import '../../providers/production_providers.dart';
 import '../../core/toast.dart';
+import '../script_editor/script_edit.dart' show canEditScriptProvider;
+import 'share_production.dart' show isOnThisDeviceOnly;
 
 bool shouldTrackVoiceCloudSync({
   required bool isSignedIn,
@@ -50,6 +52,11 @@ class _VoiceConfigScreenState extends ConsumerState<VoiceConfigScreen> {
     _loadConfig();
   }
 
+  /// Only the organizer's choice goes to the cast. On anyone else's phone, and
+  /// in a production that is not shared, it is a setting of this device.
+  bool _goesToCast(Production production) =>
+      !isOnThisDeviceOnly(production) && ref.read(canEditScriptProvider);
+
   Future<void> _loadConfig() async {
     final production = ref.read(currentProductionProvider);
     if (production == null) return;
@@ -57,9 +64,16 @@ class _VoiceConfigScreenState extends ConsumerState<VoiceConfigScreen> {
     try {
       final preset = await _voiceConfig.getPreset(production.id);
       final genders = await _voiceConfig.getGenders(production.id);
-      final pending = await _voiceConfig.getPendingVoiceCloudSync(
-        production.id,
-      );
+      var pending = await _voiceConfig.getPendingVoiceCloudSync(production.id);
+      if (pending != null && !_goesToCast(production)) {
+        // Left by builds that tried to send this to the cast.
+        await _voiceConfig.clearPendingVoiceCloudSyncIfMatches(
+          production.id,
+          presetId: pending.presetId,
+          locale: pending.locale,
+        );
+        pending = null;
+      }
       var overrides = <String, CharacterVoiceConfig>{};
       String? overrideLoadError;
       try {
@@ -81,7 +95,7 @@ class _VoiceConfigScreenState extends ConsumerState<VoiceConfigScreen> {
         _overrideLoadError = overrideLoadError;
         _loadError = null;
         _loading = false;
-        if (pending != null) {
+        if (pending case final pending?) {
           _voiceSettingsError =
               'A voice settings change still needs to finish and sync to '
               'the cast.';
@@ -305,16 +319,18 @@ class _VoiceConfigScreenState extends ConsumerState<VoiceConfigScreen> {
       final hadPending =
           await _voiceConfig.getPendingVoiceCloudSync(productionId) != null;
       final production = ref.read(currentProductionProvider);
-      final cloudBacked =
-          production?.id == productionId &&
-          production!.organizerId.isNotEmpty &&
-          production.organizerId != 'local';
-      final shouldTrackCloudSync = shouldTrackVoiceCloudSync(
-        isSignedIn: supa.isSignedIn,
-        requireCloud: requireCloud,
-        hadPending: hadPending,
-        organizerId: cloudBacked ? production.organizerId : '',
-      );
+      final goesToCast =
+          production != null &&
+          production.id == productionId &&
+          _goesToCast(production);
+      final shouldTrackCloudSync =
+          goesToCast &&
+          shouldTrackVoiceCloudSync(
+            isSignedIn: supa.isSignedIn,
+            requireCloud: requireCloud,
+            hadPending: hadPending,
+            organizerId: production.organizerId,
+          );
       if (shouldTrackCloudSync) {
         await _voiceConfig.markVoiceCloudSyncPending(
           productionId,
@@ -330,7 +346,7 @@ class _VoiceConfigScreenState extends ConsumerState<VoiceConfigScreen> {
       if (!supa.isSignedIn && shouldTrackCloudSync) {
         throw StateError('Sign in is required to finish voice sync');
       }
-      if (supa.isSignedIn) {
+      if (goesToCast && supa.isSignedIn) {
         await supa.saveVoicePreset(
           productionId: productionId,
           presetId: presetId,
@@ -625,8 +641,11 @@ class _VoiceConfigScreenState extends ConsumerState<VoiceConfigScreen> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(
-            'Changing the dialect also updates the default voice preset '
-            'and syncs to all cast members.',
+            _goesToCast(production)
+                ? 'Changing the dialect also updates the default voice preset '
+                      'and syncs to all cast members.'
+                : 'Changing the dialect also updates the default voice preset, '
+                      'on this device only.',
             style: TextStyle(color: Colors.grey[500], fontSize: 13),
           ),
           const SizedBox(height: 8),
@@ -671,12 +690,15 @@ class _VoiceConfigScreenState extends ConsumerState<VoiceConfigScreen> {
     try {
       final hadPending =
           await _voiceConfig.getPendingVoiceCloudSync(production.id) != null;
-      final shouldTrackCloudSync = shouldTrackVoiceCloudSync(
-        isSignedIn: supa.isSignedIn,
-        requireCloud: requireCloud,
-        hadPending: hadPending,
-        organizerId: production.organizerId,
-      );
+      final goesToCast = _goesToCast(production);
+      final shouldTrackCloudSync =
+          goesToCast &&
+          shouldTrackVoiceCloudSync(
+            isSignedIn: supa.isSignedIn,
+            requireCloud: requireCloud,
+            hadPending: hadPending,
+            organizerId: production.organizerId,
+          );
       if (shouldTrackCloudSync) {
         await _voiceConfig.markVoiceCloudSyncPending(
           production.id,
@@ -695,7 +717,7 @@ class _VoiceConfigScreenState extends ConsumerState<VoiceConfigScreen> {
       if (!supa.isSignedIn && shouldTrackCloudSync) {
         throw StateError('Sign in is required to finish voice sync');
       }
-      if (supa.isSignedIn) {
+      if (goesToCast && supa.isSignedIn) {
         await Future.wait<void>([
           supa.saveLocale(productionId: production.id, locale: locale),
           supa.saveVoicePreset(productionId: production.id, presetId: presetId),
