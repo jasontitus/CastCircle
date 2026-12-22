@@ -1,5 +1,7 @@
 import 'dart:math';
 
+import 'package:collection/collection.dart' show lowerBound;
+
 import 'script_models.dart';
 
 /// Give the lines of a re-imported script the ids of the lines they replace,
@@ -55,6 +57,7 @@ Map<String, String> matchLineIds(
   }
 
   // Corrected lines sit between the same two matched neighbours.
+  final corrections = _Corrections(previous);
   var o = 0;
   var n = 0;
   for (var i = 0; i <= imported.length; i++) {
@@ -62,13 +65,11 @@ Map<String, String> matchLineIds(
     if (!atEnd && matchOfNew[i] < 0) continue;
     final oldEnd = atEnd ? previous.length : matchOfNew[i];
     var from = o;
-    for (var j = n; j < i; j++) {
-      for (var k = from; k < oldEnd; k++) {
-        if (usedOld[k] || !_isCorrection(previous[k], imported[j])) continue;
-        pair(k, j);
-        from = k + 1;
-        break;
-      }
+    for (var j = n; j < i && from < oldEnd; j++) {
+      final k = corrections.firstOf(imported[j], from, oldEnd, usedOld);
+      if (k == null) continue;
+      pair(k, j);
+      from = k + 1;
     }
     o = oldEnd + 1;
     n = i + 1;
@@ -244,25 +245,89 @@ List<(int, int)> _uniqueAnchors(
   return result.reversed.toList();
 }
 
-bool _isCorrection(ScriptLine a, ScriptLine b) {
-  if (a.lineType != b.lineType ||
-      _normalize(a.character) != _normalize(b.character)) {
-    return false;
+/// Finds the previous line that an imported one corrects.
+///
+/// Comparing every line with every other one takes many seconds when a long
+/// script is replaced by a different one. Two versions of a line share most
+/// words, so at least one of the rarer words too: only lines that have one of
+/// those are compared.
+class _Corrections {
+  _Corrections(this._previous);
+
+  final List<ScriptLine> _previous;
+  late final List<List<String>> _words = [
+    for (final line in _previous) _wordsOf(line),
+  ];
+
+  /// The lines, in script order, in which each speaker says each word.
+  late final Map<String, Map<String, List<int>>> _linesWith = () {
+    final result = <String, Map<String, List<int>>>{};
+    for (final (i, words) in _words.indexed) {
+      if (words.length < _fewestWords) continue;
+      final ofSpeaker = result[_speaker(_previous[i])] ??= {};
+      for (final word in words.toSet()) {
+        (ofSpeaker[word] ??= []).add(i);
+      }
+    }
+    return result;
+  }();
+
+  /// One word out of three or fewer is too much change to call a typo.
+  static const _fewestWords = 4;
+
+  static List<String> _wordsOf(ScriptLine line) =>
+      _normalize(line.text).split(' ');
+
+  static String _speaker(ScriptLine line) =>
+      '${line.lineType.name}|${_normalize(line.character)}';
+
+  /// The first unused line in [start]..<[end] that [line] corrects.
+  int? firstOf(ScriptLine line, int start, int end, List<bool> used) {
+    final words = _wordsOf(line);
+    if (words.length < _fewestWords) return null;
+    final ofSpeaker = _linesWith[_speaker(line)];
+    if (ofSpeaker == null) return null;
+
+    final counts = <String, int>{};
+    for (final word in words) {
+      counts.update(word, (count) => count + 1, ifAbsent: () => 1);
+    }
+    // 70% alike means that at least 7 of 13 words are shared, so any selection
+    // larger than the other 6 has a shared one. Look up the rarest.
+    final byRarity = [for (final word in words) (word, ofSpeaker[word])]
+      ..sort((a, b) => (a.$2?.length ?? 0).compareTo(b.$2?.length ?? 0));
+    final mustShareOne = words.length - words.length * 7 ~/ 13 + 1;
+
+    var first = end;
+    String? before;
+    for (final (word, lines) in byRarity.take(mustShareOne)) {
+      if (lines == null || word == before) continue;
+      before = word;
+      for (var i = lowerBound(lines, start); i < lines.length; i++) {
+        final candidate = lines[i];
+        if (candidate >= first) break;
+        if (used[candidate]) continue;
+        if (_isAlike(_words[candidate], words.length, counts)) {
+          first = candidate;
+        }
+      }
+    }
+    return first == end ? null : first;
   }
-  final left = _normalize(a.text).split(' ');
-  final right = _normalize(b.text).split(' ');
-  // One word out of three or fewer is too much change to call a typo.
-  if (left.length < 4 || right.length < 4) return false;
-  final remaining = <String, int>{};
-  for (final word in left) {
-    remaining.update(word, (count) => count + 1, ifAbsent: () => 1);
+
+  static bool _isAlike(List<String> left, int length, Map<String, int> counts) {
+    final total = left.length + length;
+    if (2 * min(left.length, length) / total < 0.7) return false;
+    final seen = <String, int>{};
+    var shared = 0;
+    for (final word in left) {
+      final count = counts[word];
+      if (count == null) continue;
+      final used = seen[word] ?? 0;
+      if (used == count) continue;
+      seen[word] = used + 1;
+      shared++;
+    }
+    return 2 * shared / total >= 0.7;
   }
-  var shared = 0;
-  for (final word in right) {
-    final count = remaining[word] ?? 0;
-    if (count == 0) continue;
-    remaining[word] = count - 1;
-    shared++;
-  }
-  return 2 * shared / (left.length + right.length) >= 0.7;
 }
