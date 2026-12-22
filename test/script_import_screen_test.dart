@@ -14,6 +14,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'support/app_harness.dart';
+import 'support/fake_script_server.dart';
 
 class _Picker extends FilePicker {
   _Picker(this.path);
@@ -65,14 +66,21 @@ void main() {
     WidgetTester t, {
     Size size = const Size(390, 844),
     double textScale = 1,
+    FakeScriptServer? server,
   }) async {
     final service = _Import();
     final app = await AppHarness.pump(
       t,
       size: size,
       textScale: textScale,
-      production: testProduction(id: 'import-${size.width}-$textScale'),
-      overrides: [scriptImportServiceProvider.overrideWithValue(service)],
+      production: testProduction(
+        id: 'import-${size.width}-$textScale',
+        organizerId: server?.userId ?? 'local',
+      ),
+      overrides: [
+        scriptImportServiceProvider.overrideWithValue(service),
+        if (server != null) scriptCloudProvider.overrideWithValue(server),
+      ],
     );
     final pdf = File('${app.documents.path}/picked.pdf')
       ..writeAsStringSync('pdf');
@@ -188,6 +196,27 @@ void main() {
     expect(app.location, contains('/production'));
     expect(pdf.readAsStringSync(), 'pdf');
     expect(app.container.read(currentProductionProvider)!.scriptPath, pdf.path);
+    await app.close();
+  });
+
+  testWidgets('the PDF does not wait for the cloud', (t) async {
+    final server = FakeScriptServer();
+    final (app, service) = await openImport(t, server: server);
+    app.container.read(activeAccountNamespaceProvider.notifier).state = 'me';
+    await t.runAsync(
+      () => app.container
+          .read(productionsProvider.notifier)
+          .add(app.container.read(currentProductionProvider)!),
+    );
+    final pdf = earlierPdf(app);
+    String? whileSending;
+    server.duringNextSave = () async => whileSending = pdf.readAsStringSync();
+    await tapText(t, app, 'Import PDF');
+    service.result.complete(demoScript());
+    await app.settle();
+    await tapText(t, app, 'Accept Script');
+    expect(whileSending, 'pdf');
+    expect(app.location, contains('/production'));
     await app.close();
   });
 

@@ -597,14 +597,17 @@ class ScriptSaver with WidgetsBindingObserver {
   }
 
   /// [save] for an import into the open production. When it cannot be stored,
-  /// this throws and the script from before stays.
+  /// this throws and the script from before stays. [onStored] runs once it is
+  /// stored, before it is sent.
   Future<ScriptPersistResult> replace(
     Production production,
-    ParsedScript script,
-  ) async => _sendNow(
-    await _saveOrUndo(production, script, show: true),
-    askAgain: true,
-  );
+    ParsedScript script, {
+    Future<void> Function()? onStored,
+  }) async {
+    final edit = await _saveOrUndo(production, script, show: true);
+    await onStored?.call();
+    return _sendNow(edit, askAgain: true);
+  }
 
   Future<ScriptPersistResult> _sendNow(
     _Edit edit, {

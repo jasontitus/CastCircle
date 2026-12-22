@@ -24,11 +24,11 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'support/documents_directory.dart';
 import 'support/fake_script_server.dart';
 
-SyncJob _job(String take) => SyncJob(
+SyncJob _job(String take, {String line = 'l1'}) => SyncJob(
   id: take,
   productionId: 'p',
   characterName: 'HAMLET',
-  lineId: 'l1',
+  lineId: line,
   recordingId: take,
   localPath: '/nowhere/$take.m4a',
   durationMs: 1,
@@ -513,8 +513,34 @@ void main() {
     expect(await messages(), [contains('3 recordings could not be sent')]);
 
     // An upload succeeds, so the superseded take kept quiet above is told.
-    await run(() => queue.onUploaded!(_job('take'), 'https://x/a.m4a'));
+    Future<void> uploaded(String line) => run(
+      () => queue.onUploaded!(_job('take', line: line), 'https://x/a.m4a'),
+    );
+    await uploaded('l2');
     expect(await messages(), [contains('a newer HAMLET recording')]);
+
+    // Not when it no longer matters.
+    await supersede(1);
+    await uploaded('l1');
+    expect(await messages(), isEmpty, reason: 'recorded again');
+
+    await supersede(1);
+    expect(await messages(), hasLength(1));
+    await supersede(1);
+    await real(tester, () => recordings.remove('l1'));
+    await uploaded('l2');
+    expect(await messages(), isEmpty, reason: 'take deleted');
+
+    await supersede(1);
+    expect(await messages(), hasLength(1));
+    await supersede(1);
+    await real(tester, () async {
+      await ref.read(productionsProvider.notifier).remove('p');
+    });
+    await run(() async {
+      queue.onUploaded!(_job('take', line: 'l2'), 'https://x/a.m4a').ignore();
+    });
+    expect(await messages(), isEmpty, reason: 'production removed');
     queue.stop();
   });
 
