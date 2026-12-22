@@ -117,6 +117,14 @@ class DebugLogService {
     r'''(?:file://)?(?:/Users/|/private/var/|/var/mobile/|/data/user/)[^\n"',;)\]}]+''',
     caseSensitive: false,
   );
+
+  /// SQLite errors end with the values of the statement, for example the
+  /// lines of the script being saved.
+  static final _sqlParameters = RegExp(
+    r'\bparameters: [\s\S]*',
+    caseSensitive: false,
+  );
+
   static final _contentBearingMessage = RegExp(
     r'\b(?:MY LINE|Playing|System TTS)\s*:[^\n]*',
     caseSensitive: false,
@@ -274,6 +282,7 @@ class DebugLogService {
   @visibleForTesting
   static String redactForSupportLog(String message) {
     return message
+        .replaceAll(_sqlParameters, 'parameters: [REDACTED]')
         .replaceAll(_contentBearingMessage, '[CONTENT REDACTED]')
         .replaceAll(_joinLookupSuccess, 'Join lookup succeeded')
         .replaceAll(_storageObjectMessage, 'Storage object [PATH REDACTED]')

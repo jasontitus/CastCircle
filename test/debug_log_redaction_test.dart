@@ -97,6 +97,19 @@ void main() {
     },
   );
 
+  test('a failed save does not put the script in the support log', () {
+    final safe = DebugLogService.redactForSupportLog(
+      'Saving the script failed: SqliteException(13): while executing '
+      'statement, database or disk is full (code 13)\n'
+      '  Causing statement: INSERT INTO script_lines VALUES (?, ?), '
+      'parameters: line-1, To be, or not\nto be',
+    );
+    expect(safe, contains('disk is full'));
+    expect(safe, contains('INSERT INTO script_lines'));
+    expect(safe, isNot(contains('To be')));
+    expect(safe, isNot(contains('to be')));
+  });
+
   test('support log keeps useful opaque status and counts', () {
     final safe = DebugLogService.redactForSupportLog(
       'cast sync failed productionId=7c9d rows=12 type=timeout',
