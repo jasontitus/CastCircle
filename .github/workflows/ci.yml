@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "claude/**"]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the pinned Flutter
+        run: scripts/ci/install-flutter.sh
+      - run: scripts/check.sh
+
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Install the pinned Flutter
+        run: scripts/ci/install-flutter.sh
+      - run: flutter pub get --enforce-lockfile
+      - run: flutter build apk --debug --target-platform android-arm64
+
+  # The only check that compiles the Swift plugins. Builds 162 and 163 failed
+  # here, not in `flutter test`.
+  ios:
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the pinned Flutter
+        run: scripts/ci/install-flutter.sh
+      - run: flutter pub get --enforce-lockfile
+      - run: flutter build ios --release --no-codesign
