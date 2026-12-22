@@ -775,34 +775,9 @@ class SyncQueue {
               continue;
             }
             if (!_pending.contains(job)) {
-              SyncJob? replacement;
-              for (final candidate in _pending) {
-                if (candidate.isTakeOf(
-                  job.productionId,
-                  job.lineId,
-                  job.userId,
-                )) {
-                  replacement = candidate;
-                  break;
-                }
-              }
-              if (replacement == null) {
-                // Cancelled. Keep the job until the object is cleaned up.
-                job
-                  ..cancelled = true
-                  ..orphanedRemoteUrls.add(url);
-                _pending.add(job);
-                _queueUpsert(job, PersistedSyncJobState.pending);
-                await _drainPersistence();
-                if (_mutations.isNotEmpty) return;
-              } else {
-                if (!replacement.orphanedRemoteUrls.contains(url)) {
-                  replacement.orphanedRemoteUrls.add(url);
-                }
-                _queueUpsert(replacement, PersistedSyncJobState.pending);
-                await _drainPersistence();
-                if (_mutations.isNotEmpty) return;
-              }
+              _noteUnused(job, url);
+              await _drainPersistence();
+              if (_mutations.isNotEmpty) return;
               continue;
             }
             job.remoteUrl = url;
@@ -911,18 +886,53 @@ class SyncQueue {
   };
 
   Future<String> _uploadInTime(SyncJob job) {
+    if (_timeLimit == null) return _uploader.upload(job);
+    // Enough for 2 KB a second, or a long take would never arrive.
+    final bytes = File(job.localPath).lengthSync();
+    final limit = _timeLimit + Duration(milliseconds: bytes ~/ 2);
     final upload = _uploader.upload(job);
-    return _inTime(
-      upload,
+    return upload.timeout(
+      limit,
       onTimeout: () {
         // It may still arrive, and the next try uploads another file.
         unawaited(
-          upload
-              .then((url) => _uploader.discardUpload(job, url))
-              .catchError((_) {}),
+          upload.then((url) => _arrivedLate(job, url)).catchError((_) {}),
         );
-        throw TimeoutException('The upload took too long', _timeLimit);
+        throw TimeoutException('The upload took too long', limit);
       },
+    );
+  }
+
+  Future<void> _arrivedLate(SyncJob job, String url) async {
+    if (job.productionGone) return _uploader.discardUpload(job, url);
+    _noteUnused(job, url);
+    if (!_processing) unawaited(_processQueue());
+  }
+
+  /// Remember to discard [url], a file of [job] that is not its take. Whatever
+  /// is queued for the line does it; otherwise the job stays to clean up.
+  void _noteUnused(SyncJob job, String url) {
+    bool sameLine(SyncJob other) =>
+        other.isTakeOf(job.productionId, job.lineId, job.userId);
+    final pending = _pending.where(sameLine).firstOrNull;
+    final failed = _failed.where(sameLine).firstOrNull;
+    if (pending == null && failed == null) {
+      job
+        ..cancelled = true
+        ..orphanedRemoteUrls.add(url);
+      _pending.add(job);
+      _queueUpsert(job, PersistedSyncJobState.pending);
+      return;
+    }
+    final keeper = pending ?? failed!;
+    if (!keeper.orphanedRemoteUrls.contains(url)) {
+      keeper.orphanedRemoteUrls.add(url);
+    }
+    _queueUpsert(
+      keeper,
+      pending == null
+          ? PersistedSyncJobState.failed
+          : PersistedSyncJobState.pending,
     );
   }
 
@@ -948,14 +958,12 @@ class SyncQueue {
 
   /// The cloud refused the take of [job] because it has a later one. When that
   /// one is from the future, the clock of this device is behind, and a take
-  /// that was sent as soon as it was made is the latest all the same. While it
-  /// waited in the queue, a later one may have been made elsewhere: it only
-  /// counts as the latest when the clock is off by more than that wait.
+  /// sent right after it was made is the latest all the same. After a longer
+  /// wait a later one may have been made elsewhere, and nothing here can tell.
   Future<bool> _makeLatest(SyncJob job) async {
-    final age = job.createdAt.difference(job.recordedAt);
-    if (age.isNegative || age > const Duration(minutes: 2)) return false;
     final now = DateTime.now();
     final waited = now.difference(job.recordedAt);
+    if (waited.isNegative || waited > const Duration(minutes: 2)) return false;
     final other = await _inTime(_takeInCloudAt(job));
     if (other == null || !other.isAfter(now.add(waited))) return false;
     if (!_pending.contains(job)) return true;

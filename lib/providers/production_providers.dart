@@ -186,6 +186,7 @@ Future<void> _stopWork(
   required bool forEveryone,
 }) {
   container.read(scriptSaverProvider).forgetProduction(productionId);
+  container.read(_uploadProblemsProvider).forget(productionId);
   return container
       .read(syncQueueProvider)
       .forgetProduction(
@@ -564,6 +565,9 @@ final recordingsProvider =
       final notifier = RecordingsNotifier(
         repo,
         currentProductionId: () => ref.read(currentProductionProvider)?.id,
+        onRemoved: (productionId, lineId) => ref
+            .read(_uploadProblemsProvider)
+            .forget(productionId, lineId: lineId),
       );
       notifier._loadCurrent();
       return notifier;
@@ -574,10 +578,15 @@ class RecordingsNotifier extends StateNotifier<Map<String, Recording>> {
   String? _productionId;
 
   final String? Function()? _currentProductionId;
+  final void Function(String productionId, String lineId)? _onRemoved;
 
-  RecordingsNotifier(this._repo, {String? Function()? currentProductionId})
-    : _currentProductionId = currentProductionId,
-      super({});
+  RecordingsNotifier(
+    this._repo, {
+    String? Function()? currentProductionId,
+    void Function(String productionId, String lineId)? onRemoved,
+  }) : _currentProductionId = currentProductionId,
+       _onRemoved = onRemoved,
+       super({});
 
   /// Changes made while the rows were being read; they win over the read.
   int _changes = 0;
@@ -636,6 +645,7 @@ class RecordingsNotifier extends StateNotifier<Map<String, Recording>> {
     _changes++;
     state = Map.from(state)..remove(scriptLineId);
     if (recording == null) return null;
+    if (_productionId case final id?) _onRemoved?.call(id, scriptLineId);
     final remoteUrl = await _repo.deleteRecording(recording.id);
     _changes++;
     return remoteUrl;
@@ -1111,6 +1121,7 @@ class ScriptPersistResult {
 Future<ScriptPersistResult> persistScript(
   WidgetRef ref, {
   ParsedScript? imported,
+  Future<void> Function()? onStored,
 }) async {
   final trace = PerfService.instance.startTrace('persist_script');
   try {
@@ -1123,7 +1134,7 @@ Future<ScriptPersistResult> persistScript(
     final saver = ref.read(scriptSaverProvider);
     final result = await (imported == null
         ? saver.save(production, script, askAgain: true)
-        : saver.replace(production, script));
+        : saver.replace(production, script, onStored: onStored));
     switch (result.status) {
       case ScriptPersistStatus.cloudSynced:
         AnalyticsService.instance.logCloudSynced(direction: 'push');
@@ -1204,7 +1215,7 @@ void _reportUploads(WidgetRef ref) {
     // Persist remote URLs locally when queued uploads complete so recordings
     // aren't re-uploaded and sync status stays accurate.
     ..onUploaded = (job, url) {
-      problems.uploaded();
+      problems.uploaded(job);
       return ref
           .read(recordingsProvider.notifier)
           .markUploaded(
@@ -1241,7 +1252,21 @@ class _UploadProblems {
   final List<SyncJob> missing = [];
   final Set<String> _told = {};
 
-  void uploaded() => _told.clear();
+  void uploaded(SyncJob job) {
+    _told.clear();
+    forget(job.productionId, lineId: job.lineId);
+  }
+
+  /// What went wrong there no longer matters.
+  void forget(String productionId, {String? lineId}) {
+    for (final jobs in [superseded, missing]) {
+      jobs.removeWhere(
+        (job) =>
+            job.productionId == productionId &&
+            (lineId == null || job.lineId == lineId),
+      );
+    }
+  }
 
   void gaveUp(SyncJob job, int unsent) => _tell(
     'gave up',

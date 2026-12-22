@@ -801,6 +801,45 @@ void main() {
     });
   });
 
+  testWidgets('the shared cast list has the join code once it works', (
+    tester,
+  ) async {
+    await backend.signIn(tester);
+    backend.rpc['create_production'] = (_) =>
+        FakeBackend.jsonResponse({'message': 'offline'}, 503);
+    final app = await open(tester);
+    await tester.runAsync(
+      () => app.container
+          .read(productionsProvider.notifier)
+          .addPendingCloudCreation(
+            testProduction(
+              id: _productionId,
+              organizerId: FakeBackend.userId,
+              joinCode: 'ABC234',
+            ),
+          ),
+    );
+    await app.settle();
+    await app.tap(find.byTooltip('Share cast list'));
+    expect(sharedTexts.last, contains('Cast List: Hamlet'));
+    expect(sharedTexts.last, isNot(contains('ABC234')));
+
+    backend.rpc['create_production'] = (_) => {
+      'id': _productionId,
+      'join_code': 'ABC234',
+    };
+    await tester.runAsync(
+      () => app.container
+          .read(productionCloudCreationProvider.notifier)
+          .retry(_productionId),
+    );
+    await app.settle();
+    await app.tap(find.byTooltip('Share cast list'));
+    expect(sharedTexts.last, contains('Join Code: ABC234'));
+    await app.close();
+    await backend.signOut(tester);
+  });
+
   group('members the list of characters does not show', () {
     final others = [
       _member('m1', '', name: 'Kim', joined: true),

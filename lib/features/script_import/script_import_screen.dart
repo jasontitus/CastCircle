@@ -866,9 +866,11 @@ class _ScriptImportScreenState extends ConsumerState<ScriptImportScreen> {
   Future<void> _acceptScript(ParsedScript script) async {
     setState(() => _saving = true);
     try {
-      await persistScript(ref, imported: script);
-      if (!mounted) return;
-      await _storePdfOfSavedScript();
+      await persistScript(
+        ref,
+        imported: script,
+        onStored: _storePdfOfSavedScript,
+      );
       AnalyticsService.instance.logScriptImported(
         format: _importedPdfPath != null ? 'pdf' : 'text',
         lineCount: script.lines.length,
@@ -903,6 +905,7 @@ class _ScriptImportScreenState extends ConsumerState<ScriptImportScreen> {
 
   /// Without its PDF the script is still complete, except for its pages.
   Future<void> _storePdfOfSavedScript() async {
+    if (!mounted) return;
     final productionId = ref.read(currentProductionProvider)?.id;
     try {
       await _commitStagedPdf();

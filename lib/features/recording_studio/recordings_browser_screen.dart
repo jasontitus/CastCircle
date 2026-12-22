@@ -634,14 +634,17 @@ class _RecordingsBrowserScreenState
       if (mounted) setState(() => _retryingUploads = false);
     }
     if (!mounted) return;
-    final left = ref.read(recordingsProvider).values.where(_isUnsharedTake);
+    final takes = ref.read(recordingsProvider).values;
     ScaffoldMessenger.of(context).showAutoToast(
       SnackBar(
         content: Text(
-          left.isEmpty
-              ? 'All your recordings are shared with the cast.'
-              : 'Some recordings are still waiting. They are safe on this '
-                    'device and will be shared when the connection allows.',
+          takes.any(_isUnsharedTake)
+              ? 'Some recordings are still waiting. They are safe on this '
+                    'device and will be shared when the connection allows.'
+              : takes.any((take) => take.superseded)
+              ? 'Your cast has your latest recordings. Some of them were made '
+                    'on another device.'
+              : 'All your recordings are shared with the cast.',
         ),
       ),
     );

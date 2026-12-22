@@ -18,6 +18,7 @@ class _Queue extends SyncQueue {
 
   final calls = <String>[];
   bool failCancel = false;
+  Future<void> Function()? duringRetry;
 
   @override
   Future<void> cancel(String productionId, String lineId) async {
@@ -34,7 +35,10 @@ class _Queue extends SyncQueue {
   }) async => calls.add('delete $audioUrl');
 
   @override
-  Future<void> retryNow() async => calls.add('retry');
+  Future<void> retryNow() async {
+    calls.add('retry');
+    await duringRetry?.call();
+  }
 }
 
 void main() {
@@ -256,6 +260,20 @@ void main() {
     await app.settle();
     expect(find.text('Not shared yet'), findsNothing);
     expect(find.text('Retry uploads'), findsNothing);
+    await app.close();
+  });
+
+  testWidgets('a retry does not claim that a refused take is shared', (
+    t,
+  ) async {
+    final (app, lines) = await openBrowser(t);
+    final recordings = app.container.read(recordingsProvider.notifier);
+    queue.duringRetry = () =>
+        recordings.markSuperseded(lines.first.id, 'take0');
+    await t.tap(find.text('Retry uploads'));
+    await app.settle();
+    expect(find.textContaining('All your recordings'), findsNothing);
+    expect(find.textContaining('made on another device'), findsOneWidget);
     await app.close();
   });
 
