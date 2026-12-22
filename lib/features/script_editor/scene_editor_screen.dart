@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -7,6 +9,7 @@ import '../../core/responsive.dart';
 import '../../core/theme/app_theme.dart';
 import '../../data/models/script_models.dart';
 import '../../providers/production_providers.dart';
+import 'script_edit.dart';
 
 const _uuid = Uuid();
 
@@ -27,6 +30,13 @@ class SceneEditorScreen extends ConsumerStatefulWidget {
 }
 
 class _SceneEditorScreenState extends ConsumerState<SceneEditorScreen> {
+  @override
+  void dispose() {
+    // Undo belongs to this screen; don't leave it behind on the next one.
+    scheduleMicrotask(ScriptUndo.withdraw);
+    super.dispose();
+  }
+
   @override
   Widget build(BuildContext context) {
     final script = ref.watch(currentScriptProvider);
@@ -50,6 +60,7 @@ class _SceneEditorScreenState extends ConsumerState<SceneEditorScreen> {
         title: Text('Scenes (${script.scenes.length})'),
         leading: IconButton(
           icon: const Icon(Icons.arrow_back),
+          tooltip: 'Back',
           onPressed: () => context.pop(),
         ),
         actions: [
@@ -101,7 +112,7 @@ class _SceneEditorScreenState extends ConsumerState<SceneEditorScreen> {
                     if (scene.location.isNotEmpty)
                       Text(
                         scene.location,
-                        style: TextStyle(color: Colors.grey[500]),
+                        style: TextStyle(color: Colors.grey[400]),
                       ),
                     Text(
                       '$dialogueCount lines \u2022 ${scene.characters.length} characters',
@@ -144,7 +155,7 @@ class _SceneEditorScreenState extends ConsumerState<SceneEditorScreen> {
                         scene.description,
                         style: TextStyle(
                           fontStyle: FontStyle.italic,
-                          color: Colors.grey[500],
+                          color: Colors.grey[400],
                           fontSize: 12,
                         ),
                       ),
@@ -305,11 +316,7 @@ class _SceneEditorScreenState extends ConsumerState<SceneEditorScreen> {
             ),
             FilledButton(
               onPressed: () {
-                _performSplit(
-                  script,
-                  sceneIndex,
-                  dialogueLines[splitAt].orderIndex,
-                );
+                _performSplit(script, sceneIndex, dialogueLines[splitAt].id);
                 Navigator.pop(context);
               },
               child: const Text('Split'),
@@ -385,30 +392,29 @@ class _SceneEditorScreenState extends ConsumerState<SceneEditorScreen> {
       }
     }
 
-    ref.read(currentScriptProvider.notifier).state = ParsedScript(
-      title: script.title,
-      lines: updatedLines,
-      characters: script.characters,
-      scenes: scenes,
-      rawText: script.rawText,
+    applyScriptEdit(
+      ref,
+      ParsedScript(
+        title: script.title,
+        lines: updatedLines,
+        characters: script.characters,
+        scenes: scenes,
+        rawText: script.rawText,
+      ),
+      undoMessage: 'Scene renamed',
     );
-    // Editor mutations used to live in memory only — an app kill, or
-    // simply opening another production, silently discarded them.
-    scheduleScriptSave(ref);
   }
 
   void _performSplit(
     ParsedScript script,
     int sceneIndex,
-    int splitAtOrderIndex,
+    String splitAtLineId,
   ) {
     final scene = script.scenes[sceneIndex];
     final scenes = List<ScriptScene>.from(script.scenes);
 
     // Find the line index in the full lines list
-    final splitLineIdx = script.lines.indexWhere(
-      (l) => l.orderIndex == splitAtOrderIndex,
-    );
+    final splitLineIdx = script.lines.indexWhere((l) => l.id == splitAtLineId);
     if (splitLineIdx < 0) return;
 
     // Scene bounds go stale as soon as lines are deleted in the script editor,
@@ -473,16 +479,17 @@ class _SceneEditorScreenState extends ConsumerState<SceneEditorScreen> {
       ),
     );
 
-    ref.read(currentScriptProvider.notifier).state = ParsedScript(
-      title: script.title,
-      lines: script.lines,
-      characters: script.characters,
-      scenes: scenes,
-      rawText: script.rawText,
+    applyScriptEdit(
+      ref,
+      ParsedScript(
+        title: script.title,
+        lines: script.lines,
+        characters: script.characters,
+        scenes: scenes,
+        rawText: script.rawText,
+      ),
+      undoMessage: 'Scene split in two',
     );
-    // Editor mutations used to live in memory only — an app kill, or
-    // simply opening another production, silently discarded them.
-    scheduleScriptSave(ref);
   }
 
   void _performMerge(ParsedScript script, int sceneIndex) {
@@ -507,16 +514,17 @@ class _SceneEditorScreenState extends ConsumerState<SceneEditorScreen> {
     scenes.removeAt(sceneIndex + 1);
     scenes[sceneIndex] = merged;
 
-    ref.read(currentScriptProvider.notifier).state = ParsedScript(
-      title: script.title,
-      lines: script.lines,
-      characters: script.characters,
-      scenes: scenes,
-      rawText: script.rawText,
+    applyScriptEdit(
+      ref,
+      ParsedScript(
+        title: script.title,
+        lines: script.lines,
+        characters: script.characters,
+        scenes: scenes,
+        rawText: script.rawText,
+      ),
+      undoMessage: 'Scenes merged',
     );
-    // Editor mutations used to live in memory only — an app kill, or
-    // simply opening another production, silently discarded them.
-    scheduleScriptSave(ref);
   }
 
   String _truncate(String text, int maxLen) {

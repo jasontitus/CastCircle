@@ -42,6 +42,38 @@ void main() {
     );
   });
 
+  for (final accessible in [true, false]) {
+    testWidgets('a toast with an action, accessibleNavigation: $accessible', (
+      tester,
+    ) async {
+      final key = GlobalKey<ScaffoldMessengerState>();
+      await tester.pumpWidget(
+        MediaQuery(
+          data: MediaQueryData(accessibleNavigation: accessible),
+          child: MaterialApp(
+            scaffoldMessengerKey: key,
+            home: const Scaffold(body: SizedBox()),
+          ),
+        ),
+      );
+      key.currentState!.showAutoToast(
+        SnackBar(
+          content: const Text('Line deleted'),
+          duration: const Duration(seconds: 6),
+          action: SnackBarAction(label: 'Undo', onPressed: () {}),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 7));
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pump(const Duration(seconds: 1));
+      // With a screen reader the button has to stay reachable.
+      expect(find.text('Undo'), accessible ? findsOneWidget : findsNothing);
+      key.currentState!.removeCurrentSnackBar();
+      await tester.pumpAndSettle();
+    });
+  }
+
   testWidgets('plain showSnackBar is the buggy baseline we avoid', (
     tester,
   ) async {

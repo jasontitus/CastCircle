@@ -16,8 +16,11 @@ import '../../data/services/debug_log_service.dart';
 import '../../data/services/audio_level_service.dart';
 import '../../data/services/playback_session.dart';
 import '../../data/services/supabase_service.dart';
+import '../../data/services/sync_queue.dart';
 import '../../providers/production_providers.dart';
 import '../../core/toast.dart';
+import 'recording_sharing.dart';
+import 'studio_recorder.dart';
 
 /// Browse all recordings for the current production, grouped by character.
 class RecordingsBrowserScreen extends ConsumerStatefulWidget {
@@ -30,10 +33,11 @@ class RecordingsBrowserScreen extends ConsumerStatefulWidget {
 
 class _RecordingsBrowserScreenState
     extends ConsumerState<RecordingsBrowserScreen> {
-  final AudioPlayer _player = AudioPlayer();
+  late final AudioPlayer _player = ref.read(takePlayerFactoryProvider)();
   StreamSubscription? _playerSub;
   String? _playingLineId;
   String? _filterCharacter; // null = show all
+  bool _retryingUploads = false;
 
   /// recording.id → whether its audio actually resolves on disk. Resolving a
   /// path hits the filesystem (and the download cache), so it can't happen in
@@ -123,11 +127,17 @@ class _RecordingsBrowserScreenState
       (sum, r) => sum + r.durationMs,
     );
 
+    final shared = isSharedProduction(ref.watch(currentProductionProvider));
+    final unshared = shared
+        ? recordings.values.where(_isUnsharedTake).length
+        : 0;
+
     return Scaffold(
       appBar: AppBar(
         title: const Text('Recordings'),
         leading: IconButton(
           icon: const Icon(Icons.arrow_back),
+          tooltip: 'Back',
           onPressed: () => context.pop(),
         ),
         actions: [
@@ -168,6 +178,7 @@ class _RecordingsBrowserScreenState
                   totalDurationMs,
                 ),
                 const Divider(height: 1),
+                if (unshared > 0) _buildUnsharedBanner(context, unshared),
                 // Character filter chips
                 if (recordedCharacters.length > 1)
                   _buildCharacterFilter(context, script, recordedCharacters),
@@ -185,6 +196,7 @@ class _RecordingsBrowserScreenState
                         context,
                         script,
                         recordedEntries[index],
+                        shared: shared,
                       ),
                     ),
                   ),
@@ -263,18 +275,24 @@ class _RecordingsBrowserScreenState
   }
 
   Widget _statColumn(BuildContext context, String value, String label) {
-    return Column(
-      children: [
-        Text(
-          value,
-          style: Theme.of(context).textTheme.titleLarge?.copyWith(
-            fontWeight: FontWeight.bold,
-            color: Theme.of(context).colorScheme.primary,
-          ),
+    // Four in a row have to share a small screen, also with large text.
+    return Expanded(
+      child: FittedBox(
+        fit: BoxFit.scaleDown,
+        child: Column(
+          children: [
+            Text(
+              value,
+              style: Theme.of(context).textTheme.titleLarge?.copyWith(
+                fontWeight: FontWeight.bold,
+                color: Theme.of(context).colorScheme.primary,
+              ),
+            ),
+            const SizedBox(height: 4),
+            Text(label, style: Theme.of(context).textTheme.bodySmall),
+          ],
         ),
-        const SizedBox(height: 4),
-        Text(label, style: Theme.of(context).textTheme.bodySmall),
-      ],
+      ),
     );
   }
 
@@ -324,8 +342,9 @@ class _RecordingsBrowserScreenState
   Widget _buildRecordingTile(
     BuildContext context,
     ParsedScript script,
-    _RecordedLine entry,
-  ) {
+    _RecordedLine entry, {
+    required bool shared,
+  }) {
     final line = entry.line;
     final recording = entry.recording;
     final isPlaying = _playingLineId == line.id;
@@ -354,32 +373,7 @@ class _RecordingsBrowserScreenState
         ),
         child: const Icon(Icons.delete, color: Colors.white),
       ),
-      confirmDismiss: (_) async {
-        return await showDialog<bool>(
-          context: context,
-          builder: (ctx) => AlertDialog(
-            title: const Text('Delete Recording?'),
-            content: Text(
-              'Delete recording for "${line.text.length > 50 ? '${line.text.substring(0, 47)}...' : line.text}"?\n\n'
-              'It is removed from this device and from the cast\'s cloud copy. '
-              'Castmates who already downloaded it keep theirs.',
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(ctx, false),
-                child: const Text('Cancel'),
-              ),
-              TextButton(
-                onPressed: () => Navigator.pop(ctx, true),
-                child: const Text(
-                  'Delete',
-                  style: TextStyle(color: Colors.red),
-                ),
-              ),
-            ],
-          ),
-        );
-      },
+      confirmDismiss: (_) => _confirmDelete(line, shared: shared),
       onDismissed: (_) => _deleteRecording(recording),
       child: Card(
         margin: const EdgeInsets.only(bottom: 8),
@@ -420,7 +414,10 @@ class _RecordingsBrowserScreenState
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Row(
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 4,
+                        crossAxisAlignment: WrapCrossAlignment.center,
                         children: [
                           Container(
                             padding: const EdgeInsets.symmetric(
@@ -440,11 +437,10 @@ class _RecordingsBrowserScreenState
                               ),
                             ),
                           ),
-                          const SizedBox(width: 8),
                           Text(
                             '${line.act} ${line.scene}'.trim(),
                             style: TextStyle(
-                              color: Colors.grey[600],
+                              color: Colors.grey[400],
                               fontSize: 11,
                             ),
                           ),
@@ -457,6 +453,26 @@ class _RecordingsBrowserScreenState
                         overflow: TextOverflow.ellipsis,
                         style: const TextStyle(fontSize: 13),
                       ),
+                      if (shared && _isUnsharedTake(recording)) ...[
+                        const SizedBox(height: 4),
+                        Row(
+                          children: [
+                            const Icon(
+                              Icons.cloud_upload_outlined,
+                              size: 14,
+                              color: Colors.amber,
+                            ),
+                            const SizedBox(width: 4),
+                            Flexible(
+                              child: Text(
+                                'Not shared yet',
+                                style: Theme.of(context).textTheme.bodySmall
+                                    ?.copyWith(color: Colors.amber),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ],
                     ],
                   ),
                 ),
@@ -481,23 +497,192 @@ class _RecordingsBrowserScreenState
                   ],
                 ),
                 const SizedBox(width: 4),
-                // Re-record button
-                IconButton(
-                  icon: const Icon(Icons.mic, size: 18),
-                  tooltip: 'Re-record',
-                  onPressed: () {
-                    context.push('/record');
+                PopupMenuButton<_TakeAction>(
+                  tooltip: 'Recording options',
+                  onSelected: (action) => switch (action) {
+                    _TakeAction.play =>
+                      isPlaying
+                          ? _stopPlayback()
+                          : _playRecording(recording, line.id),
+                    _TakeAction.reRecord => _reRecord(recording, line),
+                    _TakeAction.delete => _deleteAfterConfirming(
+                      recording,
+                      line,
+                      shared: shared,
+                    ),
                   },
-                  padding: EdgeInsets.zero,
-                  constraints: const BoxConstraints(
-                    minWidth: 32,
-                    minHeight: 32,
-                  ),
+                  itemBuilder: (context) => [
+                    PopupMenuItem(
+                      value: _TakeAction.play,
+                      enabled: fileExists,
+                      child: ListTile(
+                        leading: Icon(
+                          isPlaying ? Icons.stop : Icons.play_arrow,
+                        ),
+                        title: Text(isPlaying ? 'Stop' : 'Play'),
+                      ),
+                    ),
+                    const PopupMenuItem(
+                      value: _TakeAction.reRecord,
+                      child: ListTile(
+                        leading: Icon(Icons.mic),
+                        title: Text('Re-record'),
+                      ),
+                    ),
+                    const PopupMenuItem(
+                      value: _TakeAction.delete,
+                      child: ListTile(
+                        leading: Icon(Icons.delete_outline),
+                        title: Text('Delete'),
+                      ),
+                    ),
+                  ],
                 ),
               ],
             ),
           ),
         ),
+      ),
+    );
+  }
+
+  /// A take of the actor's own that has not reached the cast.
+  static bool _isUnsharedTake(Recording recording) =>
+      !recording.id.startsWith('cache_') &&
+      (recording.remoteUrl == null || recording.remoteUrl!.isEmpty);
+
+  Widget _buildUnsharedBanner(BuildContext context, int count) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 8, 8, 0),
+      child: Row(
+        children: [
+          Expanded(
+            child: Text(
+              count == 1
+                  ? '1 recording is not shared with the cast yet.'
+                  : '$count recordings are not shared with the cast yet.',
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+          ),
+          TextButton(
+            onPressed: _retryingUploads ? null : _retryUploads,
+            child: Text(_retryingUploads ? 'Sharing…' : 'Retry uploads'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _retryUploads() async {
+    if (!ref.read(recordingUploadsReadyProvider)()) {
+      ScaffoldMessenger.of(context).showAutoToast(
+        const SnackBar(
+          content: Text(
+            'Sign in to share your recordings. They are safe on this device.',
+          ),
+        ),
+      );
+      return;
+    }
+    final queue = ref.read(recordingUploadQueueProvider);
+    final productionId = ref.read(currentProductionProvider)?.id;
+    setState(() => _retryingUploads = true);
+    try {
+      await queue.retryNow();
+      if (!mounted || productionId == null) return;
+      if (ref.read(currentProductionProvider)?.id != productionId) return;
+      // A take can be unshared without being queued, for example after the
+      // queue's record of it was lost. Queue those as well.
+      final queued = {
+        for (final job in [...queue.pending, ...queue.failed])
+          if (job.productionId == productionId) job.lineId,
+      };
+      for (final take in ref.read(recordingsProvider).values.toList()) {
+        if (!_isUnsharedTake(take) || queued.contains(take.scriptLineId)) {
+          continue;
+        }
+        final path = await _resolveRecordingPath(take);
+        if (!mounted) return;
+        if (path == null) continue;
+        queue.enqueue(
+          productionId: productionId,
+          characterName: take.character,
+          lineId: take.scriptLineId,
+          recordingId: take.id,
+          localPath: path,
+          durationMs: take.durationMs,
+          recordedAt: take.recordedAt,
+        );
+      }
+    } catch (e) {
+      DebugLogService.instance.logError(
+        LogCategory.network,
+        'Recordings: retrying uploads failed',
+        e,
+      );
+    } finally {
+      if (mounted) setState(() => _retryingUploads = false);
+    }
+    if (!mounted) return;
+    final left = ref.read(recordingsProvider).values.where(_isUnsharedTake);
+    ScaffoldMessenger.of(context).showAutoToast(
+      SnackBar(
+        content: Text(
+          left.isEmpty
+              ? 'All your recordings are shared with the cast.'
+              : 'Some recordings are still waiting. They are safe on this '
+                    'device and will be shared when the connection allows.',
+        ),
+      ),
+    );
+  }
+
+  /// Open the studio on exactly this line.
+  void _reRecord(Recording recording, ScriptLine line) {
+    unawaited(_stopPlayback());
+    // A shared line's own `character` is the joint name, which nobody plays.
+    ref
+        .read(recordingCharacterProvider.notifier)
+        .state = line.isForCharacter(recording.character)
+        ? recording.character
+        : line.multiCharacters.firstOrNull ?? line.character;
+    ref.read(recordingStudioLineProvider.notifier).state = line.id;
+    context.push('/recording-studio');
+  }
+
+  Future<void> _deleteAfterConfirming(
+    Recording recording,
+    ScriptLine line, {
+    required bool shared,
+  }) async {
+    final confirmed = await _confirmDelete(line, shared: shared);
+    if (confirmed != true || !mounted) return;
+    await _deleteRecording(recording);
+  }
+
+  Future<bool?> _confirmDelete(ScriptLine line, {required bool shared}) {
+    final text = line.text.length > 50
+        ? '${line.text.substring(0, 47)}...'
+        : line.text;
+    return showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Delete Recording?'),
+        content: Text(
+          'Delete recording for "$text"?\n\n'
+          '${shared ? "It is removed from this device and from the cast's "
+                    'cloud copy.' : 'It is removed from this device.'}',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Delete', style: TextStyle(color: Colors.red)),
+          ),
+        ],
       ),
     );
   }
@@ -508,6 +693,17 @@ class _RecordingsBrowserScreenState
     // after the user navigates away mid-delete.
     final notifier = ref.read(recordingsProvider.notifier);
     final productionId = ref.read(currentProductionProvider)?.id;
+
+    // Cancel any upload before anything is removed, or one that finishes
+    // later would put the take back in the cloud. Started now but awaited
+    // below, because the row has to leave the list in this same frame.
+    final cancelled = productionId == null
+        ? Future<void>.value()
+        : _cancelUpload(
+            ref.read(recordingUploadQueueProvider),
+            productionId,
+            recording.scriptLineId,
+          );
 
     // Provider state FIRST — remove() drops the row from state
     // synchronously before its own await, which is what lets the
@@ -523,13 +719,16 @@ class _RecordingsBrowserScreenState
       if (mounted) {
         ScaffoldMessenger.of(context).showAutoToast(
           SnackBar(
-            content: Text("Couldn't delete that recording: $e"),
+            content: const Text(
+              "Couldn't delete that recording. Please try again.",
+            ),
             duration: const Duration(seconds: 6),
           ),
         );
       }
       return;
     }
+    await cancelled;
 
     // Delete local file
     var localFileGone = true;
@@ -565,6 +764,22 @@ class _RecordingsBrowserScreenState
         duration: Duration(seconds: problems.isEmpty ? 4 : 8),
       ),
     );
+  }
+
+  Future<void> _cancelUpload(
+    SyncQueue queue,
+    String productionId,
+    String lineId,
+  ) async {
+    try {
+      await queue.cancel(productionId, lineId);
+    } catch (e) {
+      DebugLogService.instance.logError(
+        LogCategory.error,
+        'Delete: queued upload could not be cancelled',
+        e,
+      );
+    }
   }
 
   /// Delete this take's cloud metadata and storage object so it cannot be
@@ -713,9 +928,10 @@ class _RecordingsBrowserScreenState
           'Play: file not found recording=$correlation',
         );
         ScaffoldMessenger.of(context).showAutoToast(
-          SnackBar(
+          const SnackBar(
             content: Text(
-              'Recording file not found (${p.basename(recording.localPath)})',
+              'This recording is not on this device any more. '
+              'Record the line again.',
             ),
           ),
         );
@@ -735,7 +951,9 @@ class _RecordingsBrowserScreenState
           'Play: file empty recording=$correlation sizeBytes=$size',
         );
         ScaffoldMessenger.of(context).showAutoToast(
-          const SnackBar(content: Text('Recording file is empty')),
+          const SnackBar(
+            content: Text('This recording is empty. Record the line again.'),
+          ),
         );
         return;
       }
@@ -759,9 +977,9 @@ class _RecordingsBrowserScreenState
       );
       if (!mounted) return;
       setState(() => _playingLineId = null);
-      ScaffoldMessenger.of(
-        context,
-      ).showAutoToast(SnackBar(content: Text('Playback error: $error')));
+      ScaffoldMessenger.of(context).showAutoToast(
+        const SnackBar(content: Text("Couldn't play that recording.")),
+      );
     }
   }
 
@@ -836,3 +1054,5 @@ enum _CloudDelete {
   deleted,
   failed,
 }
+
+enum _TakeAction { play, reRecord, delete }

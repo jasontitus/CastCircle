@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -14,6 +15,7 @@ import '../../data/models/production_models.dart';
 import '../../data/services/analytics_service.dart';
 import '../../data/services/debug_log_service.dart';
 import '../../data/services/paddle_ocr_channel.dart';
+import '../../data/services/script_import_service.dart';
 import '../../data/services/script_parser.dart';
 import '../../data/services/supabase_service.dart';
 import '../../data/services/voice_config_service.dart';
@@ -29,7 +31,14 @@ class ScriptImportScreen extends ConsumerStatefulWidget {
 }
 
 class _ScriptImportScreenState extends ConsumerState<ScriptImportScreen> {
+  late final ScriptImportService _service = ref.read(
+    scriptImportServiceProvider,
+  );
   bool _loading = false;
+
+  /// A PDF is being read, which can take minutes and can be cancelled.
+  bool _readingPdf = false;
+  bool _cancelling = false;
   bool _saving = false;
   String? _error;
   ParsedScript? _preview;
@@ -49,6 +58,12 @@ class _ScriptImportScreenState extends ConsumerState<ScriptImportScreen> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _restorePendingDialect();
     });
+  }
+
+  @override
+  void dispose() {
+    if (_readingPdf) unawaited(_stopEngine());
+    super.dispose();
   }
 
   Future<void> _restorePendingDialect() async {
@@ -85,29 +100,132 @@ class _ScriptImportScreenState extends ConsumerState<ScriptImportScreen> {
   Widget build(BuildContext context) {
     final production = ref.watch(currentProductionProvider);
 
-    return Scaffold(
-      appBar: AppBar(
-        title: Text(production?.title ?? 'Import Script'),
-        leading: IconButton(
-          icon: const Icon(Icons.arrow_back),
-          onPressed: () => context.pop(),
+    return PopScope(
+      canPop: _preview == null && !_readingPdf,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) _leave();
+      },
+      child: Scaffold(
+        appBar: AppBar(
+          title: Text(production?.title ?? 'Import Script'),
+          leading: IconButton(
+            icon: const Icon(Icons.arrow_back),
+            tooltip: 'Back',
+            onPressed: () => Navigator.of(context).maybePop(),
+          ),
         ),
+        body: _loading
+            ? _buildLoading(context)
+            : _preview != null
+            ? _buildPreview(context)
+            : _buildImportOptions(context),
       ),
-      body: _loading
-          ? _buildLoading(context)
-          : _preview != null
-          ? _buildPreview(context)
-          : _buildImportOptions(context),
     );
   }
 
-  /// Loading view. For scanned PDFs the native PaddleOCR pass can take a while,
-  /// so surface its per-page progress (pushed via [PaddleOcrChannel.progress])
-  /// instead of an indeterminate spinner that looks frozen.
+  /// Back, while there is something to lose.
+  Future<void> _leave() async {
+    if (_saving) return; // on its way to the production already
+    final leave = _readingPdf
+        ? await _confirm(
+            title: 'Stop reading this PDF?',
+            message: "You'll need to start again from the first page.",
+            keep: 'Keep reading',
+            discard: 'Stop',
+          )
+        : await _confirmDiscard();
+    if (leave && mounted) context.pop();
+  }
+
+  Future<bool> _confirmDiscard() => _confirm(
+    title: 'Discard this import?',
+    message: _importedPdfPath != null
+        ? "You'll need to scan the PDF again."
+        : "You'll need to choose the file again.",
+    keep: 'Keep',
+    discard: 'Discard',
+  );
+
+  Future<bool> _confirm({
+    required String title,
+    required String message,
+    required String keep,
+    required String discard,
+  }) async {
+    final discarded = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        scrollable: true,
+        title: Text(title),
+        content: Text(message),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: Text(discard),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: Text(keep),
+          ),
+        ],
+      ),
+    );
+    return discarded ?? false;
+  }
+
+  Future<void> _chooseDifferentFile() async {
+    if (!await _confirmDiscard() || !mounted) return;
+    setState(() {
+      _preview = null;
+      _error = null;
+      // Drop the staged PDF too, or a following text import would commit the
+      // abandoned PDF as this script's source.
+      _importedPdfPath = null;
+      _pdfPendingCommit = false;
+    });
+  }
+
+  /// Stop the PDF import. [_pickPdfFile] goes back to the file choices once
+  /// the page that was being read is finished.
+  void _cancelReading() {
+    setState(() => _cancelling = true);
+    unawaited(_stopEngine());
+  }
+
+  Future<void> _stopEngine() async {
+    try {
+      await _service.cancelActiveOcr();
+    } catch (e) {
+      DebugLogService.instance.logError(
+        LogCategory.general,
+        'Cancelling the PDF import failed',
+        e,
+      );
+    }
+  }
+
+  /// Back to the file choices, with [message]. The details of [error] are for
+  /// the debug log only.
+  void _importFailed(String message, Object error, [StackTrace? stack]) {
+    DebugLogService.instance.logError(
+      LogCategory.general,
+      'Script import failed',
+      error,
+      stack,
+    );
+    if (!mounted) return;
+    setState(() {
+      _error = message;
+      _loading = false;
+    });
+  }
+
+  /// Loading view. Reading a scanned PDF can take a while, so show the page
+  /// it is on, whichever engine reads it, and not a spinner that looks frozen.
   Widget _buildLoading(BuildContext context) {
     return Center(
       child: ValueListenableBuilder<OcrProgress?>(
-        valueListenable: PaddleOcrChannel.progress,
+        valueListenable: _service.ocrProgress,
         builder: (context, ocr, _) {
           final reading = ocr != null && ocr.total > 0;
           return Column(
@@ -122,10 +240,20 @@ class _ScriptImportScreenState extends ConsumerState<ScriptImportScreen> {
                 const CircularProgressIndicator(),
               const SizedBox(height: 16),
               Text(
-                reading
+                _cancelling
+                    ? 'Stopping after this page…'
+                    : reading
                     ? 'Reading page ${ocr.page} of ${ocr.total}…'
-                    : (ocr != null ? 'Reading PDF…' : 'Parsing script…'),
+                    : (_readingPdf ? 'Reading PDF…' : 'Reading script…'),
+                textAlign: TextAlign.center,
               ),
+              if (_readingPdf) ...[
+                const SizedBox(height: 16),
+                OutlinedButton(
+                  onPressed: _cancelling ? null : _cancelReading,
+                  child: const Text('Cancel'),
+                ),
+              ],
             ],
           );
         },
@@ -135,7 +263,7 @@ class _ScriptImportScreenState extends ConsumerState<ScriptImportScreen> {
 
   Widget _buildImportOptions(BuildContext context) {
     return Center(
-      child: Padding(
+      child: SingleChildScrollView(
         padding: const EdgeInsets.all(32),
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 520),
@@ -152,21 +280,25 @@ class _ScriptImportScreenState extends ConsumerState<ScriptImportScreen> {
               const SizedBox(height: 24),
               Text(
                 'Import Your Script',
+                textAlign: TextAlign.center,
                 style: Theme.of(context).textTheme.headlineSmall,
               ),
               const SizedBox(height: 8),
               Text(
-                'Upload a script file to get started.\n'
-                'Supported: .txt, .pdf (with OCR)',
+                'Choose a PDF or a text file. Scanned PDFs work too.',
                 textAlign: TextAlign.center,
                 style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                  color: Theme.of(
-                    context,
-                  ).colorScheme.onSurface.withValues(alpha: 0.6),
+                  color: Theme.of(context).colorScheme.onSurfaceVariant,
                 ),
               ),
               const SizedBox(height: 32),
               FilledButton.icon(
+                onPressed: _pickPdfFile,
+                icon: const Icon(Icons.picture_as_pdf),
+                label: const Text('Import PDF'),
+              ),
+              const SizedBox(height: 12),
+              OutlinedButton.icon(
                 onPressed: _pickTextFile,
                 icon: const Icon(Icons.upload_file),
                 label: const Text('Import Text File'),
@@ -176,12 +308,6 @@ class _ScriptImportScreenState extends ConsumerState<ScriptImportScreen> {
                 onPressed: _pickMarkdownFile,
                 icon: const Icon(Icons.article),
                 label: const Text('Import Markdown'),
-              ),
-              const SizedBox(height: 12),
-              OutlinedButton.icon(
-                onPressed: _pickPdfFile,
-                icon: const Icon(Icons.picture_as_pdf),
-                label: const Text('Import PDF'),
               ),
               if (_error != null) ...[
                 const SizedBox(height: 24),
@@ -249,110 +375,130 @@ class _ScriptImportScreenState extends ConsumerState<ScriptImportScreen> {
 
     return Column(
       children: [
-        // Stats bar
-        Container(
-          padding: const EdgeInsets.all(16),
-          color: Theme.of(context).colorScheme.surfaceContainerHighest,
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.spaceAround,
-            children: [
-              _statBadge(context, '$dialogueCount', 'Lines'),
-              _statBadge(context, '${script.characters.length}', 'Characters'),
-              _statBadge(context, '${script.acts.length}', 'Acts'),
-            ],
-          ),
-        ),
-        // Dialect selector
-        _buildDialectSelector(context),
-        // OCR review banner (only when low-OCR lines were detected)
-        _buildReviewBanner(context, script),
-        // Character list
+        // Everything but the buttons scrolls: sideways, or with large text,
+        // the parts above the list fill the screen by themselves.
         Expanded(
-          child: ContentConstraint(
-            maxWidth: 720,
-            child: ListView(
-              padding: const EdgeInsets.all(16),
-              children: [
-                Text(
-                  'Characters Found',
-                  style: Theme.of(context).textTheme.titleMedium,
+          child: ListView(
+            children: [
+              // Stats bar
+              Container(
+                padding: const EdgeInsets.all(16),
+                color: Theme.of(context).colorScheme.surfaceContainerHighest,
+                child: Row(
+                  children: [
+                    _statBadge(context, '$dialogueCount', 'Lines'),
+                    _statBadge(
+                      context,
+                      '${script.characters.length}',
+                      'Characters',
+                    ),
+                    _statBadge(context, '${script.acts.length}', 'Acts'),
+                  ],
                 ),
-                const SizedBox(height: 8),
-                ...script.characters.map(
-                  (char) => ListTile(
-                    leading: CircleAvatar(
-                      backgroundColor: _colorForIndex(char.colorIndex),
-                      radius: 16,
-                      child: Text(
-                        char.name[0],
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontWeight: FontWeight.bold,
-                          fontSize: 14,
+              ),
+              // Dialect selector
+              _buildDialectSelector(context),
+              // OCR review banner (only when low-OCR lines were detected)
+              _buildReviewBanner(context, script),
+              // Character list
+              ContentConstraint(
+                maxWidth: 720,
+                padding: const EdgeInsets.all(16),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Characters Found',
+                      style: Theme.of(context).textTheme.titleMedium,
+                    ),
+                    const SizedBox(height: 8),
+                    ...script.characters.map(
+                      (char) => ListTile(
+                        leading: CircleAvatar(
+                          backgroundColor: _colorForIndex(char.colorIndex),
+                          radius: 16,
+                          child: Text(
+                            char.name[0],
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontWeight: FontWeight.bold,
+                              fontSize: 14,
+                            ),
+                          ),
                         ),
+                        title: Text(char.name),
+                        trailing: Text('${char.lineCount} lines'),
                       ),
                     ),
-                    title: Text(char.name),
-                    trailing: Text('${char.lineCount} lines'),
-                  ),
-                ),
-                const SizedBox(height: 24),
-                Text(
-                  'Script Preview',
-                  style: Theme.of(context).textTheme.titleMedium,
-                ),
-                const SizedBox(height: 8),
-                ...script.lines.take(30).map((line) => _buildLinePreview(line)),
-                if (script.lines.length > 30)
-                  Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 16),
-                    child: Text(
-                      '... and ${script.lines.length - 30} more lines',
-                      style: Theme.of(context).textTheme.bodySmall,
-                      textAlign: TextAlign.center,
+                    const SizedBox(height: 24),
+                    Text(
+                      'Script Preview',
+                      style: Theme.of(context).textTheme.titleMedium,
                     ),
-                  ),
-              ],
-            ),
+                    const SizedBox(height: 8),
+                    ...script.lines
+                        .take(30)
+                        .map((line) => _buildLinePreview(line)),
+                    if (script.lines.length > 30)
+                      Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 16),
+                        child: Text(
+                          '... and ${script.lines.length - 30} more lines',
+                          style: Theme.of(context).textTheme.bodySmall,
+                          textAlign: TextAlign.center,
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ],
           ),
         ),
         // Action buttons
         SafeArea(
+          top: false,
           child: Padding(
             padding: const EdgeInsets.all(16),
-            child: Row(
-              children: [
-                Expanded(
-                  child: OutlinedButton(
-                    onPressed: () => setState(() {
-                      _preview = null;
-                      _error = null;
-                      // Drop the staged PDF too, or a following text import
-                      // would commit the abandoned PDF as this script's source.
-                      _importedPdfPath = null;
-                      _pdfPendingCommit = false;
-                    }),
-                    child: const Text('Re-import'),
+            child: LayoutBuilder(
+              builder: (context, constraints) {
+                final accept = FilledButton.icon(
+                  onPressed: _saving ? null : () => _acceptScript(script),
+                  icon: _saving
+                      ? const SizedBox(
+                          width: 18,
+                          height: 18,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: Colors.white,
+                          ),
+                        )
+                      : const Icon(Icons.check),
+                  label: Text(_saving ? 'Saving...' : 'Accept Script'),
+                );
+                final other = OutlinedButton(
+                  onPressed: _saving ? null : _chooseDifferentFile,
+                  child: const Text(
+                    'Choose a different file',
+                    textAlign: TextAlign.center,
                   ),
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: FilledButton.icon(
-                    onPressed: _saving ? null : () => _acceptScript(script),
-                    icon: _saving
-                        ? const SizedBox(
-                            width: 18,
-                            height: 18,
-                            child: CircularProgressIndicator(
-                              strokeWidth: 2,
-                              color: Colors.white,
-                            ),
-                          )
-                        : const Icon(Icons.check),
-                    label: Text(_saving ? 'Saving...' : 'Accept Script'),
-                  ),
-                ),
-              ],
+                );
+                final sideBySide =
+                    constraints.maxWidth >=
+                    MediaQuery.textScalerOf(context).scale(300) + 108;
+                return sideBySide
+                    ? Row(
+                        children: [
+                          Expanded(child: other),
+                          const SizedBox(width: 12),
+                          Expanded(child: accept),
+                        ],
+                      )
+                    : Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [accept, const SizedBox(height: 4), other],
+                      );
+              },
             ),
           ),
         ),
@@ -397,6 +543,8 @@ class _ScriptImportScreenState extends ConsumerState<ScriptImportScreen> {
           SizedBox(
             width: double.infinity,
             child: SegmentedButton<String>(
+              // Large text needs the tick's room for the words.
+              showSelectedIcon: MediaQuery.textScalerOf(context).scale(1) < 1.5,
               segments: _localeLabels.entries
                   .map((e) => ButtonSegment(value: e.key, label: Text(e.value)))
                   .toList(),
@@ -619,17 +767,22 @@ class _ScriptImportScreenState extends ConsumerState<ScriptImportScreen> {
   }
 
   Widget _statBadge(BuildContext context, String value, String label) {
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Text(
-          value,
-          style: Theme.of(
-            context,
-          ).textTheme.headlineMedium?.copyWith(fontWeight: FontWeight.bold),
+    return Expanded(
+      child: FittedBox(
+        fit: BoxFit.scaleDown,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              value,
+              style: Theme.of(
+                context,
+              ).textTheme.headlineMedium?.copyWith(fontWeight: FontWeight.bold),
+            ),
+            Text(label, style: Theme.of(context).textTheme.bodySmall),
+          ],
         ),
-        Text(label, style: Theme.of(context).textTheme.bodySmall),
-      ],
+      ),
     );
   }
 
@@ -659,8 +812,8 @@ class _ScriptImportScreenState extends ConsumerState<ScriptImportScreen> {
         final charIndex = line.character.hashCode.abs();
         return Padding(
           padding: const EdgeInsets.symmetric(vertical: 4),
-          child: RichText(
-            text: TextSpan(
+          child: Text.rich(
+            TextSpan(
               children: [
                 TextSpan(
                   text: '${line.character}. ',
@@ -717,7 +870,9 @@ class _ScriptImportScreenState extends ConsumerState<ScriptImportScreen> {
       );
       await persistScript(ref);
       if (!mounted) return;
-      context.push('/production');
+      // In place of this screen: going back to it would offer the import
+      // again, over any edits made since.
+      context.pushReplacement('/production');
     } catch (e, stack) {
       DebugLogService.instance.logError(
         LogCategory.general,
@@ -729,8 +884,8 @@ class _ScriptImportScreenState extends ConsumerState<ScriptImportScreen> {
       ScaffoldMessenger.of(context).showAutoToast(
         SnackBar(
           content: Text(
-            "Couldn't save the imported script — it has NOT been "
-            'added to this production. $e',
+            "Couldn't save the imported script, so it hasn't been added to "
+            'this production. Try again.',
           ),
           duration: const Duration(seconds: 8),
         ),
@@ -801,10 +956,10 @@ class _ScriptImportScreenState extends ConsumerState<ScriptImportScreen> {
 
       setState(() {
         _loading = true;
+        _readingPdf = true;
+        _cancelling = false;
         _error = null;
       });
-
-      final service = ref.read(scriptImportServiceProvider);
 
       // Keep the screen (and therefore the process) awake for the whole OCR
       // run. Field log 2026-08-13: with the screen allowed to time out,
@@ -816,8 +971,10 @@ class _ScriptImportScreenState extends ConsumerState<ScriptImportScreen> {
       try {
         // OCR of a scanned script runs for minutes, and back works throughout —
         // every step after this await has to re-check that we're still here.
-        final script = await service.importFromPdf(filePath);
+        final script = await _service.importFromPdf(filePath);
         if (!mounted) return;
+        // The last page can be done before the engine hears of the cancel.
+        if (_cancelling) throw const OcrCancelledException('import');
 
         // Stage the PDF in the temp dir so the page viewer works during review.
         // It only replaces the production's stored PDF on Accept
@@ -856,59 +1013,58 @@ class _ScriptImportScreenState extends ConsumerState<ScriptImportScreen> {
           );
         }
 
+        if (!mounted) return;
         setState(() {
           _preview = script;
           _loading = false;
+          _readingPdf = false;
         });
 
         // A scan with unreadable pages produces a clean-LOOKING preview that
         // is silently missing scenes — warn now, not at rehearsal.
-        final failed = service.lastImportFailedPages;
+        final failed = _service.lastImportFailedPages;
         if (failed > 0) {
           ScaffoldMessenger.of(context).showAutoToast(
             SnackBar(
               content: Text(
-                '$failed page(s) couldn\'t be read — parts of the '
-                'script may be missing. Check the preview against the PDF.',
+                "$failed ${failed == 1 ? 'page' : 'pages'} couldn't be read, "
+                'so parts of the script may be missing. Check the preview '
+                'against the PDF.',
               ),
               duration: const Duration(seconds: 8),
             ),
           );
         }
-      } on UnimplementedError catch (e) {
-        // ML Kit not available — show helpful message
-        DebugLogService.instance.logError(
-          LogCategory.general,
-          'PDF import unavailable',
-          e,
-        );
-        if (!mounted) return;
-        setState(() {
-          _error =
-              'PDF import requires Google ML Kit Text Recognition.\n'
-              'Add google_mlkit_text_recognition to pubspec.yaml, '
-              'or convert your PDF to a text file first.';
-          _loading = false;
-        });
+      } on OcrCancelledException {
+        if (mounted) setState(() => _loading = false);
       } finally {
         // Import over (success, failure, or user backed out) — let the
         // screen sleep again. Rehearsal manages its own wakelock.
         WakelockPlus.disable();
+        _readingPdf = false;
+        _cancelling = false;
+        if (mounted) setState(() {});
       }
-    } catch (e, stack) {
-      DebugLogService.instance.logError(
-        LogCategory.general,
-        'PDF import failed',
+    } on NoTextInPdfException catch (e, stack) {
+      _importFailed(
+        'No text was found in that PDF. Try a clearer scan, or import the '
+        'script as a text file.',
         e,
         stack,
       );
-      if (!mounted) return;
-      setState(() {
-        _error = 'Failed to import PDF: $e';
-        _loading = false;
-      });
+    } catch (e, stack) {
+      _importFailed(
+        "That PDF couldn't be read. Check that it opens on this device "
+        'without a password, or import the script as a text file.',
+        e,
+        stack,
+      );
     }
   }
+
+  static const _unreadableTextFile =
+      "That file couldn't be read. Check that it is a plain text file, or "
+      'choose another one.';
 
   Future<void> _pickMarkdownFile() async {
     try {
@@ -928,8 +1084,7 @@ class _ScriptImportScreenState extends ConsumerState<ScriptImportScreen> {
         _error = null;
       });
 
-      final service = ref.read(scriptImportServiceProvider);
-      final script = await service.importFromMarkdownFile(filePath);
+      final script = await _service.importFromMarkdownFile(filePath);
       if (!mounted) return;
 
       setState(() {
@@ -937,17 +1092,7 @@ class _ScriptImportScreenState extends ConsumerState<ScriptImportScreen> {
         _loading = false;
       });
     } catch (e, stack) {
-      DebugLogService.instance.logError(
-        LogCategory.general,
-        'Markdown import failed',
-        e,
-        stack,
-      );
-      if (!mounted) return;
-      setState(() {
-        _error = 'Failed to import markdown: $e';
-        _loading = false;
-      });
+      _importFailed(_unreadableTextFile, e, stack);
     }
   }
 
@@ -969,8 +1114,7 @@ class _ScriptImportScreenState extends ConsumerState<ScriptImportScreen> {
         _error = null;
       });
 
-      final service = ref.read(scriptImportServiceProvider);
-      final script = await service.importFromTextFile(filePath);
+      final script = await _service.importFromTextFile(filePath);
       if (!mounted) return;
 
       setState(() {
@@ -978,17 +1122,7 @@ class _ScriptImportScreenState extends ConsumerState<ScriptImportScreen> {
         _loading = false;
       });
     } catch (e, stack) {
-      DebugLogService.instance.logError(
-        LogCategory.general,
-        'Text import failed',
-        e,
-        stack,
-      );
-      if (!mounted) return;
-      setState(() {
-        _error = 'Failed to import script: $e';
-        _loading = false;
-      });
+      _importFailed(_unreadableTextFile, e, stack);
     }
   }
 }

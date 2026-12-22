@@ -22,6 +22,23 @@ import 'perf_service.dart';
 import 'paddle_ocr_channel.dart';
 import 'vision_ocr_channel.dart';
 
+/// Reading the PDF worked, but there was nothing on its pages to read.
+class NoTextInPdfException implements Exception {
+  const NoTextInPdfException();
+
+  @override
+  String toString() => 'No text found in the PDF';
+}
+
+/// One run of [ScriptImportService.importFromPdf].
+class _PdfImport {
+  bool cancelled = false;
+
+  void throwIfCancelled() {
+    if (cancelled) throw const OcrCancelledException('import');
+  }
+}
+
 /// Service to import scripts from PDF or text files.
 class ScriptImportService {
   ScriptImportService();
@@ -38,10 +55,14 @@ class ScriptImportService {
   String? _activeOcrRequestId;
   Future<void> Function()? _cancelActiveOcr;
 
-  /// Cancel the native whole-PDF OCR request currently owned by this service.
-  /// A completed/no-op request is harmless; cancellation never starts a
-  /// fallback engine.
+  _PdfImport? _activeImport;
+
+  /// Stop the PDF import that is running. Its [importFromPdf] then throws
+  /// [OcrCancelledException], and no further page is read, whichever engine
+  /// was at work. Cancelling when nothing runs is harmless; cancellation
+  /// never starts a fallback engine.
   Future<void> cancelActiveOcr() async {
+    _activeImport?.cancelled = true;
     await _cancelActiveOcr?.call();
   }
 
@@ -140,18 +161,25 @@ class ScriptImportService {
       throw ArgumentError('Provide at most one completed PDF OCR result');
     }
     lastImportFailedPages = 0;
-    return PerfService.instance.measure(
-      'pdf_import',
-      () => _importFromPdfInner(
-        pdfPath,
-        completedPaddleOcr: completedPaddleOcr,
-        completedVisionOcr: completedVisionOcr,
-      ),
-    );
+    final run = _activeImport = _PdfImport();
+    return PerfService.instance
+        .measure(
+          'pdf_import',
+          () => _importFromPdfInner(
+            pdfPath,
+            run,
+            completedPaddleOcr: completedPaddleOcr,
+            completedVisionOcr: completedVisionOcr,
+          ),
+        )
+        .whenComplete(() {
+          if (identical(_activeImport, run)) _activeImport = null;
+        });
   }
 
   Future<ParsedScript> _importFromPdfInner(
-    String pdfPath, {
+    String pdfPath,
+    _PdfImport run, {
     PaddlePdfResult? completedPaddleOcr,
     VisionPdfResult? completedVisionOcr,
   }) async {
@@ -180,6 +208,7 @@ class ScriptImportService {
               () => _parsePdfKitPages(perPage, title),
             );
 
+            run.throwIfCancelled();
             if (_isGoodParse(nativeResult)) {
               debugPrint(
                 'PDF import: Using PDFKit result '
@@ -196,18 +225,23 @@ class ScriptImportService {
             );
           }
         }
+      } on OcrCancelledException {
+        rethrow;
       } catch (e) {
         debugPrint('PDF import: PDFKit extraction failed ($e), trying OCR...');
       }
+      run.throwIfCancelled();
     }
 
     // Strategy 2: OCR pipeline (or mapping of a supplied completed result).
     final ocrResult = await _importFromPdfOcr(
       pdfPath,
+      run,
       title: title,
       completedPaddleOcr: completedPaddleOcr,
       completedVisionOcr: completedVisionOcr,
     );
+    run.throwIfCancelled();
     return await _scoreConfidence(ocrResult);
   }
 
@@ -377,7 +411,8 @@ class ScriptImportService {
   /// Renders each page to an image, runs text recognition,
   /// and maps per-line OCR confidence back onto parsed ScriptLines.
   Future<ParsedScript> _importFromPdfOcr(
-    String pdfPath, {
+    String pdfPath,
+    _PdfImport run, {
     required String title,
     PaddlePdfResult? completedPaddleOcr,
     VisionPdfResult? completedVisionOcr,
@@ -416,6 +451,8 @@ class ScriptImportService {
       } finally {
         finishPaddle();
       }
+      // Also when the engine was missing or finished just before the cancel.
+      run.throwIfCancelled();
     }
 
     if (paddleResult != null) {
@@ -476,6 +513,7 @@ class ScriptImportService {
         } finally {
           finishVision();
         }
+        run.throwIfCancelled();
         if (pdfResult == null) {
           throw Exception('PaddleOCR and Vision OCR plugins both unavailable');
         }
@@ -509,9 +547,14 @@ class ScriptImportService {
       // One platform-channel round-trip, not one per page.
       final tempDir = await getTemporaryDirectory();
       final tempFile = File(p.join(tempDir.path, 'ocr_page.png'));
+      final progress = ValueNotifier<OcrProgress?>((page: 0, total: pageCount));
+      // Nothing native to stop: the loop below looks at [run] between pages.
+      final finishMlKit = _trackOcrJob('mlkit', progress, () async {});
 
       try {
         for (var i = 1; i <= pageCount; i++) {
+          run.throwIfCancelled();
+          progress.value = (page: i, total: pageCount);
           try {
             final page = doc.pages[i - 1];
             // ML Kit accuracy depends heavily on input resolution: the old
@@ -590,6 +633,7 @@ class ScriptImportService {
           }
         }
       } finally {
+        finishMlKit();
         textRecognizer.close();
         await doc.dispose();
         // The single reused page image is deleted once, not per page.
@@ -612,9 +656,7 @@ class ScriptImportService {
 
     final rawText = buffer.toString();
     if (rawText.trim().isEmpty) {
-      throw Exception(
-        'No text found in PDF. The file may be image-only or corrupted.',
-      );
+      throw const NoTextInPdfException();
     }
 
     // Parse + confidence/page mapping run in a worker isolate: for a big

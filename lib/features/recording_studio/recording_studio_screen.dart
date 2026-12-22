@@ -1,50 +1,31 @@
 import 'dart:async';
 import 'dart:io';
 
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:go_router/go_router.dart';
 import 'package:just_audio/just_audio.dart';
-import 'package:path_provider/path_provider.dart';
 import 'package:path/path.dart' as p;
-import 'package:record/record.dart';
-import 'package:uuid/uuid.dart';
 
-import '../../core/constants.dart';
 import '../../core/theme/app_theme.dart';
 import '../../data/models/script_models.dart';
 import '../../data/services/debug_log_service.dart';
+import '../../data/services/recording_paths.dart';
 import '../../data/services/stt_adaptation_service.dart';
-import '../../data/services/sync_queue.dart';
 import '../../data/services/audio_level_service.dart';
 import '../../data/services/playback_session.dart';
 import '../../providers/production_providers.dart';
 import '../../features/settings/settings_screen.dart';
 import '../../main.dart' show databaseProvider, rootScaffoldMessengerKey;
 import '../../core/toast.dart';
+import 'recording_sharing.dart';
+import 'studio_recorder.dart';
+import 'studio_take.dart';
+
+export 'studio_take.dart' show persistSttSampleBestEffort;
 
 @visibleForTesting
 bool isSelectedActorContextLine(ScriptLine line, String? character) {
   return character != null && line.isForCharacter(character);
-}
-
-/// Runs ancillary speech-model adaptation without changing the durable outcome
-/// of a completed take.
-@visibleForTesting
-Future<void> persistSttSampleBestEffort(
-  Future<void> Function() addSample,
-) async {
-  try {
-    await addSample();
-  } catch (error, stack) {
-    DebugLogService.instance.logError(
-      LogCategory.error,
-      'Studio: STT adaptation sample could not be saved',
-      error,
-      stack,
-    );
-  }
 }
 
 /// Recording state for the studio.
@@ -64,12 +45,11 @@ class RecordingStudioScreen extends ConsumerStatefulWidget {
 }
 
 class _RecordingStudioScreenState extends ConsumerState<RecordingStudioScreen> {
-  AudioRecorder? _recorder;
+  StudioRecorder? _recorder;
   AudioPlayer? _player;
   StreamSubscription? _playerSub;
   RecordingStatus _status = RecordingStatus.idle;
   int _currentLineIdx = 0;
-  String? _currentRecordingPath;
   // ValueNotifier, not a field + setState: the 10 Hz tick used to rebuild
   // the ENTIRE studio screen for the whole recording (re-running the
   // recorded-count scan and context-line walk while the device encoded
@@ -80,195 +60,200 @@ class _RecordingStudioScreenState extends ConsumerState<RecordingStudioScreen> {
   Timer? _durationTimer;
   String? _initError;
 
-  late List<ScriptLine> _myLines;
+  List<ScriptLine> _myLines = const [];
   ParsedScript? _myLinesScript; // identity key for the _myLines memo
   String? _character;
 
-  /// Everything a finished take needs, cached from build(). Riverpod throws if
-  /// `ref` is touched once the widget is gone, and a take that is still saving
-  /// when the user leaves the studio must survive exactly that moment.
-  RecordingsNotifier? _recordingsNotifier;
-  String? _productionId;
+  /// The take being recorded or saved. While it is set the line list is
+  /// frozen, so a background script refresh cannot move the actor off the
+  /// line they are reading.
+  StudioTake? _take;
+
+  /// A saved re-recording the actor has not yet chosen to keep.
+  StudioTake? _undecided;
+
+  /// The recorder is being started. Leaving meanwhile must not dispose it
+  /// under the start call.
+  bool _starting = false;
+
+  /// Moving to another line or leaving, which may first have to save a take.
+  bool _moving = false;
+
+  /// The running stop-and-save, shared by everything that asks for one.
+  Future<bool>? _saving;
+
   late final SttAdaptationService _sttAdaptation;
 
-  /// True while [_stopRecording] owns the recorder. dispose() must not stop or
-  /// release it during that window — it would kill the take mid-save.
-  bool _stopInFlight = false;
+  /// Line to open on, from the recordings list. Null opens on the first line
+  /// without a take.
+  String? _openOnLineId;
+  bool _openedOnce = false;
 
   @override
   void initState() {
     super.initState();
     _sttAdaptation = SttAdaptationService(ref.read(databaseProvider));
+    final requestedLine = ref.read(recordingStudioLineProvider.notifier);
+    _openOnLineId = ref.read(recordingStudioLineProvider);
+    if (_openOnLineId != null) {
+      // Providers may not change while the tree is building.
+      Future(() => requestedLine.state = null);
+    }
     _initAudio();
+    unawaited(_removeStalePartials());
   }
 
   void _initAudio() {
     try {
-      _recorder = AudioRecorder();
-      _player = AudioPlayer();
+      _recorder = ref.read(studioRecorderFactoryProvider)();
+      _player = ref.read(takePlayerFactoryProvider)();
       _playerSub = _player!.playerStateStream.listen((state) {
         if (state.processingState == ProcessingState.completed) {
           if (mounted) setState(() => _status = RecordingStatus.recorded);
         }
       });
     } catch (e) {
-      _initError = 'Audio initialization failed: $e';
+      DebugLogService.instance.logError(
+        LogCategory.error,
+        'Studio: audio initialization failed',
+        e,
+      );
+      _initError =
+          "Recording isn't available on this device right now. "
+          'Close the app, open it again and retry.';
+    }
+  }
+
+  Future<void> _removeStalePartials() async {
+    try {
+      await StudioTake.removeStalePartials(await RecordingPaths.directory());
+    } catch (e) {
+      DebugLogService.instance.logError(
+        LogCategory.error,
+        'Studio: recordings folder unavailable',
+        e,
+      );
     }
   }
 
   @override
   void dispose() {
     _durationTimer?.cancel();
-    _recordingDuration.dispose();
-    final recorder = _recorder;
-    if (_stopInFlight) {
-      // _stopRecording is mid-save and will release the recorder itself.
-    } else if (recorder != null && _status == RecordingStatus.recording) {
-      // Closing the studio mid-take used to hand the recorder straight to
-      // dispose(): the capture was abandoned, the take never registered, and
-      // nothing said so. Finish and register it instead — off the widget,
-      // using the values cached in build().
+    final take = _take;
+    if (_starting || _saving != null) {
+      // _startRecording / _stopRecording will release the recorder itself.
+    } else if (take != null) {
+      // The screen went away without passing through [_leave], for example
+      // when a link opened another page. Finish the take anyway.
       unawaited(
         _finishTakeAfterDispose(
-          recorder: recorder,
-          line: _myLines[_currentLineIdx],
-          character: _character,
-          notifier: _recordingsNotifier,
-          productionId: _productionId,
-          durationMs: _recordingDuration.value.inMilliseconds,
+          take,
+          _recorder!,
+          _recordingDuration.value.inMilliseconds,
         ),
       );
     } else {
-      recorder?.dispose();
+      unawaited(_releaseRecorder(_recorder));
     }
+    // Leaving without choosing keeps the new take.
+    final undecided = _undecided;
+    if (undecided != null) unawaited(undecided.keepNew());
+    _recordingDuration.dispose();
     _playerSub?.cancel();
     _player?.dispose();
     super.dispose();
   }
 
-  /// Stop + save a take whose screen is already gone. Runs detached from the
-  /// widget, so failures go to the log and the app-wide messenger.
-  Future<void> _finishTakeAfterDispose({
-    required AudioRecorder recorder,
-    required ScriptLine line,
-    required String? character,
-    required RecordingsNotifier? notifier,
-    required String? productionId,
-    required int durationMs,
-  }) async {
+  static Future<void> _releaseRecorder(StudioRecorder? recorder) async {
     try {
-      final path = await recorder.stop();
-      if (path == null || character == null || notifier == null) {
-        DebugLogService.instance.logError(
-          LogCategory.error,
-          'Studio: take lost on close — recorder returned '
-          '${path == null ? 'no file' : 'no character/notifier'} '
-          'for line=${line.id}',
-        );
-        rootScaffoldMessengerKey.currentState?.showAutoToast(
-          const SnackBar(
-            content: Text(
-              'The recording in progress was lost when the studio '
-              'closed — please record that line again.',
-            ),
-            duration: Duration(seconds: 6),
-          ),
-        );
-        return;
-      }
-      await _registerTake(
-        path: path,
-        line: line,
-        character: character,
-        notifier: notifier,
-        productionId: productionId,
-        durationMs: durationMs,
-      );
-      rootScaffoldMessengerKey.currentState?.showAutoToast(
-        SnackBar(
-          content: Text(
-            'Saved the take for ${character.toUpperCase()} that was '
-            'still recording when you left the studio.',
-          ),
-        ),
-      );
+      await recorder?.dispose();
     } catch (e) {
       DebugLogService.instance.logError(
         LogCategory.error,
-        'Studio: saving the in-progress take on close failed',
+        'Studio: recorder could not be released',
         e,
       );
-      rootScaffoldMessengerKey.currentState?.showAutoToast(
-        SnackBar(
-          content: Text("Couldn't save the recording that was in progress: $e"),
-          duration: const Duration(seconds: 6),
-        ),
-      );
-    } finally {
-      await recorder.dispose();
     }
   }
 
-  /// Register a finished take locally and queue it for the cast.
-  ///
-  /// Deliberately takes the notifier/production instead of reading `ref`: it
-  /// also runs from [dispose], after this widget's ref is gone.
-  Future<void> _registerTake({
-    required String path,
-    required ScriptLine line,
-    required String character,
-    required RecordingsNotifier notifier,
-    required String? productionId,
-    required int durationMs,
-  }) async {
-    // Re-recording reuses the same filename — drop any stale loudness gain.
-    AudioLevelService.instance.invalidate(path);
-    final recording = Recording(
-      id: const Uuid().v4(),
-      scriptLineId: line.id,
-      character: character,
-      localPath: path,
-      durationMs: durationMs,
-      recordedAt: DateTime.now(),
-    );
-    await notifier.add(recording);
+  /// Stop + save a take whose screen is already gone. Runs detached from the
+  /// widget, so failures go to the log and the app-wide messenger.
+  static Future<void> _finishTakeAfterDispose(
+    StudioTake take,
+    StudioRecorder recorder,
+    int durationMs,
+  ) async {
+    String message;
+    try {
+      await take.finish(recorder, durationMs);
+      message =
+          'Saved the ${take.character.toUpperCase()} line you were '
+          'recording when you left the studio.';
+      unawaited(take.keepNew());
+    } on StudioTakeException catch (e) {
+      message = e.message;
+    } finally {
+      await _releaseRecorder(recorder);
+    }
+    _toast(message);
+  }
 
-    if (productionId == null) return;
+  /// The app-wide messenger, not this screen's: the message has to be seen
+  /// even when the actor has already moved to another screen.
+  static void _toast(String message) =>
+      rootScaffoldMessengerKey.currentState?.showAutoToast(
+        SnackBar(content: Text(message), duration: const Duration(seconds: 6)),
+      );
 
-    // Upload to cloud via sync queue
-    SyncQueue.instance.enqueue(
-      productionId: productionId,
-      characterName: character,
-      lineId: line.id,
-      recordingId: recording.id,
-      localPath: path,
-      durationMs: durationMs,
-      recordedAt: recording.recordedAt,
-    );
+  /// Work out this character's lines, and keep the actor on the line they
+  /// were on when the script has changed underneath them.
+  void _refreshLines(
+    ParsedScript script,
+    String character,
+    Map<String, Recording> recordings,
+  ) {
+    if (_character == character && identical(_myLinesScript, script)) return;
+    final currentId = _currentLineIdx < _myLines.length
+        ? _myLines[_currentLineIdx].id
+        : null;
+    final sameCharacter = _character == character;
+    _myLinesScript = script;
+    _character = character;
+    _myLines = script.linesForCharacter(character);
 
-    // STT adaptation is ancillary. The take is already durable locally and
-    // queued for upload, so adaptation failure must not turn its UI into a
-    // false "save failed" outcome.
-    await persistSttSampleBestEffort(
-      () => _sttAdaptation.addSample(
-        productionId: productionId,
-        actorId: character,
-        audioPath: path,
-        transcript: line.text,
-        durationMs: durationMs,
-      ),
-    );
+    var index = -1;
+    if (_openedOnce && sameCharacter) {
+      index = _myLines.indexWhere((l) => l.id == currentId);
+      if (index < 0) index = _currentLineIdx; // that line was removed
+    } else {
+      if (_openOnLineId != null) {
+        index = _myLines.indexWhere((l) => l.id == _openOnLineId);
+      }
+      if (index < 0) {
+        index = _myLines.indexWhere((l) => !recordings.containsKey(l.id));
+      }
+      _openedOnce = true;
+    }
+    _currentLineIdx = _myLines.isEmpty
+        ? 0
+        : index.clamp(0, _myLines.length - 1);
+    if (_myLines.isNotEmpty && _myLines[_currentLineIdx].id != currentId) {
+      _status = recordings.containsKey(_myLines[_currentLineIdx].id)
+          ? RecordingStatus.recorded
+          : RecordingStatus.idle;
+    }
   }
 
   @override
   Widget build(BuildContext context) {
-    final script = ref.watch(currentScriptProvider);
-    final character = ref.watch(recordingCharacterProvider);
+    final watchedScript = ref.watch(currentScriptProvider);
+    final watchedCharacter = ref.watch(recordingCharacterProvider);
+    final recordings = ref.watch(recordingsProvider);
 
-    // Kept fresh here so a take can still be saved after this widget is gone
-    // (see [_recordingsNotifier]).
-    _recordingsNotifier = ref.read(recordingsProvider.notifier);
-    _productionId = ref.read(currentProductionProvider)?.id;
+    // Postpone any change of script while a take is being recorded or saved.
+    final frozen = _take != null;
+    final script = frozen ? _myLinesScript : watchedScript;
+    final character = frozen ? _character : watchedCharacter;
 
     if (script == null || character == null) {
       return Scaffold(
@@ -280,17 +265,16 @@ class _RecordingStudioScreenState extends ConsumerState<RecordingStudioScreen> {
     if (_initError != null) {
       return Scaffold(
         appBar: AppBar(title: const Text('Recording Studio')),
-        body: Center(child: Text(_initError!)),
+        body: Center(
+          child: Padding(
+            padding: const EdgeInsets.all(24),
+            child: Text(_initError!, textAlign: TextAlign.center),
+          ),
+        ),
       );
     }
 
-    // Memoized: build() ticks at 10 Hz while recording (the duration timer),
-    // and linesForCharacter walks the whole script per call.
-    if (_character != character || _myLinesScript != script) {
-      _myLinesScript = script;
-      _myLines = script.linesForCharacter(character);
-    }
-    _character = character;
+    if (!frozen) _refreshLines(script, character, recordings);
 
     if (_myLines.isEmpty) {
       return Scaffold(
@@ -299,64 +283,72 @@ class _RecordingStudioScreenState extends ConsumerState<RecordingStudioScreen> {
       );
     }
 
-    final recordings = ref.watch(recordingsProvider);
     final recordedCount = _myLines
         .where((l) => recordings.containsKey(l.id))
         .length;
-    final progress = _myLines.isEmpty ? 0.0 : recordedCount / _myLines.length;
+    final progress = recordedCount / _myLines.length;
     final currentLine = _myLines[_currentLineIdx];
-    final hasRecording =
-        recordings.containsKey(currentLine.id) ||
-        _status == RecordingStatus.recorded ||
-        _status == RecordingStatus.playing;
+    final hasRecording = recordings.containsKey(currentLine.id);
 
     final charIdx = script.characters.indexWhere((c) => c.name == character);
     final charColor = charIdx >= 0
         ? AppTheme.colorForCharacter(charIdx)
         : Colors.blue;
 
-    return Scaffold(
-      backgroundColor: Colors.black,
-      body: SafeArea(
-        child: Column(
-          children: [
-            // Top bar
-            _buildTopBar(context, character, progress, recordedCount),
-            // Progress bar
-            LinearProgressIndicator(
-              value: progress,
-              backgroundColor: Colors.grey[900],
-              color: charColor,
-            ),
-            const SizedBox(height: 8),
-            // Context: previous lines
-            Expanded(
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 20),
-                child: Column(
-                  children: [
-                    // Previous 2 lines for context
-                    _buildContextLines(context, script, charColor),
-                    const Spacer(),
-                    // Current line (big)
-                    _buildCurrentLine(context, currentLine, charColor),
-                    const Spacer(),
-                    // Recording controls
-                    _buildRecordingControls(
-                      context,
-                      currentLine,
-                      hasRecording,
-                      charColor,
-                    ),
-                    const SizedBox(height: 16),
-                    // Navigation
-                    _buildNavigation(context, hasRecording, charColor),
-                    const SizedBox(height: 16),
-                  ],
+    return PopScope(
+      // A take in progress is saved before the screen closes.
+      canPop: _take == null && !_starting,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) unawaited(_leave());
+      },
+      child: Scaffold(
+        backgroundColor: Colors.black,
+        body: SafeArea(
+          child: Column(
+            children: [
+              // Top bar
+              _buildTopBar(context, character, recordedCount),
+              // Progress bar
+              LinearProgressIndicator(
+                value: progress,
+                backgroundColor: Colors.grey[900],
+                color: charColor,
+                semanticsLabel: 'Lines recorded',
+              ),
+              const SizedBox(height: 8),
+              Expanded(
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 20),
+                  child: LayoutBuilder(
+                    builder: (context, box) {
+                      // Little room (landscape, or large text): what remains
+                      // above the controls belongs to the line itself.
+                      final roomy =
+                          box.maxHeight /
+                              MediaQuery.textScalerOf(context).scale(1) >=
+                          420;
+                      return Column(
+                        children: [
+                          if (roomy)
+                            _buildContextLines(context, script, charColor),
+                          Expanded(child: _buildLine(currentLine, charColor)),
+                          SizedBox(height: roomy ? 16 : 4),
+                          // Pinned: always on screen however long the line is
+                          if (_undecided != null)
+                            _buildTakeChoice(context, charColor)
+                          else
+                            _buildRecordingControls(hasRecording, charColor),
+                          SizedBox(height: roomy ? 16 : 4),
+                          _buildNavigation(charColor),
+                          SizedBox(height: roomy ? 16 : 0),
+                        ],
+                      );
+                    },
+                  ),
                 ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );
@@ -365,7 +357,6 @@ class _RecordingStudioScreenState extends ConsumerState<RecordingStudioScreen> {
   Widget _buildTopBar(
     BuildContext context,
     String character,
-    double progress,
     int recordedCount,
   ) {
     return Padding(
@@ -374,7 +365,8 @@ class _RecordingStudioScreenState extends ConsumerState<RecordingStudioScreen> {
         children: [
           IconButton(
             icon: const Icon(Icons.close, color: Colors.white70),
-            onPressed: () => context.pop(),
+            tooltip: 'Close',
+            onPressed: _leave,
           ),
           Expanded(
             child: Column(
@@ -382,6 +374,8 @@ class _RecordingStudioScreenState extends ConsumerState<RecordingStudioScreen> {
               children: [
                 Text(
                   'Recording: $character',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
                   style: const TextStyle(
                     color: Colors.white,
                     fontWeight: FontWeight.bold,
@@ -390,22 +384,23 @@ class _RecordingStudioScreenState extends ConsumerState<RecordingStudioScreen> {
                 ),
                 Text(
                   '$recordedCount / ${_myLines.length} lines recorded',
-                  style: TextStyle(color: Colors.grey[500], fontSize: 12),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(color: Colors.grey[400], fontSize: 12),
                 ),
               ],
             ),
           ),
           Text(
             '${_currentLineIdx + 1} / ${_myLines.length}',
-            style: TextStyle(color: Colors.grey[500], fontSize: 12),
+            style: TextStyle(color: Colors.grey[400], fontSize: 12),
           ),
         ],
       ),
     );
   }
 
-  // line.id → full-script index, built once per script — _buildContextLines
-  // runs on every build, which ticks at 10 Hz while recording.
+  // line.id → full-script index, built once per script.
   Map<String, int>? _fullIdxById;
   ParsedScript? _fullIdxScript;
 
@@ -431,9 +426,7 @@ class _RecordingStudioScreenState extends ConsumerState<RecordingStudioScreen> {
       }
     }
 
-    if (contextLines.isEmpty) {
-      return const SizedBox(height: 60);
-    }
+    if (contextLines.isEmpty) return const SizedBox.shrink();
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -441,41 +434,51 @@ class _RecordingStudioScreenState extends ConsumerState<RecordingStudioScreen> {
         final isMe = isSelectedActorContextLine(line, _character);
         return Padding(
           padding: const EdgeInsets.symmetric(vertical: 4),
-          child: Opacity(
-            opacity: 0.4,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  isMe ? 'YOU' : line.character,
-                  style: TextStyle(
-                    color: isMe ? charColor : Colors.grey,
-                    fontSize: 11,
-                    fontWeight: FontWeight.bold,
-                  ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(
+                isMe ? 'YOU' : line.character,
+                style: TextStyle(
+                  color: isMe ? charColor : Colors.grey[400],
+                  fontSize: 12,
+                  fontWeight: FontWeight.bold,
                 ),
-                Text(
-                  line.text,
-                  style: const TextStyle(color: Colors.white, fontSize: 13),
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                ),
-              ],
-            ),
+              ),
+              Text(
+                line.text,
+                style: TextStyle(color: Colors.grey[400], fontSize: 13),
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ],
           ),
         );
       }).toList(),
     );
   }
 
-  Widget _buildCurrentLine(
-    BuildContext context,
-    ScriptLine line,
-    Color charColor,
-  ) {
+  /// The line to read, centred when it fits and scrolling when it does not.
+  Widget _buildLine(ScriptLine line, Color charColor) {
+    return LayoutBuilder(
+      builder: (context, box) => Scrollbar(
+        // A new line gets a new scroll view, so it always starts at the top.
+        key: ValueKey(line.id),
+        child: SingleChildScrollView(
+          primary: true,
+          child: ConstrainedBox(
+            constraints: BoxConstraints(minHeight: box.maxHeight),
+            child: Center(child: _buildCurrentLine(line, charColor)),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildCurrentLine(ScriptLine line, Color charColor) {
     return Container(
       width: double.infinity,
-      padding: const EdgeInsets.all(24),
+      padding: const EdgeInsets.all(20),
       decoration: BoxDecoration(
         color: charColor.withValues(alpha: 0.1),
         borderRadius: BorderRadius.circular(16),
@@ -491,7 +494,7 @@ class _RecordingStudioScreenState extends ConsumerState<RecordingStudioScreen> {
                 '(${line.stageDirection})',
                 style: TextStyle(
                   fontStyle: FontStyle.italic,
-                  color: Colors.grey[500],
+                  color: Colors.grey[400],
                   fontSize: 14,
                 ),
               ),
@@ -504,107 +507,180 @@ class _RecordingStudioScreenState extends ConsumerState<RecordingStudioScreen> {
               height: 1.5,
             ),
           ),
-          if (_status == RecordingStatus.recording) ...[
-            const SizedBox(height: 12),
-            Row(
-              children: [
-                const Icon(
-                  Icons.fiber_manual_record,
-                  color: Colors.red,
-                  size: 12,
-                ),
-                const SizedBox(width: 6),
-                ValueListenableBuilder<Duration>(
-                  valueListenable: _recordingDuration,
-                  builder: (context, d, _) => Text(
-                    _formatDuration(d),
-                    style: const TextStyle(color: Colors.red, fontSize: 14),
-                  ),
-                ),
-              ],
-            ),
-          ],
         ],
       ),
     );
   }
 
-  Widget _buildRecordingControls(
-    BuildContext context,
-    ScriptLine line,
-    bool hasRecording,
-    Color charColor,
-  ) {
-    return Row(
-      mainAxisAlignment: MainAxisAlignment.center,
+  Widget _buildRecordingControls(bool hasRecording, Color charColor) {
+    final recording = _status == RecordingStatus.recording;
+    final playing = _status == RecordingStatus.playing;
+    final busy = _starting || _saving != null || _moving;
+    return Column(
       children: [
-        // Play existing recording
-        if (hasRecording && _status != RecordingStatus.recording) ...[
-          _circleButton(
-            icon: _status == RecordingStatus.playing
-                ? Icons.stop
-                : Icons.play_arrow,
-            color: Colors.white70,
-            size: 48,
-            onTap: _status == RecordingStatus.playing
-                ? _stopPlayback
-                : _playRecording,
+        if (recording) ...[
+          Semantics(
+            liveRegion: true,
+            label: 'Recording',
+            child: ExcludeSemantics(
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  const Icon(
+                    Icons.fiber_manual_record,
+                    color: Colors.redAccent,
+                    size: 12,
+                  ),
+                  const SizedBox(width: 6),
+                  ValueListenableBuilder<Duration>(
+                    valueListenable: _recordingDuration,
+                    builder: (context, d, _) => Text(
+                      _formatDuration(d),
+                      style: const TextStyle(
+                        color: Colors.redAccent,
+                        fontSize: 14,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
           ),
-          const SizedBox(width: 24),
+          const SizedBox(height: 4),
         ],
-        // Record button
-        _circleButton(
-          icon: _status == RecordingStatus.recording ? Icons.stop : Icons.mic,
-          color: _status == RecordingStatus.recording ? Colors.red : charColor,
-          size: 72,
-          onTap: _status == RecordingStatus.recording
-              ? _stopRecording
-              : _startRecording,
-          filled: true,
+        Row(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            // Play existing recording
+            if (hasRecording && !recording) ...[
+              _circleButton(
+                icon: playing ? Icons.stop : Icons.play_arrow,
+                label: playing ? 'Stop playing' : 'Play recording',
+                color: Colors.white70,
+                size: 48,
+                onTap: busy
+                    ? null
+                    : playing
+                    ? _stopPlayback
+                    : _playRecording,
+              ),
+              const SizedBox(width: 24),
+            ],
+            // Record button
+            _circleButton(
+              icon: recording ? Icons.stop : Icons.mic,
+              label: recording
+                  ? 'Stop recording'
+                  : hasRecording
+                  ? 'Record again'
+                  : 'Record',
+              color: recording ? Colors.redAccent : charColor,
+              size: 72,
+              onTap: busy
+                  ? null
+                  : recording
+                  ? _stopRecording
+                  : _startRecording,
+              filled: true,
+            ),
+            // Keeps the record button in the middle when Play is beside it.
+            if (hasRecording && !recording) const SizedBox(width: 72),
+          ],
         ),
-        if (hasRecording && _status != RecordingStatus.recording) ...[
-          const SizedBox(width: 24),
-          // Re-record
-          _circleButton(
-            icon: Icons.refresh,
-            color: Colors.white70,
-            size: 48,
-            onTap: _startRecording,
-          ),
-        ],
       ],
     );
   }
 
-  Widget _buildNavigation(
-    BuildContext context,
-    bool hasRecording,
-    Color charColor,
-  ) {
+  /// After a re-recording: the line has two takes until the actor picks one.
+  Widget _buildTakeChoice(BuildContext context, Color charColor) {
+    final choice = _undecided!;
+    final busy = _moving || _saving != null;
+    final playing = _status == RecordingStatus.playing;
+    final plain = TextButton.styleFrom(foregroundColor: Colors.white);
+    return Column(
+      children: [
+        Semantics(
+          liveRegion: true,
+          child: const Text(
+            'New take saved. Which one do you want to keep?',
+            textAlign: TextAlign.center,
+            style: TextStyle(color: Colors.white, fontSize: 14),
+          ),
+        ),
+        const SizedBox(height: 4),
+        Wrap(
+          alignment: WrapAlignment.center,
+          spacing: 8,
+          children: [
+            if (playing)
+              TextButton.icon(
+                onPressed: _stopPlayback,
+                icon: const Icon(Icons.stop),
+                label: const Text('Stop'),
+                style: plain,
+              )
+            else ...[
+              TextButton.icon(
+                onPressed: busy ? null : () => _play(choice.saved!),
+                icon: const Icon(Icons.play_arrow),
+                label: const Text('New'),
+                style: plain,
+              ),
+              TextButton.icon(
+                onPressed: busy ? null : () => _play(choice.previous!),
+                icon: const Icon(Icons.play_arrow),
+                label: const Text('Old'),
+                style: plain,
+              ),
+            ],
+            OutlinedButton(
+              onPressed: busy ? null : () => _choose(keepNew: false),
+              style: OutlinedButton.styleFrom(foregroundColor: Colors.white),
+              child: const Text('Keep old'),
+            ),
+            FilledButton(
+              onPressed: busy ? null : () => _choose(keepNew: true),
+              child: const Text('Keep new'),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+
+  Widget _buildNavigation(Color charColor) {
+    final busy = _starting || _moving;
     return Row(
       mainAxisAlignment: MainAxisAlignment.spaceBetween,
       children: [
-        // Previous
-        TextButton.icon(
-          onPressed: _currentLineIdx > 0 ? _previousLine : null,
-          icon: const Icon(Icons.chevron_left),
-          label: const Text('Previous'),
-          style: TextButton.styleFrom(foregroundColor: Colors.white70),
+        // Flexible + scaleDown: both labels fit a 320 pt phone at the
+        // largest text sizes.
+        Flexible(
+          child: FittedBox(
+            fit: BoxFit.scaleDown,
+            child: TextButton.icon(
+              onPressed: !busy && _currentLineIdx > 0
+                  ? () => _moveBy(-1)
+                  : null,
+              icon: const Icon(Icons.chevron_left),
+              label: const Text('Previous'),
+              style: TextButton.styleFrom(foregroundColor: Colors.white70),
+            ),
+          ),
         ),
-        // Skip
-        TextButton(
-          onPressed: _currentLineIdx < _myLines.length - 1
-              ? () => _goToLine(_currentLineIdx + 1)
-              : null,
-          style: TextButton.styleFrom(foregroundColor: Colors.grey[600]),
-          child: const Text('Skip'),
-        ),
-        // Next
-        TextButton.icon(
-          onPressed: _currentLineIdx < _myLines.length - 1 ? _nextLine : null,
-          icon: const Text('Next'),
-          label: const Icon(Icons.chevron_right),
-          style: TextButton.styleFrom(foregroundColor: charColor),
+        Flexible(
+          child: FittedBox(
+            fit: BoxFit.scaleDown,
+            child: TextButton.icon(
+              onPressed: !busy && _currentLineIdx < _myLines.length - 1
+                  ? () => _moveBy(1)
+                  : null,
+              iconAlignment: IconAlignment.end,
+              icon: const Icon(Icons.chevron_right),
+              label: const Text('Next'),
+              style: TextButton.styleFrom(foregroundColor: charColor),
+            ),
+          ),
         ),
       ],
     );
@@ -612,22 +688,27 @@ class _RecordingStudioScreenState extends ConsumerState<RecordingStudioScreen> {
 
   Widget _circleButton({
     required IconData icon,
+    required String label,
     required Color color,
     required double size,
-    required VoidCallback onTap,
+    required VoidCallback? onTap,
     bool filled = false,
   }) {
-    return GestureDetector(
-      onTap: onTap,
-      child: Container(
-        width: size,
-        height: size,
-        decoration: BoxDecoration(
-          color: filled ? color.withValues(alpha: 0.2) : Colors.grey[900],
-          shape: BoxShape.circle,
-          border: Border.all(color: color, width: filled ? 3 : 1),
-        ),
-        child: Icon(icon, color: color, size: size * 0.45),
+    return IconButton(
+      onPressed: onTap,
+      tooltip: label,
+      icon: Icon(icon),
+      iconSize: size * 0.45,
+      style: IconButton.styleFrom(
+        fixedSize: Size.square(size),
+        padding: EdgeInsets.zero,
+        shape: const CircleBorder(),
+        side: BorderSide(color: color, width: filled ? 3 : 1),
+        foregroundColor: color,
+        disabledForegroundColor: color.withValues(alpha: 0.5),
+        backgroundColor: filled
+            ? color.withValues(alpha: 0.2)
+            : Colors.grey[900],
       ),
     );
   }
@@ -635,43 +716,60 @@ class _RecordingStudioScreenState extends ConsumerState<RecordingStudioScreen> {
   // ── Recording Actions ─────────────────────────────────
 
   Future<void> _startRecording() async {
-    if (_recorder == null) return;
+    final recorder = _recorder;
+    final character = _character;
+    if (recorder == null || character == null) return;
+    if (_starting || _take != null || _undecided != null) return;
 
-    if (_status == RecordingStatus.playing) {
-      await _player?.stop();
-    }
-
-    final hasPermission = await _recorder!.hasPermission();
-    if (!hasPermission) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showAutoToast(
-          const SnackBar(content: Text('Microphone permission required')),
-        );
-      }
-      return;
-    }
-
-    final dir = await getApplicationDocumentsDirectory();
-    final recordingsDir = Directory(p.join(dir.path, 'recordings'));
-    if (!recordingsDir.existsSync()) {
-      recordingsDir.createSync(recursive: true);
-    }
-
+    // Bound here, at the tap. See [StudioTake].
     final line = _myLines[_currentLineIdx];
-    final filePath = p.join(
-      recordingsDir.path,
-      '${line.id}${AppConstants.audioExtension}',
-    );
+    final production = ref.read(currentProductionProvider);
+    final notifier = ref.read(recordingsProvider.notifier);
+    final queue = ref.read(recordingUploadQueueProvider);
+    final previous = ref.read(recordingsProvider)[line.id];
 
+    setState(() => _starting = true);
+    String? partialPath;
     try {
-      await _recorder!.start(
-        const RecordConfig(
-          encoder: AudioEncoder.aacLc,
-          sampleRate: AppConstants.sampleRate,
-          bitRate: 128000,
-        ),
-        path: filePath,
+      if (_status == RecordingStatus.playing) await _player?.stop();
+
+      if (!await recorder.hasPermission()) {
+        if (!mounted) return;
+        setState(() => _status = _restingStatus(line.id));
+        unawaited(_explainMicrophone());
+        return;
+      }
+
+      final directory = await RecordingPaths.directory();
+      partialPath = p.join(
+        directory.path,
+        RecordingPaths.partialFileName(line.id),
       );
+      await recorder.start(partialPath);
+      if (!mounted) {
+        // The studio closed while the recorder was starting.
+        await recorder.stop();
+        await File(partialPath).delete();
+        return;
+      }
+      _take = StudioTake(
+        line: line,
+        character: character,
+        productionId: production?.id,
+        shared: isSharedProduction(production),
+        partialPath: partialPath,
+        previous: previous,
+        recordings: notifier,
+        queue: queue,
+        adaptation: _sttAdaptation,
+      );
+      _recordingDuration.value = Duration.zero;
+      _durationTimer = Timer.periodic(const Duration(milliseconds: 100), (_) {
+        if (mounted) {
+          _recordingDuration.value += const Duration(milliseconds: 100);
+        }
+      });
+      _status = RecordingStatus.recording;
     } catch (e) {
       DebugLogService.instance.logError(
         LogCategory.error,
@@ -679,184 +777,219 @@ class _RecordingStudioScreenState extends ConsumerState<RecordingStudioScreen> {
         e,
       );
       if (mounted) {
+        _status = _restingStatus(line.id);
         ScaffoldMessenger.of(context).showAutoToast(
-          SnackBar(content: Text("Couldn't start recording: $e")),
+          const SnackBar(
+            content: Text(
+              "Couldn't start recording. Check that no other app is using "
+              'the microphone, then try again.',
+            ),
+          ),
         );
       }
-      return;
-    }
-
-    // Closing the studio during the permission prompt / recorder start
-    // disposes the State; stop the recorder we just started and bail.
-    if (!mounted) {
-      try {
-        await _recorder?.stop();
-      } catch (_) {}
-      return;
-    }
-
-    _currentRecordingPath = filePath;
-    _recordingDuration.value = Duration.zero;
-    _durationTimer = Timer.periodic(const Duration(milliseconds: 100), (_) {
+    } finally {
+      _starting = false;
       if (mounted) {
-        _recordingDuration.value += const Duration(milliseconds: 100);
+        setState(() {});
+      } else {
+        await _releaseRecorder(recorder);
       }
-    });
-
-    setState(() => _status = RecordingStatus.recording);
+    }
   }
 
-  Future<void> _stopRecording() async {
+  RecordingStatus _restingStatus(String lineId) =>
+      ref.read(recordingsProvider).containsKey(lineId)
+      ? RecordingStatus.recorded
+      : RecordingStatus.idle;
+
+  /// Nothing the app already ships can open the system settings, so say
+  /// where to go instead.
+  Future<void> _explainMicrophone() => showDialog<void>(
+    context: context,
+    builder: (context) => AlertDialog(
+      title: const Text('CastCircle needs the microphone'),
+      content: SingleChildScrollView(
+        child: Text(
+          'To record your lines, allow microphone access:\n\n'
+          '${Platform.isAndroid
+              ? 'Open Settings, then Apps, CastCircle, '
+                    'Permissions, and allow Microphone.'
+              : Platform.isMacOS
+              ? 'Open System Settings, then Privacy & Security, '
+                    'Microphone, and turn on CastCircle.'
+              : 'Open Settings, find CastCircle in the list of apps, '
+                    'and turn on Microphone.'}\n\n'
+          'Then come back and tap the microphone again.',
+        ),
+      ),
+      actions: [
+        FilledButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('OK'),
+        ),
+      ],
+    ),
+  );
+
+  /// Stop and save the take in progress. False when it could not be saved.
+  Future<bool> _stopRecording() {
+    final running = _saving;
+    if (running != null) return running;
+    final saving = _saving = _saveTake().whenComplete(() {
+      _saving = null;
+      // dispose() ran during the save and left the recorder to us.
+      if (mounted) {
+        setState(() {});
+      } else {
+        unawaited(_releaseRecorder(_recorder));
+      }
+    });
+    setState(() {});
+    return saving;
+  }
+
+  Future<bool> _saveTake() async {
+    final take = _take;
+    final recorder = _recorder;
+    if (take == null || recorder == null) return true;
     _durationTimer?.cancel();
 
-    // Snapshot what the save needs before the first await: the user can leave
-    // the studio while stop() is running, and everything below must still work
-    // with this widget gone.
-    final line = _myLines[_currentLineIdx];
-    final character = _character;
-    final notifier = _recordingsNotifier;
-    final productionId = _productionId;
-    final durationMs = _recordingDuration.value.inMilliseconds;
-
-    String? path;
-    _stopInFlight =
-        true; // dispose() must leave the recorder alone until we're done
+    var saved = false;
     try {
-      path = await _recorder?.stop();
-    } catch (e) {
-      DebugLogService.instance.logError(
-        LogCategory.error,
-        'Studio: recorder.stop failed',
-        e,
-      );
-    } finally {
-      _stopInFlight = false;
-      // dispose() ran during the stop and deferred the recorder to us.
-      if (!mounted) _recorder?.dispose();
+      await take.finish(recorder, _recordingDuration.value.inMilliseconds);
+      saved = true;
+    } on StudioTakeException catch (e) {
+      _toast(e.message);
     }
-
-    if (path == null) {
-      // Nothing was saved — say so instead of staying stuck on "recording".
-      DebugLogService.instance.logError(
-        LogCategory.error,
-        'Studio: recorder.stop returned no file',
-      );
-      rootScaffoldMessengerKey.currentState?.showAutoToast(
-        const SnackBar(
-          content: Text('Recording failed — nothing was saved. Try again.'),
-        ),
-      );
-      if (mounted) setState(() => _status = RecordingStatus.idle);
-      return;
+    _take = null;
+    if (!mounted) {
+      if (saved) unawaited(take.keepNew());
+      return saved;
     }
-
-    // Registering the take is NOT conditional on the screen still being
-    // mounted: stopping and immediately navigating away used to leave the
-    // audio on disk, unregistered and never queued — castmates never heard it
-    // and nothing was logged. Only the setState calls need the guard.
-    if (character == null || notifier == null) {
-      DebugLogService.instance.logError(
-        LogCategory.error,
-        'Studio: no character selected — take at $path not registered',
-      );
-      rootScaffoldMessengerKey.currentState?.showAutoToast(
-        const SnackBar(
-          content: Text("Couldn't save the recording — no character selected."),
-        ),
-      );
-      if (mounted) setState(() => _status = RecordingStatus.idle);
-      return;
+    if (saved) {
+      if (take.previous != null) {
+        _undecided = take;
+      } else {
+        unawaited(take.keepNew());
+      }
     }
+    _status = _restingStatus(take.line.id);
+    return saved;
+  }
 
-    try {
-      await _registerTake(
-        path: path,
-        line: line,
-        character: character,
-        notifier: notifier,
-        productionId: productionId,
-        durationMs: durationMs,
-      );
-    } catch (e) {
-      DebugLogService.instance.logError(
-        LogCategory.error,
-        'Studio: saving the take failed for ${line.id}',
-        e,
-      );
-      // The app-wide messenger, not this screen's: the failure has to be seen
-      // even when the user has already navigated away.
-      rootScaffoldMessengerKey.currentState?.showAutoToast(
-        SnackBar(
-          content: Text("Couldn't save that take: $e"),
-          duration: const Duration(seconds: 6),
-        ),
-      );
-      if (mounted) setState(() => _status = RecordingStatus.idle);
-      return;
-    }
-
+  /// Settle a pending "keep new / keep old". True when nothing is pending.
+  Future<bool> _choose({required bool keepNew}) async {
+    final choice = _undecided;
+    if (choice == null) return true;
+    if (_status == RecordingStatus.playing) await _player?.stop();
+    final current = mounted
+        ? ref.read(recordingsProvider)[choice.line.id]
+        : null;
+    if (!identical(_undecided, choice)) return true; // settled meanwhile
+    _undecided = null;
     if (mounted) setState(() => _status = RecordingStatus.recorded);
+    if (keepNew) {
+      await choice.keepNew();
+      return true;
+    }
+    try {
+      await choice.keepOld(current);
+      return true;
+    } on StudioTakeException catch (e) {
+      _undecided = mounted ? choice : null;
+      if (mounted) setState(() {});
+      _toast(e.message);
+      return false;
+    }
   }
 
   Future<void> _playRecording() async {
-    final line = _myLines[_currentLineIdx];
-    final recordings = ref.read(recordingsProvider);
-    final recording = recordings[line.id];
+    final recording = ref.read(
+      recordingsProvider,
+    )[_myLines[_currentLineIdx].id];
+    if (recording != null) await _play(recording);
+  }
 
-    final path = _currentRecordingPath ?? recording?.localPath;
-    if (path == null) return;
-
+  Future<void> _play(Recording recording) async {
+    final path = recording.localPath;
     try {
       // The recorder leaves iOS in the .record category; without this the
       // player runs silently. Force a playback session first.
       await PlaybackSession.ensurePlayback();
       await _player!.setFilePath(path);
-      final speed = ref.read(playbackSpeedProvider);
-      await _player!.setSpeed(speed);
+      if (!mounted) return;
+      await _player!.setSpeed(ref.read(playbackSpeedProvider));
       await _player!.setVolume(
         await AudioLevelService.instance.volumeFor(path),
       );
+      if (!mounted) return;
       setState(() => _status = RecordingStatus.playing);
       await _player!.play();
     } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showAutoToast(SnackBar(content: Text('Playback error: $e')));
-      }
+      DebugLogService.instance.logError(
+        LogCategory.error,
+        'Studio: playback failed',
+        e,
+      );
+      if (!mounted) return;
+      setState(() => _status = RecordingStatus.recorded);
+      ScaffoldMessenger.of(context).showAutoToast(
+        const SnackBar(
+          content: Text("Couldn't play that take. Try recording it again."),
+        ),
+      );
     }
   }
 
   Future<void> _stopPlayback() async {
     await _player?.stop();
-    setState(() => _status = RecordingStatus.recorded);
+    if (mounted) setState(() => _status = RecordingStatus.recorded);
   }
 
-  void _nextLine() {
-    if (_currentLineIdx < _myLines.length - 1) {
-      _goToLine(_currentLineIdx + 1);
+  /// Save whatever is in progress. False when the actor should stay, because
+  /// the take could not be saved and they have been told so.
+  Future<bool> _settleTake() async {
+    if (_take != null || _saving != null) {
+      if (!await _stopRecording()) return false;
     }
+    return _choose(keepNew: true);
   }
 
-  void _previousLine() {
-    if (_currentLineIdx > 0) {
-      _goToLine(_currentLineIdx - 1);
-    }
-  }
-
-  void _goToLine(int index) {
-    _player?.stop();
-    _durationTimer?.cancel();
-    setState(() {
-      _currentLineIdx = index;
-      _currentRecordingPath = null;
-      // Check if this line already has a recording
-      final line = _myLines[index];
+  /// Previous / Next. During a recording this means "stop, save, move on".
+  Future<void> _moveBy(int step) async {
+    if (_moving || _starting) return;
+    setState(() => _moving = true);
+    try {
+      final settled = await _settleTake();
+      if (!mounted || !settled) return;
+      await _player?.stop();
+      if (!mounted) return;
+      final script = ref.read(currentScriptProvider);
+      final character = ref.read(recordingCharacterProvider);
+      if (script == null || character == null) return;
+      // Pick up a script refresh that waited for the take, before counting.
       final recordings = ref.read(recordingsProvider);
-      _status = recordings.containsKey(line.id)
-          ? RecordingStatus.recorded
-          : RecordingStatus.idle;
-    });
+      _refreshLines(script, character, recordings);
+      if (_myLines.isEmpty) return;
+      _currentLineIdx = (_currentLineIdx + step).clamp(0, _myLines.length - 1);
+      _status = _restingStatus(_myLines[_currentLineIdx].id);
+    } finally {
+      _moving = false;
+      if (mounted) setState(() {});
+    }
+  }
+
+  /// Close the studio, saving a take in progress first.
+  Future<void> _leave() async {
+    if (_moving || _starting) return;
+    setState(() => _moving = true);
+    try {
+      if (!await _settleTake()) return;
+    } finally {
+      _moving = false;
+      if (mounted) setState(() {});
+    }
+    if (mounted) Navigator.of(context).pop();
   }
 
   String _formatDuration(Duration d) {

@@ -163,4 +163,89 @@ void main() {
     expect(find.text('Flagged line 1 of 1'), findsNothing);
     await tester.pump(const Duration(seconds: 6)); // drain the toast timer
   });
+
+  testWidgets('Undo in the sheet brings the removed line back', (tester) async {
+    await openSheet(tester, [
+      _line('1', 'She is tolerable, but not handsome enough', 3),
+      _line('2', 'I would not be so fastidious as you are', 4),
+      _line('3', 'Which do you mean, and what of him?', 5),
+    ]);
+    await tester.tap(find.widgetWithText(FilledButton, 'Next'));
+    await tester.pump();
+    await tester.tap(find.widgetWithText(TextButton, 'Remove'));
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(find.text('Flagged line 2 of 2'), findsOneWidget);
+
+    // The message at the bottom of the screen is behind the sheet.
+    await tester.tap(find.widgetWithText(TextButton, 'Undo').hitTestable());
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(find.text('Flagged line 2 of 3'), findsOneWidget);
+    expect(find.text('Source page 4 — DARCY'), findsOneWidget);
+    expect(find.text('Undo'), findsNothing);
+    await tester.pump(const Duration(seconds: 6));
+  });
+
+  testWidgets('Undo brings a line back into the reviewed script', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(400, 1600);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final lines = [
+      _line('1', 'She is tolerable, but not handsome enough', 3),
+      _line('2', 'I would not be so fastidious as you are', 4),
+      _line(
+        '3',
+        'Notes',
+        4,
+      ).copyWith(reviewStatus: OcrReviewStatus.likelyNotScript),
+      _line(
+        '4',
+        'More notes',
+        4,
+      ).copyWith(reviewStatus: OcrReviewStatus.likelyNotScript),
+    ];
+    OcrReviewResult? result;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Builder(
+          builder: (context) => TextButton(
+            onPressed: () async => result = await Navigator.of(context).push(
+              MaterialPageRoute<OcrReviewResult>(
+                builder: (_) => OcrReviewScreen(lines: lines),
+              ),
+            ),
+            child: const Text('Open'),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('Open'));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('Remove line').first);
+    await tester.pumpAndSettle();
+    expect(find.text('Remove line'), findsOneWidget);
+    await tester.tap(find.text('Undo'));
+    await tester.pumpAndSettle();
+    expect(find.text('Remove line'), findsNWidgets(2));
+
+    await tester.tap(find.text('Likely not script (notes/handwriting)'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('Remove this line').first);
+    await tester.pumpAndSettle();
+    expect(find.text('Remove these (1)'), findsOneWidget);
+    await tester.tap(find.text('Undo'));
+    await tester.pumpAndSettle();
+    expect(find.text('Remove these (2)'), findsOneWidget);
+
+    // Not undone: stays removed, and the offer ends with the screen.
+    await tester.tap(find.byTooltip('Remove this line').first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Done'));
+    await tester.pumpAndSettle();
+    expect(result!.lines.map((l) => l.id), ['1', '2', '4']);
+    expect(find.text('Undo'), findsNothing);
+    await tester.pump(const Duration(seconds: 6));
+  });
 }

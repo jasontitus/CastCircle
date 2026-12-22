@@ -124,6 +124,18 @@ class PaddleOcrChannel {
     }
   }
 
+  /// Give back the memory of the recognition models. They load again with the
+  /// next page. Safe at any time: a document that is being read is finished
+  /// first. The plugins also do this by themselves after a minute without
+  /// work.
+  static Future<void> releaseModels() async {
+    try {
+      await _channel.invokeMethod<void>('releaseModels');
+    } on MissingPluginException {
+      // Nothing is loaded on this platform.
+    }
+  }
+
   /// Start whole-PDF OCR and return a request-scoped operation. Native receives
   /// the generated request ID on start, progress, and cancellation, so an old
   /// import cannot cancel or update a newer one.

@@ -19,10 +19,18 @@ Timer? _hideTimer;
 ///
 /// So we hide it on a timer we control. The SnackBar's own `duration` is still
 /// honoured as the intended lifetime — this just guarantees it is enforced.
+///
+/// The exception is a message with an action, such as Undo, while accessible
+/// navigation is on: there it stays, because the button must not disappear
+/// before it can be reached.
 extension AutoDismissSnackBar on ScaffoldMessengerState {
   void showAutoToast(SnackBar snackBar) {
     showSnackBar(snackBar);
     _hideTimer?.cancel();
+    if (snackBar.action != null &&
+        (MediaQuery.maybeOf(context)?.accessibleNavigation ?? false)) {
+      return;
+    }
     _hideTimer = Timer(snackBar.duration, () {
       // The messenger outlives individual screens, but it can still be gone by
       // the time this fires (app shutting down); hiding twice is a no-op.

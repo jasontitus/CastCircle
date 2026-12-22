@@ -1,6 +1,10 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../../data/models/script_models.dart';
+import '../script_editor/line_editor.dart' show UndoBar;
+import '../script_editor/script_edit.dart' show ScriptUndo;
 import 'pdf_page_view.dart';
 import '../../core/toast.dart';
 
@@ -86,6 +90,8 @@ class _OcrReviewScreenState extends State<OcrReviewScreen> {
 
   @override
   void dispose() {
+    // Not while the tree is being taken down.
+    scheduleMicrotask(ScriptUndo.withdraw);
     for (final c in _controllers.values) {
       c.dispose();
     }
@@ -102,14 +108,25 @@ class _OcrReviewScreenState extends State<OcrReviewScreen> {
   // Memoized current-order view: _contextLinesFor runs once per flagged
   // card inside build, and rebuilding + sorting the whole list per card was
   // O(n²·log n) per frame with hundreds of flagged OCR lines. Invalidated
-  // whenever _removedIds changes (all mutations go through _markRemoved).
+  // whenever _removedIds changes (all mutations go through _remove).
   List<ScriptLine>? _orderedCache;
   Map<String, int>? _orderedIndexCache;
 
-  void _markRemoved(String id) {
-    _removedIds.add(id);
-    _orderedCache = null;
-    _orderedIndexCache = null;
+  /// Take [ids] out of the script and offer an Undo, which also calls
+  /// [onUndone].
+  void _remove(Set<String> ids, String message, {VoidCallback? onUndone}) {
+    void update(VoidCallback change) => setState(() {
+      change();
+      _orderedCache = null;
+      _orderedIndexCache = null;
+    });
+
+    update(() => _removedIds.addAll(ids));
+    ScriptUndo.offer(context, message, () {
+      if (!mounted) return;
+      update(() => _removedIds.removeAll(ids));
+      onUndone?.call();
+    });
   }
 
   List<ScriptLine> get _orderedCurrentLines => _orderedCache ??=
@@ -189,14 +206,16 @@ class _OcrReviewScreenState extends State<OcrReviewScreen> {
         reviewStatus: OcrReviewStatus.ok,
       );
     });
+    // The line leaves the list, which says enough while an Undo for the line
+    // before is still on screen.
+    if (ScriptUndo.current.value != null) return;
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
       ..showAutoToast(const SnackBar(content: Text('Line updated')));
   }
 
-  void _removeLine(ScriptLine line) {
-    setState(() => _markRemoved(line.id));
-  }
+  void _removeLine(ScriptLine line, {VoidCallback? onUndone}) =>
+      _remove({line.id}, 'Line removed', onUndone: onUndone);
 
   /// Confirm + remove a nearby (context) line. Unlike the flagged line's own
   /// "Remove line" button, deleting a neighbour is easy to do by accident while
@@ -230,7 +249,7 @@ class _OcrReviewScreenState extends State<OcrReviewScreen> {
       ),
     );
     if (!mounted || confirmed != true) return;
-    setState(() => _markRemoved(l.id));
+    _removeLine(l);
   }
 
   /// Pins [line]'s source page in the right (detail) pane on wide layouts.
@@ -379,6 +398,10 @@ class _OcrReviewScreenState extends State<OcrReviewScreen> {
                         highlightText: (_origById[current.id] ?? current).text,
                       ),
                     ),
+                    const Padding(
+                      padding: EdgeInsets.symmetric(horizontal: 16),
+                      child: UndoBar(),
+                    ),
                     SafeArea(
                       top: false,
                       child: Padding(
@@ -406,15 +429,19 @@ class _OcrReviewScreenState extends State<OcrReviewScreen> {
                                 foregroundColor: theme.colorScheme.error,
                               ),
                               onPressed: () {
-                                _removeLine(current); // setState on the screen
+                                _removeLine(
+                                  current,
+                                  onUndone: () {
+                                    // The sheet closes with the last line.
+                                    if (!sheetContext.mounted) return;
+                                    setSheetState(() {
+                                      idx = _pendingWithPages().indexWhere(
+                                        (l) => l.id == current.id,
+                                      );
+                                    });
+                                  },
+                                );
                                 setSheetState(() {}); // and refresh the sheet
-                                ScaffoldMessenger.of(context)
-                                  ..hideCurrentSnackBar()
-                                  ..showAutoToast(
-                                    const SnackBar(
-                                      content: Text('Line removed'),
-                                    ),
-                                  );
                               },
                             ),
                             // "The OCR is fine" — clears the flag and lands on
@@ -482,31 +509,9 @@ class _OcrReviewScreenState extends State<OcrReviewScreen> {
     );
     if (!mounted || confirmed != true) return;
 
-    final removed = {for (final line in remaining) line.id};
-    setState(() {
-      for (final id in removed) {
-        _markRemoved(id);
-      }
-    });
-    ScaffoldMessenger.of(context)
-      ..hideCurrentSnackBar()
-      ..showAutoToast(
-        SnackBar(
-          content: Text('${removed.length} lines removed'),
-          duration: const Duration(seconds: 8),
-          action: SnackBarAction(
-            label: 'Undo',
-            onPressed: () {
-              if (!mounted) return;
-              setState(() {
-                _removedIds.removeAll(removed);
-                _orderedCache = null;
-                _orderedIndexCache = null;
-              });
-            },
-          ),
-        ),
-      );
+    _remove({
+      for (final line in remaining) line.id,
+    }, '${remaining.length} lines removed');
   }
 
   bool _popped = false;
@@ -514,6 +519,7 @@ class _OcrReviewScreenState extends State<OcrReviewScreen> {
   void _done() {
     if (_popped) return;
     _popped = true;
+    ScriptUndo.withdraw(); // the result below is final
     final result = <ScriptLine>[];
     for (final line in widget.lines) {
       if (_removedIds.contains(line.id)) continue;
@@ -552,6 +558,7 @@ class _OcrReviewScreenState extends State<OcrReviewScreen> {
           title: const Text('Review OCR'),
           leading: IconButton(
             icon: const Icon(Icons.arrow_back),
+            tooltip: 'Back',
             onPressed: _done,
           ),
           actions: [TextButton(onPressed: _done, child: const Text('Done'))],
@@ -755,13 +762,12 @@ class _OcrReviewScreenState extends State<OcrReviewScreen> {
                     final next = walkIdx >= 0 && walkIdx + 1 < walk.length
                         ? walk[walkIdx + 1]
                         : null;
-                    _removeLine(selected);
+                    _removeLine(
+                      selected,
+                      onUndone: () =>
+                          setState(() => _selectedLineId = selected.id),
+                    );
                     setState(() => _selectedLineId = next?.id);
-                    ScaffoldMessenger.of(context)
-                      ..hideCurrentSnackBar()
-                      ..showAutoToast(
-                        const SnackBar(content: Text('Line removed')),
-                      );
                   },
                 ),
               ],
@@ -872,7 +878,7 @@ class _OcrReviewScreenState extends State<OcrReviewScreen> {
                   Text(
                     line.pageLineRef,
                     style: theme.textTheme.labelSmall?.copyWith(
-                      color: theme.colorScheme.onSurface.withValues(alpha: 0.5),
+                      color: theme.colorScheme.onSurfaceVariant,
                     ),
                   ),
                   const Spacer(),
@@ -896,8 +902,6 @@ class _OcrReviewScreenState extends State<OcrReviewScreen> {
                   onPressed: () => _toggleContext(line),
                   style: TextButton.styleFrom(
                     padding: const EdgeInsets.symmetric(horizontal: 8),
-                    minimumSize: const Size(0, 32),
-                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                   ),
                   icon: Icon(
                     _contextExpanded.contains(line.id)
@@ -1024,12 +1028,6 @@ class _OcrReviewScreenState extends State<OcrReviewScreen> {
                   IconButton(
                     icon: const Icon(Icons.delete_outline, size: 18),
                     tooltip: 'Remove this line',
-                    visualDensity: VisualDensity.compact,
-                    padding: EdgeInsets.zero,
-                    constraints: const BoxConstraints(
-                      minWidth: 32,
-                      minHeight: 32,
-                    ),
                     color: theme.colorScheme.onSurface.withValues(alpha: 0.6),
                     onPressed: () => _removeContextLine(l),
                   ),
@@ -1100,6 +1098,7 @@ class _OcrReviewScreenState extends State<OcrReviewScreen> {
                             subtitle: Text(line.pageLineRef),
                             trailing: IconButton(
                               icon: const Icon(Icons.delete_outline, size: 20),
+                              tooltip: 'Remove this line',
                               onPressed: () => _removeLine(line),
                             ),
                           );
