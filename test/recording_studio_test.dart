@@ -63,12 +63,15 @@ void main() {
     String? openOn,
     Size size = const Size(390, 844),
     double textScale = 1,
+    bool shared = true,
   }) async {
     final app = await AppHarness.pump(
       tester,
       size: size,
       textScale: textScale,
-      production: testProduction(organizerId: 'organizer'),
+      production: shared
+          ? testProduction(organizerId: 'organizer')
+          : testProduction(),
       script: script ?? threeLines,
       overrides: [
         studioRecorderFactoryProvider.overrideWithValue(() => recorder),
@@ -114,6 +117,15 @@ void main() {
     await app.settle();
   }
 
+  /// Saving waits on real files and the database, which take longer on a busy
+  /// computer.
+  Future<void> waitFor(AppHarness app, Finder finder) async {
+    for (var i = 0; i < 20 && finder.evaluate().isEmpty; i++) {
+      await app.settle(2);
+    }
+    expect(finder, findsOneWidget);
+  }
+
   testWidgets('a first take is saved in its own file and queued', (t) async {
     final app = await openStudio(t);
     await tapTip(app, 'Record');
@@ -150,6 +162,119 @@ void main() {
     expect(File(old.localPath).lengthSync(), 2048);
     expect(queue.pending, isEmpty);
     expect(find.textContaining('nothing was saved'), findsOneWidget);
+    await app.close();
+  });
+
+  testWidgets('a recorder that hands back no file keeps the old take', (
+    t,
+  ) async {
+    final app = await openStudio(t, recorded: ['a'], openOn: 'a');
+    final old = takes(app)['a']!;
+    recorder.losesFile = true;
+    await tapTip(app, 'Record again');
+    await tapTip(app, 'Stop recording');
+    expect(takes(app)['a'], same(old));
+    expect(filesIn(app), ['a.m4a']);
+    expect(find.textContaining('nothing was saved'), findsOneWidget);
+    expect(find.text('Keep new'), findsNothing);
+    await app.close();
+  });
+
+  testWidgets('a take that cannot be stored leaves the old one', (t) async {
+    final app = await openStudio(t, recorded: ['a'], openOn: 'a');
+    final old = takes(app)['a']!;
+    await tapTip(app, 'Record again');
+    await t.runAsync(
+      () => app.container
+          .read(databaseProvider)
+          .customStatement(
+            'CREATE TRIGGER full BEFORE INSERT ON recordings '
+            "BEGIN SELECT RAISE(ABORT, 'disk is full'); END",
+          ),
+    );
+    await t.tap(find.byTooltip('Stop recording'));
+    await waitFor(app, find.textContaining("Couldn't save that take"));
+    expect(takes(app)['a'], same(old));
+    expect(filesIn(app), ['a.m4a']);
+    expect(File(old.localPath).lengthSync(), 2048);
+    expect(queue.pending, isEmpty);
+    expect(find.text('Keep new'), findsNothing);
+    await app.close();
+  });
+
+  testWidgets('takes in a production that is not shared stay here', (t) async {
+    final app = await openStudio(t, shared: false);
+    await tapTip(app, 'Record');
+    await tapTip(app, 'Stop recording');
+    expect(takes(app).keys, ['a']);
+    expect(queue.pending, isEmpty);
+    await app.close();
+  });
+
+  testWidgets('a phone call ends the recording, saves it and says so', (
+    t,
+  ) async {
+    final app = await openStudio(t);
+    await tapTip(app, 'Record');
+    recorder.interrupt();
+    await app.settle();
+    expect(recorder.recording, isFalse);
+    expect(takes(app).keys, ['a']);
+    expect(find.byTooltip('Stop recording'), findsNothing);
+    await waitFor(app, find.textContaining('Recording was interrupted'));
+
+    // Also once stopped, when it means nothing.
+    recorder.interrupt();
+    await app.settle();
+    expect(find.byTooltip('Record again'), findsOneWidget);
+    await app.close();
+  });
+
+  testWidgets('an interrupted re-recording still leaves the choice', (t) async {
+    final app = await openStudio(t, recorded: ['a'], openOn: 'a');
+    await tapTip(app, 'Record again');
+    recorder.interrupt();
+    await waitFor(app, find.text('Keep old'));
+    await app.close();
+  });
+
+  testWidgets('an interruption that leaves nothing is not called saved', (
+    t,
+  ) async {
+    final app = await openStudio(t);
+    recorder.audio = const [];
+    await tapTip(app, 'Record');
+    recorder.interrupt();
+    await waitFor(app, find.textContaining('nothing was saved'));
+    expect(find.textContaining('interrupted'), findsNothing);
+    await app.close();
+  });
+
+  testWidgets('recording overtakes a take that is still loading', (t) async {
+    final app = await openStudio(t, recorded: ['a'], openOn: 'a');
+    player.loading = const Duration(milliseconds: 300);
+    await t.tap(find.byTooltip('Play recording'));
+    await t.pump(const Duration(milliseconds: 30));
+    await tapTip(app, 'Record again');
+    expect(recorder.recording, isTrue);
+    expect(find.byTooltip('Stop recording'), findsOneWidget);
+    expect(player.played, isEmpty);
+    expect(find.textContaining("Couldn't play"), findsNothing);
+    await tapTip(app, 'Stop recording');
+    expect(find.text('Keep old'), findsOneWidget);
+    await app.close();
+  });
+
+  testWidgets('a take still loading does not play on the next line', (t) async {
+    final app = await openStudio(t, recorded: ['a'], openOn: 'a');
+    player.loading = const Duration(milliseconds: 300);
+    await t.tap(find.byTooltip('Play recording'));
+    await t.pump(const Duration(milliseconds: 30));
+    await t.tap(find.text('Next'));
+    await app.settle();
+    expect(find.text('Second line'), findsOneWidget);
+    expect(find.byTooltip('Record'), findsOneWidget);
+    expect(player.played, isEmpty);
     await app.close();
   });
 
