@@ -1,6 +1,5 @@
-Smoother rehearsal speech recognition:
-- Your lines now hold together through dramatic pauses instead of resetting mid-line
-- Cues advance faster and more naturally as soon as you finish speaking
-- The listening indicator now glows with your live voice level
-
-Plus reliability improvements to text-to-speech playback and cloud sync.
+- Scripts and recordings are kept more safely, also when you edit offline, import a script again or change it on two devices
+- Rehearse without a microphone, and ask for your line when you are stuck
+- Play several parts, reset your password and delete your account in the app
+- Undo for deleting, splitting, merging and renaming in the script editor
+- Works better on small screens, with large text and with VoiceOver

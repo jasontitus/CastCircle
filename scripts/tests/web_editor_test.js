@@ -9,8 +9,9 @@
 // Needs Playwright with Chromium (npm install -g playwright; npx playwright
 // install chromium).
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
 const path = require('node:path');
-const { randomUUID } = require('node:crypto');
+const { createHash, randomUUID } = require('node:crypto');
 
 let chromium;
 try {
@@ -26,6 +27,11 @@ try {
 }
 
 const PAGE = path.resolve(__dirname, '../../web-editor/index.html');
+const SITE = 'https://castcircle-app.web.app/';
+// Every case runs with the headers the page is hosted with, so a rule that
+// stops something the page needs shows up here.
+const HEADERS = Object.fromEntries((JSON.parse(fs.readFileSync(path.resolve(__dirname, '../../firebase.json'), 'utf8'))
+  .hosting.headers ?? []).flatMap(rule => rule.headers).map(h => [h.key.toLowerCase(), h.value]));
 const DIRECTOR = { id: 'd0000000-0000-4000-8000-000000000001', email: 'director@example.com' };
 const ACTOR = { id: 'a0000000-0000-4000-8000-000000000002', email: 'actor@example.com' };
 const PLAY = '10000000-0000-4000-8000-000000000001';
@@ -132,12 +138,12 @@ class Server {
       this.cast_members.some(m => m.production_id === production && m.user_id === user?.id);
   }
 
-  query({ table, op, filters, order, range, single, returning }, user) {
+  query({ table, op, filters, order, range, single, returning, rows: values }, user) {
     const matches = row => filters.every(([kind, column, value]) =>
       kind === 'in' ? value.includes(row[column]) : row[column] === value);
     if (op !== 'select') {
       // The policies: no direct writes to scripts, productions or recordings.
-      const allowed = op === 'delete' && table === 'cast_members';
+      const allowed = ['delete', 'update'].includes(op) && table === 'cast_members';
       if (!allowed) {
         this.refused.push(`${op} ${table}`);
         if (op === 'delete') return []; // a delete the policies filter out is silent
@@ -145,6 +151,16 @@ class Server {
       }
       const gone = this.cast_members.filter(m => matches(m) &&
         (this.production(m.production_id).organizer_id === user?.id || m.user_id === user?.id));
+      if (op === 'update') {
+        for (const member of gone) {
+          Object.assign(member, values);
+          // One person has one row per part; two that become the same are folded.
+          this.cast_members = this.cast_members.filter(m => m === member || !member.user_id ||
+            m.user_id !== member.user_id || m.production_id !== member.production_id || m.character_name !== member.character_name);
+        }
+        if (gone.length) this.writes.push('update cast_members');
+        return returning ? gone : null;
+      }
       this.cast_members = this.cast_members.filter(m => !gone.includes(m));
       if (gone.length) this.writes.push('delete cast_members');
       return returning ? gone : null;
@@ -189,6 +205,12 @@ class Server {
     }
     if (base && base !== production.script_revision) {
       fail('The script changed on another device', 'CC001', production.script_revision);
+    }
+    const taken = [[lines, this.script_lines], [scenes, this.script_scenes]].flatMap(([sent, stored]) =>
+      sent.map(row => row.id).filter(sentId => stored.some(row => row.id === sentId && row.production_id !== id)));
+    if (taken.length) {
+      fail('Script payload contains ids owned by another production',
+        ...(this.migrated ? ['CC004', JSON.stringify(taken)] : []));
     }
     const kept = new Set(lines.map(l => l.id));
     const blocked = this.lines(id).filter(l => !kept.has(l.id) && !remove.includes(l.id) &&
@@ -401,8 +423,11 @@ let browser;
 const open = [];
 
 /// Opens the editor in a browser of its own, signed in as `user`.
-async function visit(server, { user = DIRECTOR, search = '', width = 1280, height = 800, recovery = null, answer = () => true } = {}) {
+async function visit(server, { user = DIRECTOR, search = '', width = 1280, height = 800, recovery = null, answer = () => true, storage = {} } = {}) {
   const context = await browser.newContext({ viewport: { width, height }, hasTouch: width < 768 });
+  await context.addInitScript(items => {
+    for (const [key, value] of Object.entries(items)) localStorage.setItem(key, value);
+  }, storage);
   open.push(context);
   const page = await context.newPage();
   page.setDefaultTimeout(15000);
@@ -417,20 +442,29 @@ async function visit(server, { user = DIRECTOR, search = '', width = 1280, heigh
   });
   page.on('pageerror', error => { page.crash = error; });
   await page.exposeFunction('__backend', request => server.handle(request, state));
+  // page.route does not see sockets, and nothing may reach the real server.
+  await context.routeWebSocket(/.*/, socket => socket.close());
+  const library = `(${clientStub})(${JSON.stringify({ recovery })})`;
   await page.route('**/*', route => {
     const url = route.request().url();
-    if (url.startsWith('file:')) return route.continue();
-    if (url.includes('supabase-js')) {
+    if (url.startsWith(SITE)) {
       return route.fulfill({
-        contentType: 'text/javascript',
-        body: `(${clientStub})(${JSON.stringify({ recovery })})`,
+        contentType: 'text/html; charset=utf-8',
+        headers: HEADERS,
+        // The stand-in for supabase-js has a hash of its own.
+        body: fs.readFileSync(PAGE, 'utf8').replace(/integrity="[^"]*"/, `integrity="${sha384(library)}"`),
       });
+    }
+    if (url.includes('supabase-js')) {
+      return route.fulfill({ contentType: 'text/javascript', headers: { 'access-control-allow-origin': '*' }, body: library });
     }
     return route.abort();
   });
-  await page.goto(`file://${PAGE}${search}`);
+  await page.goto(SITE + search);
   return page;
 }
+
+const sha384 = text => `sha384-${createHash('sha384').update(text).digest('base64')}`;
 
 async function openPlay(page, title = 'Hamlet') {
   await page.click(`.production-item:has-text("${title}")`);
@@ -545,9 +579,16 @@ testBoth('a newer version elsewhere is never overwritten without asking', async 
   await first.click('#btn-undo');
   assert.equal(await lineText(first, 0), 'From this laptop');
 
-  // Undoing is an edit on top of the newer version, so it may be saved.
-  await save(first);
+  // Saving that takes the other work out again, so it asks once more.
+  await first.keyboard.press('Control+s');
+  await first.waitForSelector('#choice-modal.open');
+  assert.equal(server.line(PLAY, 1).line_text, 'From the other laptop');
+  await first.click('text=Replace it with mine');
+  await waitForSaved(first);
   assert.equal(server.line(PLAY, 0).line_text, 'From this laptop');
+  assert.equal(server.line(PLAY, 1).line_text, spoken(1));
+  await retype(first, 2, 'No further question');
+  await save(first);
 });
 
 testBoth('"Replace it with mine" saves over the newer version', async server => {
@@ -1421,11 +1462,796 @@ test('selecting a line does not rebuild the script', async () => {
   }), 1);
 });
 
+// ── Round 3: found by the adversarial review ───────────
+
+const editDialog = async (page, index) => {
+  await page.hover(`.script-line[data-index="${index}"]`);
+  await page.click(`.script-line[data-index="${index}"] [data-action=edit]`);
+};
+/// Another device puts a line in front of the script.
+async function insertElsewhere(server, page) {
+  await openPlay(page);
+  await page.evaluate(() => addLineAt(0));
+  await page.fill('#edit-text', 'A new opening');
+  await page.click('#btn-edit-save');
+  await save(page);
+}
+const byId = (server, i) => server.lines(PLAY).find(l => l.id === lineId(PLAY, i));
+
+testBoth('a line edited in the dialog is still the right one after the script moved', async server => {
+  const page = await visit(server);
+  await openPlay(page);
+  await insertElsewhere(server, await visit(server));
+  await editDialog(page, 10);
+  // Any save that ends in a question, with the dialog open below it.
+  await page.evaluate(() => { markDirty(); saveToCloud(false); });
+  await page.click('text=Use the newer version');
+  await page.fill('#edit-text', 'Corrected line ten');
+  await page.click('#btn-edit-save');
+  await save(page);
+  assert.equal(byId(server, 9).line_text, spoken(9));
+  assert.equal(byId(server, 9).character, 'HAMLET');
+  assert.equal(byId(server, 10).line_text, 'Corrected line ten');
+});
+
+testBoth('the edit dialog changes only what was changed in it', async server => {
+  const page = await visit(server);
+  await openPlay(page);
+  const other = await visit(server);
+  await openPlay(other);
+  await retype(other, 10, 'Reworded elsewhere');
+  await save(other);
+  await editDialog(page, 10);
+  await page.evaluate(() => { markDirty(); saveToCloud(false); });
+  await page.click('text=Use the newer version');
+  await page.fill('#edit-direction', 'whispering');
+  await page.click('#btn-edit-save');
+  await save(page);
+  assert.equal(byId(server, 10).line_text, 'Reworded elsewhere');
+  assert.equal(byId(server, 10).stage_direction, 'whispering');
+});
+
+testBoth('putting recorded lines back does not redirect the edit dialog', async server => {
+  server.record(ACTOR, 3);
+  const page = await visit(server);
+  await openPlay(page);
+  await page.evaluate(() => deleteLine(3));
+  await editDialog(page, 9); // line 10
+  await page.evaluate(() => { saveToCloud(false); });
+  await page.click('text=Put the lines back');
+  await page.waitForSelector('#choice-modal', { state: 'hidden' });
+  await page.fill('#edit-text', 'Corrected line ten');
+  await page.click('#btn-edit-save');
+  await save(page);
+  assert.equal(byId(server, 9).line_text, spoken(9));
+  assert.equal(byId(server, 10).line_text, 'Corrected line ten');
+  assert.equal(byId(server, 11).line_text, spoken(11));
+});
+
+test('a line that is gone meanwhile keeps the dialog and its text', async () => {
+  const server = new Server();
+  const page = await visit(server);
+  await openPlay(page);
+  await editDialog(page, 10);
+  await page.fill('#edit-text', 'Words worth keeping');
+  await page.evaluate(() => { scriptLines.splice(10, 1); });
+  await page.click('#btn-edit-save');
+  await waitForToast(page, 'no longer in the script');
+  assert.equal(await page.inputValue('#edit-text'), 'Words worth keeping');
+  assert.equal(await page.evaluate(() => scriptLines.length), 39);
+});
+
+const typingState = page => page.evaluate(() => ({
+  text: document.activeElement.textContent,
+  editable: document.activeElement.isContentEditable,
+  caret: getSelection().focusOffset,
+  row: Number(document.activeElement.dataset.lineIndex),
+}));
+
+testBoth('finished lines are saved while the next one is typed, without touching the cursor', async server => {
+  const page = await visit(server);
+  await openPlay(page);
+  await retype(page, 0, 'Finished');
+  await typeInto(page, 1, 'Half a sentence');
+  for (let i = 0; i < 4; i++) await page.keyboard.press('ArrowLeft');
+  await waitForSaved(page);
+  assert.equal(server.line(PLAY, 0).line_text, 'Finished');
+  assert.equal(server.line(PLAY, 1).line_text, spoken(1));
+  assert.deepEqual(await typingState(page), { text: 'Half a sentence', editable: true, caret: 11, row: 1 });
+  await page.keyboard.type('X');
+  await page.keyboard.press('Enter');
+  assert.equal(await lineText(page, 1), 'Half a sentXence');
+  await waitForSaved(page);
+});
+
+test('going from line to line without a pause is saved on the way', async () => {
+  const server = new Server();
+  const page = await visit(server);
+  await openPlay(page);
+  for (let i = 0; i < 7 && !server.writes.length; i++) {
+    await typeInto(page, i, `New text ${i}`);
+    await page.waitForTimeout(2800);
+    await page.keyboard.press('Enter');
+  }
+  await page.waitForTimeout(300);
+  assert.ok(server.writes.length > 0);
+});
+
+testBoth('a question about saving waits until the line is finished', async server => {
+  const page = await visit(server);
+  const other = await visit(server);
+  await openPlay(page);
+  await openPlay(other);
+  await retype(other, 5, 'From the other laptop');
+  await save(other);
+  await retype(page, 0, 'Finished');
+  await typeInto(page, 1, 'Half a');
+  await page.waitForFunction(() => /finish this line/i.test(document.getElementById('save-indicator').textContent));
+  await page.waitForTimeout(6000);
+  assert.equal(await page.isVisible('#choice-modal'), false);
+  await page.keyboard.type(' sentence');
+  assert.equal((await typingState(page)).text, 'Half a sentence');
+  await page.keyboard.press('Enter');
+  await page.click('text=Replace it with mine');
+  await waitForSaved(page);
+  assert.equal(server.line(PLAY, 1).line_text, 'Half a sentence');
+});
+
+test('news about the session waits until the line is finished', async () => {
+  const server = new Server();
+  const page = await visit(server);
+  await openPlay(page);
+  await typeInto(page, 1, 'Half a');
+  page.state.user = ACTOR;
+  await page.evaluate(user => window.__fromOtherTab('SIGNED_IN', user), ACTOR);
+  await page.waitForTimeout(3000);
+  await page.keyboard.type(' sentence');
+  assert.equal((await typingState(page)).text, 'Half a sentence');
+  await page.keyboard.press('Enter');
+  await page.waitForSelector('text=Someone else signed in');
+  assert.deepEqual(server.writes, []);
+});
+
+/// The next save arrives, but its answer does not.
+function loseReply(server) {
+  const replace = server.replace_script;
+  server.replace_script = function (...args) {
+    replace.apply(this, args);
+    server.replace_script = replace;
+    fail('TypeError: Failed to fetch', '');
+  };
+}
+
+testBoth('a save whose answer was lost, and then another edit, is not a conflict', async server => {
+  const page = await visit(server);
+  await openPlay(page);
+  await retype(page, 0, 'First');
+  loseReply(server);
+  await page.keyboard.press('Control+s');
+  await waitForToast(page, "Couldn't save");
+  await retype(page, 1, 'Second');
+  await waitForSaved(page); // by itself, and without a question
+  assert.equal(await page.isVisible('#choice-modal'), false);
+  assert.deepEqual([0, 1].map(i => server.line(PLAY, i).line_text), ['First', 'Second']);
+
+  // Somebody else's save after the lost answer is a conflict all the same.
+  await retype(page, 2, 'Third');
+  loseReply(server);
+  await page.keyboard.press('Control+s');
+  await waitForToast(page, "Couldn't save");
+  const other = await visit(server);
+  await openPlay(other);
+  await retype(other, 5, 'From the other laptop');
+  await save(other);
+  await retype(page, 3, 'Fourth');
+  await page.keyboard.press('Control+s');
+  await page.waitForSelector('text=This script was changed somewhere else');
+});
+
+const renaming = (from, into) => m => m.startsWith('Rename "') ? into : m.startsWith('Character to') ? from : true;
+
+testBoth('renaming a character renames the part in the cast, and undo takes both back', async server => {
+  server.addMember(ACTOR, 'HAMLET', 'Ann Actor');
+  server.addMember(null, 'HAMLET', null);
+  server.addMember({ id: randomUUID() }, 'OPHELIA', 'Olga');
+  const parts = () => server.cast_members.map(m => m.character_name);
+  const page = await visit(server, { answer: renaming('HAMLET', 'Prince') });
+  await openPlay(page);
+  await page.click('#btn-rename-char');
+  assert.deepEqual(parts(), ['HAMLET', 'HAMLET', 'OPHELIA']); // not before the script
+  await save(page);
+  assert.deepEqual(parts(), ['PRINCE', 'PRINCE', 'OPHELIA']);
+  await page.click('#btn-undo');
+  await save(page);
+  assert.deepEqual(parts(), ['HAMLET', 'HAMLET', 'OPHELIA']);
+  await page.click('#btn-redo');
+  await save(page);
+  assert.deepEqual(parts(), ['PRINCE', 'PRINCE', 'OPHELIA']);
+});
+
+testBoth('a rename that is undone before saving leaves the cast alone', async server => {
+  server.addMember(ACTOR, 'HAMLET', 'Ann Actor');
+  const page = await visit(server, { answer: renaming('HAMLET', 'Prince') });
+  await openPlay(page);
+  await page.click('#btn-rename-char');
+  await page.click('#btn-undo');
+  await save(page);
+  assert.deepEqual(server.writes, ['replace_script Hamlet']);
+});
+
+testBoth('when the cast cannot be renamed, the page says so and Save tries again', async server => {
+  server.addMember(ACTOR, 'HAMLET', 'Ann Actor');
+  const page = await visit(server, { answer: renaming('HAMLET', 'Prince') });
+  await openPlay(page);
+  await page.click('#btn-rename-char');
+  const query = server.query;
+  server.query = function (request, user) {
+    if (request.op === 'update') fail('TypeError: Failed to fetch', '');
+    return query.call(this, request, user);
+  };
+  await page.keyboard.press('Control+s');
+  await waitForToast(page, 'cast still has the old name');
+  assert.equal(server.line(PLAY, 0).character, 'PRINCE');
+  server.query = query;
+  await page.keyboard.press('Control+s');
+  await waitForToast(page, 'The cast is up to date');
+  assert.equal(server.cast_members[0].character_name, 'PRINCE');
+});
+
+test('merging characters and giving all lines away moves the part as well', async () => {
+  const server = new Server();
+  server.addMember(ACTOR, 'HAMLET', 'Ann Actor');
+  server.addMember({ id: randomUUID() }, 'OPHELIA', 'Olga');
+  const page = await visit(server, { answer: m => m.startsWith('Character to merge') ? 'HAMLET' : m.startsWith('Merge "') ? 'POLONIUS' : true });
+  await openPlay(page);
+  await page.click('#btn-merge-chars');
+  await page.click('.char-item:has-text("OPHELIA")');
+  await page.click('#btn-reassign-char');
+  await page.selectOption('#reassign-select', '__new__');
+  await page.fill('#reassign-new-name', 'Nurse');
+  await page.click('#btn-reassign-confirm');
+  await save(page);
+  assert.deepEqual(server.cast_members.map(m => m.character_name), ['POLONIUS', 'NURSE']);
+});
+
+test('line breaks typed or pasted into a line keep the words apart', async () => {
+  const server = new Server();
+  const page = await visit(server);
+  await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+  await openPlay(page);
+  await page.dblclick('.line-text[data-line-index="0"]');
+  await page.keyboard.type('To be or not');
+  await page.keyboard.press('Shift+Enter');
+  await page.keyboard.type('to be');
+  await page.keyboard.press('Enter');
+  assert.equal(await lineText(page, 0), 'To be or not to be');
+  for (const [i, type] of ['text/plain', 'text/html'].entries()) {
+    await page.evaluate(type => navigator.clipboard.write([new ClipboardItem({
+      [type]: new Blob([type === 'text/plain' ? 'To be, or not to be,\nthat is' : '<p>To be, or not to be,</p><p>that is</p>'], { type }),
+    })]), type);
+    await page.dblclick(`.line-text[data-line-index="${i + 1}"]`);
+    await page.keyboard.press('Control+v');
+    await page.keyboard.press('Enter');
+    assert.equal(await lineText(page, i + 1), 'To be, or not to be, that is');
+  }
+  // Breaks written in the edit dialog are on purpose, and stay.
+  await editDialog(page, 4);
+  await page.fill('#edit-text', 'One\nTwo');
+  await page.click('#btn-edit-save');
+  await page.dblclick('.line-text[data-line-index="4"]');
+  await page.keyboard.press('End');
+  await page.keyboard.type(' three');
+  await page.keyboard.press('Enter');
+  assert.equal(await page.evaluate(() => scriptLines[4].text), 'One\nTwo three');
+});
+
+test('hidden lines are never selected', async () => {
+  const page = await visit(new Server());
+  const selected = () => page.evaluate(() => [...selectedIndices].sort((a, b) => a - b));
+  await openPlay(page);
+  await select(page, 0);
+  await page.fill('#search-box', 'Line 1');
+  assert.deepEqual(await selected(), []);
+  await select(page, 1);
+  await page.keyboard.press('Control+a');
+  assert.deepEqual(await selected(), [1, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]);
+  await page.keyboard.press('Escape');
+  await select(page, 1);
+  await page.click('.script-line[data-index="11"] .line-number', { modifiers: ['Shift'] });
+  assert.deepEqual(await selected(), [1, 10, 11]);
+  await page.keyboard.press('Escape');
+  await select(page, 1);
+  await page.keyboard.press('ArrowDown');
+  assert.deepEqual(await selected(), [10]);
+  await page.keyboard.press('ArrowUp');
+  assert.deepEqual(await selected(), [1]);
+});
+
+const withMarks = lines => lines.map((l, i) => {
+  const before = lines[i - 1] ?? {};
+  return (l.act !== before.act ? `${l.act}\n` : '') + (l.scene !== before.scene ? `${l.scene}\n` : '') + `${l.character}. ${l.line_text}`;
+}).join('\n\n');
+const sceneNotes = server => server.scenes(PLAY).map(s => [s.id, s.scene_name, s.location, s.description]);
+
+testBoth('importing the script again keeps scene names and notes', async server => {
+  // The stored boundary where the marks in a file are.
+  Object.assign(server.scenes(PLAY)[0], { end_line_index: 9 });
+  Object.assign(server.scenes(PLAY)[1], { start_line_index: 10 });
+  const before = sceneNotes(server);
+  const page = await visit(server);
+  await openPlay(page);
+  const lines = structuredClone(server.lines(PLAY));
+  lines[3].line_text = 'Quite different words here';
+  await importText(page, withMarks(lines));
+  await save(page);
+  assert.deepEqual(sceneNotes(server), before);
+
+  // A file that names the scene differently wins, but the notes stay.
+  await importText(page, withMarks(lines).replace('SCENE 3', 'SCENE 3A'));
+  await save(page);
+  assert.deepEqual(server.scenes(PLAY).map(s => [s.scene_name, s.description]),
+    [['ACT I, The ramparts', 'Cold night'], ['ACT I, SCENE 2', ''], ['ACT II, SCENE 3A', 'Two chairs']]);
+});
+
+testBoth('a file without scene marks, such as our own export, keeps the scenes', async server => {
+  const before = sceneNotes(server);
+  const page = await visit(server);
+  await openPlay(page);
+  const lines = structuredClone(server.lines(PLAY));
+  lines.splice(5, 0, { character: 'OPHELIA', line_text: 'Completely new words' });
+  await importText(page, asText(lines));
+  await save(page);
+  assert.deepEqual(sceneNotes(server), before);
+  assert.deepEqual(server.scenes(PLAY).map(s => [s.start_line_index, s.end_line_index]), [[0, 12], [13, 25], [26, 40]]);
+  assert.equal(server.lines(PLAY)[5].scene, 'SCENE 1');
+
+  // Another play does not take over the scenes of this one.
+  await importText(page, 'ANNA. Hello there.\n\nBEN. Hello.\n\nANNA. Goodbye.');
+  assert.deepEqual(await page.evaluate(() => scriptScenes.map(s => s.sceneName)), ['ACT I, Scene 1']);
+});
+
+testBoth('undo after "Use the newer version" does not replace it without asking', async server => {
+  const page = await visit(server);
+  const other = await visit(server);
+  await openPlay(page);
+  await openPlay(other);
+  await retype(other, 1, 'From the other laptop');
+  await save(other);
+  await retype(page, 0, 'From this laptop');
+  await page.keyboard.press('Control+s');
+  await page.click('text=Use the newer version');
+  await retype(page, 5, 'Later edit');
+  await waitForSaved(page);
+  await page.click('#btn-undo');
+  await waitForSaved(page); // only the later edit is undone: no question
+  await page.click('#btn-undo');
+  await page.waitForSelector('#choice-modal.open');
+  assert.equal(server.line(PLAY, 1).line_text, 'From the other laptop');
+  await page.click('text=Go back to the newer version');
+  await waitForToast(page, 'Loaded the newer version');
+  assert.equal(await lineText(page, 1), 'From the other laptop');
+  assert.equal(await page.evaluate(() => isDirty), false);
+  assert.equal(server.line(PLAY, 1).line_text, 'From the other laptop');
+});
+
+test('ids that belong to another production are replaced, once, also while typing', async () => {
+  const server = new Server();
+  const page = await visit(server);
+  await openPlay(page);
+  await page.click('[data-nav=scenes]');
+  await page.click('.scene-item >> nth=1');
+  await page.click('[data-nav=script]');
+  const [line, open_, scene] = [lineId(OTHER_PLAY, 2), lineId(OTHER_PLAY, 7), sceneId(OTHER_PLAY, 0)];
+  server.script_scenes.push({ ...server.scenes(PLAY)[0], id: scene, production_id: OTHER_PLAY });
+  await page.evaluate(([line, open_, scene]) => {
+    scriptLines[2].id = line;
+    scriptLines[7].id = open_;
+    const old = scriptScenes[1].id;
+    scriptScenes[1].id = activeSceneId = scene;
+    scriptLines.filter(l => l.sceneId === old).forEach(l => { l.sceneId = scene; });
+  }, [line, open_, scene]);
+  const other = structuredClone([server.lines(OTHER_PLAY), server.scenes(OTHER_PLAY)]);
+  await retype(page, 0, 'Edited');
+  await typeInto(page, 7, 'Half a');
+  await waitForSaved(page); // in the background
+  assert.equal(await page.evaluate(() => activeSceneId === scriptScenes[1].id), true);
+  await page.keyboard.type(' sentence');
+  await page.keyboard.press('Enter');
+  await save(page);
+  assert.equal(server.line(PLAY, 7).line_text, 'Half a sentence');
+  assert.equal(server.lines(PLAY).length, 40);
+  assert.deepEqual(sceneSummary(server).map(s => s[0]), ['ACT I, The ramparts', 'ACT I, SCENE 2', 'ACT II, SCENE 3']);
+  assert.deepEqual([server.lines(OTHER_PLAY), server.scenes(OTHER_PLAY)], other);
+
+  // Undo brings the old ids back; the lines keep the ids they were given.
+  const ids = server.lines(PLAY).map(l => l.id);
+  await page.click('#btn-undo');
+  await save(page);
+  assert.deepEqual(server.lines(PLAY).map(l => l.id), ids);
+
+  // Not over and over, should the server keep refusing.
+  let tries = 0;
+  server.replace_script = () => { tries++; fail('taken', 'CC004', JSON.stringify([ids[0]])); };
+  await retype(page, 1, 'Refused');
+  await page.keyboard.press('Control+s');
+  await waitForToast(page, "Couldn't save");
+  assert.equal(tries, 2);
+});
+
+// ── Hosting ────────────────────────────────────────────
+
+test('the page is hosted with rules that fit it', async () => {
+  const html = fs.readFileSync(PAGE, 'utf8');
+  const [, src, integrity] = html.match(/<script src="([^"]+)"\s+integrity="([^"]+)"\s+crossorigin="anonymous">/);
+  assert.match(src, /@\d+\.\d+\.\d+\//); // one exact version
+  assert.match(integrity, /^sha384-/);
+  const policy = HEADERS['content-security-policy'];
+  assert.match(policy, /frame-ancestors 'none'/);
+  assert.match(policy, /connect-src https:\/\/(\S+\.supabase\.co) wss:\/\/\1;/);
+  const scripts = policy.match(/script-src ([^;]+)/)[1].split(' ');
+  assert.ok(!scripts.includes("'unsafe-inline'") && scripts.includes(src));
+  require('node:child_process').execFileSync('node', [path.resolve(__dirname, '../web_editor_csp.js'), '--check']);
+
+  const page = await visit(new Server());
+  await page.waitForSelector('.production-item');
+  assert.deepEqual(await page.evaluate(async () => {
+    const blocked = [];
+    document.addEventListener('securitypolicyviolation', e => blocked.push(`${e.effectiveDirective} ${e.blockedURI}`));
+    const supabase = new URL(SUPABASE_URL).host;
+    await fetch(`https://${supabase}/rest/v1/`).catch(() => {});
+    const audio = document.createElement('audio');
+    audio.src = `https://${supabase}/storage/v1/object/sign/recordings/take.m4a?token=x`;
+    document.body.append(audio);
+    downloadFile('script.txt', 'text', 'text/plain');
+    await new Promise(r => setTimeout(r, 300));
+    const allowed = [...blocked];
+    await fetch('https://elsewhere.example/').catch(() => {});
+    document.body.insertAdjacentHTML('beforeend', '<img src="data:," onerror="window.__ran = 1">');
+    await new Promise(r => setTimeout(r, 300));
+    return [allowed, window.__ran, blocked.length];
+  }), [[], undefined, 2]);
+});
+
+const token = user => ['', JSON.stringify({ sub: user.id, email: user.email }), '']
+  .map(part => Buffer.from(part).toString('base64url')).join('.');
+const SESSION = { 'sb-vngpbmqymdaxxnvqptsk-auth-token': JSON.stringify({ user: DIRECTOR }) };
+
+test('a link does not replace who is signed in without asking', async () => {
+  const link = `#access_token=${token(ACTOR)}&refresh_token=x&type=magiclink`;
+  const page = await visit(new Server(), { search: link, storage: SESSION });
+  await page.waitForSelector('#choice-modal.open');
+  assert.match(await page.textContent('#choice-message'), /director@example\.com.*actor@example\.com/s);
+  assert.equal(await page.evaluate(() => !!window.__clientOptions), false); // nothing has read the link yet
+  await page.click('text=Stay signed in as director@example.com');
+  await page.waitForSelector('.production-item');
+  assert.equal(new URL(page.url()).hash, '');
+
+  const accepted = await visit(new Server(), { search: link, storage: SESSION });
+  await accepted.click('text=Continue as actor@example.com');
+  await accepted.waitForSelector('#production-screen', { state: 'visible' });
+  assert.match(accepted.url(), /access_token/); // left for supabase-js
+});
+
+test('links for the person who is signed in, or for nobody yet, just work', async () => {
+  const recovery = `${RESET}#access_token=${token(DIRECTOR)}&type=recovery`;
+  for (const storage of [SESSION, {}]) {
+    const page = await visit(new Server(), { user: null, recovery: DIRECTOR, search: recovery, storage });
+    await page.waitForSelector('#reset-form', { state: 'visible' });
+    const confirmed = await visit(new Server(), { search: `#access_token=${token(DIRECTOR)}&type=signup`, storage });
+    await confirmed.waitForSelector('.production-item');
+  }
+  // A reset link for another account works too, after the question.
+  const other = await visit(new Server(), {
+    user: null, recovery: ACTOR, search: `${RESET}#access_token=${token(ACTOR)}&type=recovery`, storage: SESSION,
+  });
+  await other.click('text=Continue as actor@example.com');
+  await other.waitForSelector('#reset-form', { state: 'visible' });
+});
+
+// ── Import: shared lines and strange files ─────────────
+
+test('a new import recognises lines spoken together', async () => {
+  const page = await visit(new Server());
+  await openPlay(page);
+  await importText(page, 'ANNA. Hello.\n\nBEN. Hello.\n\nANNA, BEN. Together now.\n\nANNA AND BEN. Again.\n\nANNA, CARLA. Not Carla, who has no lines.');
+  assert.deepEqual(await page.evaluate(() => scriptLines.map(l => l.multiCharacters)),
+    [[], [], ['ANNA', 'BEN'], ['ANNA', 'BEN'], []]);
+});
+
+test('files in other encodings keep their letters', async () => {
+  const text = 'HAMLET. Don\u2019t go, caf\u00e9.\r\n\r\nOPHELIA. Yes.\r\n';
+  const files = {
+    'Windows-1252': Buffer.from(text.replace('\u2019', '\x92'), 'latin1'),
+    'UTF-16': Buffer.from('\ufeff' + text, 'utf16le'),
+    'UTF-16 big-endian': Buffer.from('\ufeff' + text, 'utf16le').swap16(),
+    'UTF-8 with a mark': Buffer.from('\ufeff' + text),
+    'UTF-8': Buffer.from(text),
+  };
+  const page = await visit(new Server());
+  await openPlay(page);
+  for (const [name, buffer] of Object.entries(files)) {
+    await page.click('#btn-import-new');
+    await page.setInputFiles('#file-input', { name: 'script.txt', mimeType: 'text/plain', buffer });
+    await page.waitForSelector('#editor-screen', { state: 'visible' });
+    assert.deepEqual(await page.evaluate(() => scriptLines.map(l => l.text)), ['Don\u2019t go, caf\u00e9.', 'Yes.'], name);
+  }
+});
+
+test('text in capitals does not freeze the page', async () => {
+  const page = await visit(new Server());
+  await openPlay(page);
+  for (const row of ['THE LIGHTS RISE, THE KING ENTERS, THE COURT BOWS, A TRUMPET SOUNDS', 'STOP! WHO GOES THERE, FRIEND OR FOE! SPEAK', '(A BELL) THE KING, THE QUEEN, THE COURT']) {
+    const ms = await page.evaluate(text => {
+      const start = performance.now();
+      parseScript(text, 'caps.txt');
+      return performance.now() - start;
+    }, Array(3000).fill(row).join('\n'));
+    assert.ok(ms < 2000, `${row}: ${Math.round(ms)} ms`);
+  }
+});
+
+test('a file read after moving to another production is not imported there', async () => {
+  const server = new Server();
+  const page = await visit(server);
+  await openPlay(page);
+  await page.click('#btn-import-new');
+  await page.evaluate(() => {
+    const read = File.prototype.arrayBuffer;
+    File.prototype.arrayBuffer = async function () { await new Promise(r => setTimeout(r, 1000)); return read.call(this); };
+  });
+  await page.setInputFiles('#file-input', { name: 's.txt', mimeType: 'text/plain', buffer: Buffer.from('ANNA. Hello.') });
+  await page.click('#btn-switch-production-import');
+  await page.waitForSelector('.production-item');
+  await page.waitForTimeout(1300);
+  assert.equal(await page.isVisible('#production-screen'), true);
+  assert.equal(await page.evaluate(() => scriptLines.length), 0);
+});
+
+// ── A server that does not answer ──────────────────────
+
+/// Requests that match get no answer until the returned function is called.
+function hold(server, matches) {
+  const handle = server.handle;
+  let release;
+  const released = new Promise(r => { release = r; });
+  server.handle = async function (request, state) {
+    if (matches(request)) await released;
+    return handle.call(this, request, state);
+  };
+  return () => { server.handle = handle; release(); };
+}
+const isSave = request => request.name === 'replace_script';
+
+test('waiting for a save when leaving can be stopped', async () => {
+  const server = new Server();
+  const page = await visit(server);
+  await openPlay(page);
+  await retype(page, 0, 'Slow save');
+  const release = hold(server, isSave);
+  await page.click('#btn-switch-production-editor');
+  await page.click('text=Stay on this page');
+  assert.equal(await page.isVisible('#busy'), false);
+  assert.equal(await lineText(page, 0), 'Slow save');
+  assert.deepEqual(page.dialogs, []);
+  release();
+  await waitForSaved(page);
+  assert.equal(server.line(PLAY, 0).line_text, 'Slow save');
+
+  // From then on its questions wait, like those of any save in the background.
+  const other = await visit(server);
+  await openPlay(other);
+  await retype(other, 5, 'From the other laptop');
+  await save(other);
+  await retype(page, 1, 'Slow too');
+  const releaseAgain = hold(server, isSave);
+  await page.click('#btn-switch-production-editor');
+  await page.click('text=Stay on this page');
+  await typeInto(page, 2, 'Half a');
+  releaseAgain();
+  await page.waitForTimeout(1500);
+  await page.keyboard.type(' sentence');
+  assert.equal((await typingState(page)).text, 'Half a sentence');
+  await page.keyboard.press('Enter');
+  await page.waitForSelector('text=This script was changed somewhere else');
+});
+
+test('the Save button also saves the line being typed', async () => {
+  const server = new Server();
+  const page = await visit(server);
+  await openPlay(page);
+  await typeInto(page, 0, 'Not finished');
+  await page.evaluate(() => document.getElementById('btn-save-cloud').click()); // leaves the cursor where it is
+  await waitForSaved(page);
+  assert.equal(server.line(PLAY, 0).line_text, 'Not finished');
+});
+
+test('a request without an answer ends after a minute', async () => {
+  const page = await visit(new Server());
+  await page.waitForSelector('.production-item');
+  await page.clock.install();
+  await page.evaluate(() => {
+    window.fetch = (_, { signal }) => new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason)));
+    window.__clientOptions.global.fetch('https://x.example', {}).catch(e => { window.__ended = explain(e, "Couldn't save."); });
+  });
+  await page.clock.runFor(50000);
+  assert.equal(await page.evaluate(() => window.__ended), undefined);
+  await page.clock.runFor(20000);
+  assert.equal(await page.evaluate(() => window.__ended), "Couldn't save. Check your internet connection.");
+});
+
+test('the keyboard cannot open a second production behind the first', async () => {
+  const server = new Server();
+  const page = await visit(server);
+  await page.waitForSelector('.production-item');
+  const release = hold(server, r => JSON.stringify(r).includes(OTHER_PLAY));
+  server.delay = 60;
+  await page.focus('.production-item:has-text("Hamlet")');
+  await page.keyboard.press('Enter');
+  await page.waitForSelector('#busy.open');
+  await page.keyboard.press('Tab');
+  await page.keyboard.press('Enter');
+  await page.waitForSelector('#editor-screen', { state: 'visible' });
+  release();
+  await page.waitForTimeout(600);
+  assert.equal(await page.evaluate(() => currentProductionTitle), 'Hamlet');
+  // The same from code: only the last one asked for is shown.
+  const late = hold(server, r => JSON.stringify(r).includes(OTHER_PLAY));
+  await page.evaluate(([a, b]) => { selectProduction(a); setTimeout(() => selectProduction(b), 20); }, [OTHER_PLAY, PLAY]);
+  await page.waitForFunction(() => currentProductionTitle === 'Hamlet');
+  late();
+  await page.waitForTimeout(600);
+  assert.equal(await page.evaluate(() => currentProductionTitle), 'Hamlet');
+});
+
+// ── Messages ───────────────────────────────────────────
+
+test('a session that ended is not blamed on another tab', async () => {
+  const page = await visit(new Server());
+  await openPlay(page);
+  await page.evaluate(() => window.__fromOtherTab('SIGNED_OUT', null));
+  await page.waitForSelector('text=You were signed out');
+  assert.doesNotMatch(await page.textContent('#choice-message'), /signed out in another tab/);
+});
+
+testBoth('the name typed when taking a part is kept', async server => {
+  server.addMember(null, 'HAMLET', null);
+  server.addMember(null, 'OPHELIA', 'Olga');
+  for (const [part, name] of [['HAMLET', 'Ann Actor'], ['OPHELIA', 'Olga']]) {
+    const page = await visit(server, { user: ACTOR });
+    await page.fill('#join-code-input', 'ABC234');
+    await page.click('#btn-join-production');
+    await page.click(`.join-char-item:has-text("${part}")`);
+    await page.fill('#join-name', 'Ann Actor');
+    await page.click('#btn-join-confirm');
+    await page.waitForSelector('#editor-screen', { state: 'visible' });
+    // A name the director wrote stays.
+    assert.equal(server.cast_members.find(m => m.character_name === part).display_name, name);
+  }
+});
+
+test('Ctrl+S saves the line being typed, and typing goes on', async () => {
+  const server = new Server();
+  const page = await visit(server);
+  await openPlay(page);
+  await typeInto(page, 1, 'Half a sentence');
+  for (let i = 0; i < 4; i++) await page.keyboard.press('ArrowLeft');
+  await page.evaluate(() => addEventListener('keydown', e => setTimeout(() => { window.__prevented = e.defaultPrevented; }), true));
+  await save(page);
+  assert.equal(await page.evaluate(() => window.__prevented), true);
+  assert.equal(server.line(PLAY, 1).line_text, 'Half a sentence');
+  assert.deepEqual(await typingState(page), { text: 'Half a sentence', editable: true, caret: 11, row: 1 });
+  // Also from the search box.
+  await page.keyboard.press('Enter');
+  await retype(page, 2, 'Another');
+  await page.click('#search-box');
+  await save(page);
+  assert.equal(server.line(PLAY, 2).line_text, 'Another');
+});
+
+// ── Saving: what had no test ───────────────────────────
+
+testBoth('a save that failed is tried again by itself', async server => {
+  const page = await visit(server);
+  await openPlay(page);
+  await page.clock.install();
+  await retype(page, 0, 'Written on a train');
+  server.offline = true;
+  await page.clock.runFor(6000);
+  await waitForToast(page, "Couldn't save");
+  server.offline = false;
+  await page.clock.runFor(20000);
+  await page.evaluate(() => 0);
+  assert.deepEqual(server.writes, []); // not at once
+  await page.clock.runFor(12000);
+  await waitForSaved(page);
+  assert.equal(server.line(PLAY, 0).line_text, 'Written on a train');
+});
+
+testBoth('a save waits for the one that is running', async server => {
+  const page = await visit(server);
+  await openPlay(page);
+  await retype(page, 0, 'First');
+  const release = hold(server, isSave);
+  await page.keyboard.press('Control+s');
+  await page.waitForSelector('#save-indicator.saving');
+  await retype(page, 1, 'Second');
+  let sent = 0;
+  const handle = server.handle;
+  server.handle = function (request, state) { if (isSave(request)) sent++; return handle.call(this, request, state); };
+  await page.click('#btn-switch-production-editor');
+  await page.waitForTimeout(400);
+  assert.equal(sent, 0);
+  release();
+  await page.waitForSelector('#production-screen', { state: 'visible' });
+  assert.deepEqual(page.dialogs, []);
+  assert.deepEqual(server.writes, ['replace_script Hamlet', 'replace_script Hamlet']);
+  assert.deepEqual([0, 1].map(i => server.line(PLAY, i).line_text), ['First', 'Second']);
+});
+
+test('closing the page warns about edits, also in a line being typed', async () => {
+  const server = new Server();
+  const warned = async page => {
+    page.removeAllListeners('dialog');
+    const dialog = page.waitForEvent('dialog', { timeout: 1500 }).catch(() => null);
+    page.close({ runBeforeUnload: true });
+    const asked = await dialog;
+    await asked?.dismiss();
+    return asked?.type();
+  };
+  const page = await visit(server);
+  await openPlay(page);
+  await typeInto(page, 0, 'Half');
+  assert.equal(await warned(page), 'beforeunload');
+  await page.keyboard.press('Enter');
+  assert.equal(await warned(page), 'beforeunload');
+  await save(page);
+  assert.equal(await warned(page), undefined);
+});
+
+testBoth('a script that is saved elsewhere while it loads is read again', async server => {
+  const page = await visit(server);
+  const query = server.query;
+  let changes = 1;
+  server.query = function (request, user) {
+    const rows = query.call(this, request, user);
+    if (request.table === 'script_scenes' && changes > 0) {
+      changes--;
+      this.line(PLAY, 0).line_text = 'Saved while loading';
+      this.production(PLAY).script_revision = randomUUID();
+    }
+    return rows;
+  };
+  await openPlay(page);
+  assert.equal(await lineText(page, 0), 'Saved while loading');
+  await retype(page, 1, 'And edited'); // on the version just read
+  await save(page);
+
+  changes = Infinity;
+  const other = await visit(server);
+  await other.click('.production-item:has-text("Hamlet")');
+  await waitForToast(other, 'being saved on another device');
+  assert.equal(await other.isVisible('#editor-screen'), false);
+});
+
+testBoth('a save that stored a different number of lines is not called saved', async server => {
+  const page = await visit(server);
+  await openPlay(page);
+  await retype(page, 0, 'Counted');
+  const replace = server.replace_script;
+  server.replace_script = function (...args) { const result = replace.apply(this, args); return { ...result, line_count: result.line_count - 1 }; };
+  await page.keyboard.press('Control+s');
+  await waitForToast(page, "Couldn't save");
+  assert.equal(await page.evaluate(() => isDirty), true);
+  assert.equal(await page.locator('#save-indicator.saved').count(), 0);
+});
+
 // ── Run ────────────────────────────────────────────────
 
 (async () => {
   const wanted = process.argv[2] || '';
-  browser = await chromium.launch();
+  // Whatever a page asks for beyond the routes above, sockets included, goes to
+  // a proxy that is not there. Nothing can reach the real server.
+  browser = await chromium.launch({ proxy: { server: 'http://127.0.0.1:9', bypass: '<-loopback>' } });
   let failed = 0;
   for (const [name, run] of tests.filter(([n]) => n.includes(wanted))) {
     try {

@@ -4,7 +4,11 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>CastCircle Script Editor</title>
-  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <!-- One exact version, with its hash. For another one, change both, and run
+       node scripts/web_editor_csp.js -->
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.121.0/dist/umd/supabase.js"
+    integrity="sha384-8iyj9fdzaHyaEbnrpV+/XO7DfQDpyCLUCXjvf8ZUSCdo2V6Tl2aFEkgp+PKsaN+p"
+    crossorigin="anonymous"></script>
   <style>
     :root {
       --bg: #1a1a2e;
@@ -1327,7 +1331,9 @@
       font-size: 15px;
     }
 
-    .busy.open { display: flex; }
+    .busy.open { display: flex; flex-direction: column; gap: 16px; }
+    .busy .btn { animation: appear 0s 3s both; }
+    @keyframes appear { from { visibility: hidden; } }
 
     /* ── Toast ──────────────────────────────── */
     .toast {
@@ -1833,7 +1839,10 @@
 </div>
 
 <!-- Busy -->
-<div class="busy" id="busy" role="status"></div>
+<div class="busy" id="busy">
+  <div id="busy-text" role="status"></div>
+  <button class="btn" id="btn-busy-cancel" style="display:none">Stay on this page</button>
+</div>
 
 <!-- Context Menu -->
 <div class="context-menu" id="context-menu"></div>
@@ -1851,6 +1860,8 @@ const SUPABASE_ANON_KEY = 'sb_publishable_f3YAIMI4GIEIPdDwnvfO3Q_stwSCxXI';
 // Must be listed in the Supabase project's allowed redirect URLs.
 const PASSWORD_RESET_URL = 'https://castcircle-app.web.app/?reset-password=1';
 const MIN_PASSWORD_LENGTH = 12; // same as the app
+const SESSION_KEY = 'sb-vngpbmqymdaxxnvqptsk-auth-token'; // the default of supabase-js
+const REQUEST_TIMEOUT = 60000;
 
 var sb = null;
 
@@ -1865,12 +1876,16 @@ let isOrganizer = false;      // only the organizer may change the script
 let scriptLines = [];
 let scriptScenes = [];        // {id, act, sceneName, location, description}; lines point here by sceneId
 let savedLines = [];          // the lines as they are in the cloud
+let lineage = 0;              // which loaded version the lines come from; Undo can go back to an older one
+let cloudLineage = 0;         // the one the cloud has
+let castMoves = [];           // characters renamed or merged: {id, from, into}
+let castMoved = [];           // those already done in the cast, with the cast rows
 let scriptTitle = 'Untitled';
 let selectedIndices = new Set();
 let focusIndex = 0;           // the one row Tab can reach
 let filterChar = null;
 let filterText = '';
-let editingIndex = -1;
+let editing = null;           // the line in the edit dialog: {lineId, opened: its fields then}
 let isDirty = false;
 let editCount = 0;            // tells a save whether more edits arrived meanwhile
 let activeTab = 'script';
@@ -1892,9 +1907,13 @@ const MAX_UNDO = 30;
 // Auto-save
 let autoSaveTimer = null;
 const AUTO_SAVE_DELAY = 5000;
+const AUTO_SAVE_AT_LATEST = 15000; // also when edits keep coming
 const SAVE_RETRY_DELAY = 30000;
+let unsavedSince = null;
 let savePaused = false;       // the person chose "Decide later"; only Save resumes
 let saveInFlight = null;
+let questionWaits = false;    // saving needs an answer, but a line is being typed
+const sentSaves = new Set();  // hashes of saves that may have arrived without an answer
 
 // Inline editing
 let inlineEdit = null;         // {lineId, textEl} while a line is typed in place
@@ -1959,10 +1978,17 @@ function unwrap({ data, error }) {
   return data;
 }
 
-function setBusy(message) {
+/// Covers the page, for the keyboard as well. `onCancel` adds a way out.
+function setBusy(message, onCancel) {
   const el = document.getElementById('busy');
-  el.textContent = message || '';
+  const cancel = document.getElementById('btn-busy-cancel');
+  if (message && !el.classList.contains('open')) setBusy.focus = document.activeElement;
+  document.getElementById('busy-text').textContent = message || '';
   el.classList.toggle('open', !!message);
+  SCREENS.forEach(id => { document.getElementById(id).inert = !!message; });
+  cancel.style.display = onCancel ? '' : 'none';
+  cancel.onclick = onCancel || null;
+  if (!message && document.activeElement === document.body) setBusy.focus?.focus?.({ preventScroll: true });
 }
 
 /// Shows a question with one button per choice and returns the chosen value.
@@ -1992,8 +2018,10 @@ function choose({ title, message, items = [], choices }) {
   });
 }
 
+const SCREENS = ['auth-screen', 'reset-screen', 'production-screen', 'join-screen', 'import-screen', 'editor-screen'];
+
 function showScreen(id) {
-  for (const s of ['auth-screen', 'reset-screen', 'production-screen', 'join-screen', 'import-screen', 'editor-screen']) {
+  for (const s of SCREENS) {
     document.getElementById(s).style.display = s === id ? 'flex' : 'none';
   }
   closeTopbarMenus();
@@ -2018,13 +2046,14 @@ function mayEdit() {
 // ══════════════════════════════════════════════════════════
 
 function snapshot() {
-  return JSON.stringify({ lines: scriptLines, scenes: scriptScenes });
+  return JSON.stringify({ lines: scriptLines, scenes: scriptScenes, lineage, castMoves });
 }
 
 function restoreSnapshot(json) {
-  const { lines, scenes } = JSON.parse(json);
+  const { lines, scenes, ...rest } = JSON.parse(json);
   scriptLines = lines;
   scriptScenes = scenes;
+  ({ lineage, castMoves } = rest);
 }
 
 function pushUndo() {
@@ -2072,21 +2101,42 @@ function scheduleAutoSave(delay = AUTO_SAVE_DELAY) {
   clearTimeout(autoSaveTimer);
   autoSaveTimer = setTimeout(async () => {
     if (!isDirty || savePaused || !currentProductionId || !currentUser) return;
-    // Never interrupt typing: a save can end in a question.
-    if (isTyping() || document.querySelector('.modal-overlay.open')) {
-      scheduleAutoSave();
-      return;
-    }
-    await saveToCloud(true);
+    if (questionWaits && isOccupied()) scheduleAutoSave();
+    else await saveToCloud(BACKGROUND);
   }, delay);
+}
+
+// Who asked for a save. Only one in the background holds back its questions.
+const MANUAL = { quiet: false };
+const BACKGROUND = { quiet: true, waits: true };
+
+let lastKeyAt = 0;
+window.addEventListener('keydown', () => { lastKeyAt = Date.now(); }, true);
+
+/// True while a dialog would get in the way of what the person is doing.
+function isOccupied() {
+  return isTyping() || Date.now() - lastKeyAt < 2000 ||
+    !!document.querySelector('.modal-overlay.open:not(#choice-modal)');
+}
+
+/// Puts off the question a save has come to. Autosave comes back to it.
+function mustWait(how) {
+  if (!how.waits || !isOccupied()) return false;
+  questionWaits = true;
+  updateSaveIndicator('unsaved');
+  scheduleAutoSave();
+  return true;
 }
 
 function markDirty() {
   repairScenes();
   isDirty = true;
   editCount++;
+  unsavedSince ??= Date.now();
   updateSaveIndicator('unsaved');
-  if (!savePaused) scheduleAutoSave();
+  if (!savePaused) {
+    scheduleAutoSave(Math.max(0, Math.min(AUTO_SAVE_DELAY, unsavedSince + AUTO_SAVE_AT_LATEST - Date.now())));
+  }
 }
 
 function updateSaveIndicator(state) {
@@ -2101,7 +2151,9 @@ function updateSaveIndicator(state) {
     el.innerHTML = '<span class="dot"></span> Saving...';
     el.className = 'save-indicator saving';
   } else if (state === 'unsaved' || isDirty) {
-    el.innerHTML = `<span class="dot"></span> ${savePaused ? 'Not saved. Press Save when you are ready' : 'Unsaved'}`;
+    el.innerHTML = `<span class="dot"></span> ${
+      savePaused ? 'Not saved. Press Save when you are ready'
+        : questionWaits && inlineEdit ? 'Not saved. Finish this line first' : 'Unsaved'}`;
     el.className = 'save-indicator unsaved';
   } else {
     el.innerHTML = '';
@@ -2250,6 +2302,7 @@ async function doSignOut() {
   // Only this browser. The default would sign the person's phone out as well.
   if (browserSession) await sb.auth.signOut({ scope: 'local' });
   sessionLost = false;
+  sessionAsked = false;
   showScreen('auth-screen');
 }
 
@@ -2261,13 +2314,15 @@ async function doSignOut() {
 
 let sessionLost = false;      // the session is no longer currentUser's
 let sessionUser = null;       // whose it is then, if anybody's
+let sessionAsked = false;     // the person has been told
 
-function sessionChanged(user) {
+async function sessionChanged(user, askNow = false) {
   if (!currentUser) return;
   if (user?.id === currentUser.id) {
     if (!sessionLost) return;
     sessionLost = false;
-    choose.cancel?.();
+    if (sessionAsked) choose.cancel?.();
+    sessionAsked = false;
     toast("You're signed in again.");
     if (isDirty && !savePaused) scheduleAutoSave(0);
     return;
@@ -2276,7 +2331,9 @@ function sessionChanged(user) {
   if (currentProductionId) {
     const isNews = !sessionLost;
     sessionLost = true;
-    if (isNews) askAboutSession();
+    if (!isNews) return;
+    while (!askNow && isOccupied()) await new Promise(r => setTimeout(r, 500));
+    if (sessionLost && !sessionAsked && currentProductionId) askAboutSession();
     return;
   }
   const wasResetting = hasRecoverySession;
@@ -2288,6 +2345,7 @@ function sessionChanged(user) {
 /// Uses the page as whoever is signed in now.
 function followSession() {
   sessionLost = false;
+  sessionAsked = false;
   currentUser = sessionUser;
   if (isPasswordResetPage()) return;
   if (currentUser) showProductionScreen();
@@ -2295,12 +2353,13 @@ function followSession() {
 }
 
 async function askAboutSession() {
+  sessionAsked = true;
   choose.cancel?.(); // an open question about saving can wait
   updateSaveIndicator();
   const other = sessionUser;
   const choice = await choose({
     title: other ? 'Someone else signed in' : 'You were signed out',
-    message: `${other ? `Another tab of this browser is now signed in as ${other.email}.` : 'This browser was signed out in another tab.'} ` +
+    message: `${other ? `Another tab of this browser is now signed in as ${other.email}.` : 'This browser is no longer signed in.'} ` +
       `Your script is still on this page, but it can't be saved until ${currentUser.email} signs in again. You can do that in another tab.`,
     choices: [
       { label: 'Download my version', run: exportMarkdown },
@@ -2315,10 +2374,10 @@ async function askAboutSession() {
 }
 
 /// Asks the browser, in case the news from the other tab did not get here.
-async function isStillMySession() {
+async function isStillMySession(askNow = true) {
   const { session } = unwrap(await sb.auth.getSession());
   if (session?.user.id === currentUser?.id) return true;
-  sessionChanged(session?.user ?? null);
+  sessionChanged(session?.user ?? null, askNow);
   return false;
 }
 
@@ -2397,8 +2456,20 @@ async function leaveResetScreen() {
 async function leaveProduction() {
   commitInlineEdit();
   if (isDirty && currentProductionId) {
-    setBusy('Saving...');
-    try { await saveToCloud(true); } finally { setBusy(null); }
+    const how = { quiet: true };
+    let stay;
+    const stayed = new Promise(resolve => {
+      stay = () => {
+        how.waits = true; // in the background from here on
+        resolve('stay');
+      };
+    });
+    setBusy('Saving...', stay);
+    try {
+      if (await Promise.race([saveToCloud(how), stayed]) === 'stay') return false;
+    } finally {
+      setBusy(null);
+    }
   }
   if (isDirty && !confirm("Your last changes aren't saved. Leave without them?")) return false;
   closeProduction();
@@ -2430,7 +2501,13 @@ function closeProduction() {
   undoStack.length = 0;
   redoStack.length = 0;
   isDirty = false;
+  unsavedSince = null;
   savePaused = false;
+  questionWaits = false;
+  sentSaves.clear();
+  castMoves = [];
+  castMoved = [];
+  newIds.clear();
 }
 
 async function switchProduction() {
@@ -2646,23 +2723,33 @@ function adoptScript({ head, lines, scenes }) {
   currentProductionTitle = head.title;
   scriptTitle = head.title;
   currentJoinCode = head.join_code || '';
+  if ((head.script_revision || null) !== currentRevision) cloudLineage++;
+  lineage = cloudLineage;
   currentRevision = head.script_revision || null;
   isOrganizer = head.organizer_id === currentUser.id;
   scriptLines = lines;
   scriptScenes = scenes;
   savedLines = JSON.parse(JSON.stringify(lines));
+  castMoves = castMoved.map(({ rows, ...move }) => move);
   isDirty = false;
+  unsavedSince = null;
   savePaused = false;
+  questionWaits = false;
+  sentSaves.clear();
   selectedIndices.clear();
   document.body.classList.toggle('view-only', !isOrganizer);
 }
 
+let openRequests = 0;
+
 async function selectProduction(id) {
   if (!await leaveProduction()) return;
+  const request = ++openRequests;
   setBusy('Opening the script...');
   try {
     // Nothing on the page changes until everything has arrived.
     const script = await fetchScript(id);
+    if (request !== openRequests) return; // another one was opened meanwhile
     adoptScript(script);
     if (script.lines.length === 0) {
       if (isOrganizer) showImportScreen();
@@ -2670,16 +2757,18 @@ async function selectProduction(id) {
       return;
     }
     await refreshRecordings(id);
+    if (request !== openRequests) return;
     showEditor();
     toast(isOrganizer
       ? `Loaded ${scriptLines.length} lines`
       : 'You can read this script. Only the director can change it.');
   } catch (e) {
+    if (request !== openRequests) return;
     toast(explain(e, "Couldn't open the script."));
     closeProduction();
     await showProductionScreen();
   } finally {
-    setBusy(null);
+    if (request === openRequests) setBusy(null);
   }
 }
 
@@ -2844,6 +2933,8 @@ async function startJoinProduction() {
 
 async function confirmJoinProduction() {
   if (!joinProductionId) return;
+  const name = document.getElementById('join-name').value.trim();
+  let nameSaved = true;
   try {
     if (joinSelectedMemberId) {
       const result = unwrap(await sb.rpc('claim_cast_invitation', { member_id: joinSelectedMemberId, code: joinCode }));
@@ -2853,8 +2944,8 @@ async function confirmJoinProduction() {
         return;
       }
       if (result === 'invalid_code') throw new UserError('That code no longer works. Ask your director for a new one.');
+      nameSaved = await nameMyPart(joinSelectedMemberId, name);
     } else {
-      const name = document.getElementById('join-name').value.trim();
       if (!name) {
         toast('Enter your name, so the cast knows who joined.');
         document.getElementById('join-name').focus();
@@ -2868,8 +2959,24 @@ async function confirmJoinProduction() {
       }));
     }
     await selectProduction(joinProductionId);
+    if (!nameSaved) toast("You joined, but your name wasn't saved. Ask your director to add it.");
   } catch (e) {
     toast(explain(e, "Couldn't join the production."));
+  }
+}
+
+/// Puts the typed name on the part just taken, unless the director gave one.
+/// The part is taken by then, so a failure here is only reported.
+async function nameMyPart(memberId, name) {
+  if (!name) return true;
+  try {
+    const mine = () => sb.from('cast_members');
+    const row = unwrap(await mine().select('display_name').eq('id', memberId).maybeSingle());
+    if (row?.display_name?.trim()) return true;
+    return unwrap(await mine().update({ display_name: name }).eq('id', memberId).select('id')).length > 0;
+  } catch (e) {
+    console.warn('Name not saved:', e);
+    return false;
   }
 }
 
@@ -2975,20 +3082,22 @@ async function sendScript(productionId, payload, base, removeRecorded) {
 }
 
 /// Returns true when the script on this page is the one in the cloud.
-async function saveToCloud(isAutoSave) {
-  if (!isAutoSave) commitInlineEdit();
+async function saveToCloud(how) {
+  if (!how.quiet && !how.typing) commitInlineEdit();
   while (saveInFlight) await saveInFlight;
   if (!currentProductionId || !currentUser || !isOrganizer) return !isDirty;
   if (sessionLost) {
-    if (!isAutoSave) askAboutSession();
+    if (!how.quiet) askAboutSession();
     return !isDirty;
   }
   if (!isDirty) {
-    if (!isAutoSave) toast('Everything is saved');
+    if (how.quiet) return true;
+    if (!castIsBehind()) toast('Everything is saved');
+    else if (await updateCast()) toast('The cast is up to date');
     return true;
   }
-  if (!isAutoSave) savePaused = false;
-  saveInFlight = saveScript(isAutoSave, []);
+  if (!how.quiet) savePaused = false;
+  saveInFlight = saveScript(how, []);
   try {
     return await saveInFlight;
   } finally {
@@ -2996,22 +3105,31 @@ async function saveToCloud(isAutoSave) {
   }
 }
 
-async function saveScript(isAutoSave, removeRecorded) {
+async function saveScript(how, removeRecorded, hasNewIds = false) {
   // The id and the lines are read together, and the page never switches to
   // another production without waiting for this save.
   const productionId = currentProductionId;
+  if (lineage !== cloudLineage) {
+    if (mustWait(how)) return false;
+    const answer = await askAboutOlderVersion(productionId);
+    if (answer !== 'save') return answer;
+  }
   const payload = scriptPayload(productionId, scriptLines, scriptScenes);
   const sentLines = JSON.stringify(scriptLines);
   const edits = editCount;
+  const moves = castMoves;
   clearTimeout(autoSaveTimer);
+  unsavedSince = null;
+  questionWaits = false;
   updateSaveIndicator('saving');
 
   let result;
   try {
-    if (!await isStillMySession()) {
+    if (!await isStillMySession(!how.waits)) {
       updateSaveIndicator('unsaved');
       return false;
     }
+    sentSaves.add(await hashOf(payload));
     result = await sendScript(productionId, payload, currentRevision, removeRecorded);
     const { data, error } = result;
     if (!error && (data?.line_count !== payload.lines.length || data?.scene_count !== payload.scenes.length)) {
@@ -3024,15 +3142,19 @@ async function saveScript(isAutoSave, removeRecorded) {
   const { data, error } = result;
   if (!error) {
     scriptSaved(data.revision, sentLines, edits);
-    if (!isAutoSave) toast(`Saved ${payload.lines.length} lines`);
+    const castDone = await updateCast(moves);
+    if (!how.quiet && castDone) toast(`Saved ${payload.lines.length} lines`);
     return !isDirty;
   }
 
   updateSaveIndicator('unsaved');
   try {
-    if (error.code === 'CC001') return await resolveConflict(isAutoSave, payload, sentLines, edits);
+    if (error.code === 'CC001') return await resolveConflict(how, payload, sentLines, edits, moves);
+    if (error.code === 'CC004' && !hasNewIds && replaceIds(JSON.parse(error.details || '[]'))) {
+      return await saveScript(how, removeRecorded, true);
+    }
     if (error.code === 'CC002' || /Recorded script lines cannot be removed/.test(error.message || '')) {
-      return await resolveRecordedLines(isAutoSave, error, removeRecorded);
+      return await resolveRecordedLines(how, error, removeRecorded);
     }
     throw error;
   } catch (e) {
@@ -3045,6 +3167,7 @@ async function saveScript(isAutoSave, removeRecorded) {
 function scriptSaved(revision, sentLines, edits) {
   currentRevision = revision;
   savedLines = JSON.parse(sentLines);
+  sentSaves.clear();
   if (editCount === edits) {
     isDirty = false;
     updateSaveIndicator('saved');
@@ -3054,14 +3177,48 @@ function scriptSaved(revision, sentLines, edits) {
   }
 }
 
+const newIds = new Map(); // id used by another production → the one used here instead
+
+/// Gives lines and scenes other ids where another production has theirs.
+/// Undo can bring an old one back, so each always gets the same new one.
+function replaceIds(taken) {
+  for (const id of taken) if (!newIds.has(id)) newIds.set(id, crypto.randomUUID());
+  const idFor = id => newIds.get(id) ?? id;
+  for (const line of scriptLines) {
+    line.id = idFor(line.id);
+    line.sceneId = idFor(line.sceneId);
+  }
+  for (const scene of scriptScenes) scene.id = idFor(scene.id);
+  activeSceneId = idFor(activeSceneId);
+  // A line can be open in place or in the dialog.
+  if (inlineEdit) inlineEdit.lineId = idFor(inlineEdit.lineId);
+  if (editing) editing.lineId = idFor(editing.lineId);
+  if (activeTab === 'scenes') renderScenePanel();
+  return taken.length > 0;
+}
+
+async function hashOf(payload) {
+  const bytes = new TextEncoder().encode(JSON.stringify(payload));
+  return new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)).join();
+}
+
 /// Someone saved a newer version. Never overwrite it without asking.
-async function resolveConflict(isAutoSave, payload, sentLines, edits) {
+async function resolveConflict(how, payload, sentLines, edits, moves) {
   const newer = await fetchScript(currentProductionId);
   // A save whose reply was lost looks like a conflict with ourselves.
-  if (JSON.stringify(scriptPayload(currentProductionId, newer.lines, newer.scenes)) === JSON.stringify(payload)) {
-    scriptSaved(newer.head.script_revision, sentLines, edits);
-    return !isDirty;
+  const newerPayload = scriptPayload(currentProductionId, newer.lines, newer.scenes);
+  if (sentSaves.has(await hashOf(newerPayload))) {
+    if (JSON.stringify(newerPayload) === JSON.stringify(payload)) {
+      scriptSaved(newer.head.script_revision, sentLines, edits);
+      await updateCast(moves);
+      return !isDirty;
+    }
+    currentRevision = newer.head.script_revision || null;
+    savedLines = newer.lines;
+    sentSaves.clear();
+    return saveScript(how, []); // what was edited since then
   }
+  if (mustWait(how)) return false;
 
   const choice = await choose({
     title: 'This script was changed somewhere else',
@@ -3077,27 +3234,91 @@ async function resolveConflict(isAutoSave, payload, sentLines, edits) {
     // Still compared, now with the version just seen.
     currentRevision = newer.head.script_revision || null;
     savedLines = JSON.parse(JSON.stringify(newer.lines)); // what "Put the lines back" restores from
-    return saveScript(isAutoSave, []);
+    return saveScript(how, []);
   }
-  if (choice === 'theirs') {
-    pushUndo();
-    adoptScript(newer);
-    updateSaveIndicator('saved');
-    render();
-    toast('Loaded the newer version. Undo brings yours back.');
-    return true;
-  }
+  if (choice === 'theirs') return useNewerVersion(newer);
   return decideLater();
+}
+
+function useNewerVersion(newer) {
+  pushUndo();
+  adoptScript(newer);
+  updateSaveIndicator('saved');
+  render();
+  toast('Loaded the newer version. Undo brings yours back.');
+  return true;
+}
+
+/// Undo went back to before a newer version was loaded. Saving that takes the
+/// other person's work out again.
+async function askAboutOlderVersion(productionId) {
+  const choice = await choose({
+    title: 'This is your version from before',
+    message: `You undid loading the newer version of "${currentProductionTitle}". If you save now, your older version replaces it for the whole cast.`,
+    choices: [
+      { label: 'Download my version', run: exportMarkdown },
+      { label: 'Go back to the newer version', value: 'newer' },
+      { label: 'Replace it with mine', value: 'save', className: 'btn-danger' },
+      { label: 'Decide later', value: 'later' },
+    ],
+  });
+  if (choice === 'save') {
+    lineage = cloudLineage;
+    return 'save';
+  }
+  if (choice === 'later') return decideLater();
+  try {
+    return useNewerVersion(await fetchScript(productionId));
+  } catch (e) {
+    toast(explain(e, "Couldn't load the script."));
+    return decideLater();
+  }
+}
+
+// A part in the cast is tied to its lines by the character's name alone, so a
+// character that is renamed or merged has to be renamed there too.
+
+const castIsBehind = (moves = castMoves) => moves.map(m => m.id).join() !== castMoved.map(m => m.id).join();
+
+/// Brings the cast to the names in the script just saved. Says so if it fails.
+async function updateCast(moves = castMoves) {
+  if (!castIsBehind(moves)) return true;
+  const productionId = currentProductionId;
+  const rename = async (from, into, rows) => {
+    let query = sb.from('cast_members').update({ character_name: into })
+      .eq('production_id', productionId).eq('character_name', from);
+    if (rows) query = query.in('id', rows);
+    return unwrap(await query.select('id')).map(row => row.id);
+  };
+  try {
+    // First take back what Undo has undone, then do what is new.
+    while (castMoved.some((move, i) => move.id !== moves[i]?.id)) {
+      const { from, into, rows } = castMoved.at(-1);
+      if (rows.length) await rename(into, from, rows);
+      castMoved.pop();
+    }
+    for (const move of moves.slice(castMoved.length)) {
+      castMoved.push({ ...move, rows: await rename(move.from, move.into) });
+    }
+    renderCastPanel();
+    return true;
+  } catch (e) {
+    console.error('Cast not renamed:', e);
+    toast('The script is saved, but the cast still has the old name of a character. ' +
+      'Press Save to try again, or change the part in the app under Cast & Roles.');
+    return false;
+  }
 }
 
 function decideLater() {
   savePaused = true;
+  questionWaits = false;
   updateSaveIndicator('unsaved');
   return false;
 }
 
 /// The server keeps lines that have recordings unless we name them.
-async function resolveRecordedLines(isAutoSave, error, alreadyNamed) {
+async function resolveRecordedLines(how, error, alreadyNamed) {
   let blocked = [];
   try { blocked = JSON.parse(error.details || '[]') || []; } catch (_) {}
   // Older servers do not say which lines, and none lists more than 50.
@@ -3115,6 +3336,7 @@ async function resolveRecordedLines(isAutoSave, error, alreadyNamed) {
     });
   }
   if (blocked.length === 0) throw error;
+  if (mustWait(how)) return false;
 
   const canRemove = error.code === 'CC002';
   const items = blocked.slice(0, 8).map(b =>
@@ -3137,10 +3359,10 @@ async function resolveRecordedLines(isAutoSave, error, alreadyNamed) {
   const ids = blocked.map(b => b.line_id);
   if (choice === 'restore') {
     putLinesBack(new Set(ids));
-    return saveScript(isAutoSave, []);
+    return saveScript(how, []);
   }
   if (choice === 'remove') {
-    const saved = await saveScript(isAutoSave, [...alreadyNamed, ...ids]);
+    const saved = await saveScript(how, [...alreadyNamed, ...ids]);
     await removeQueuedFiles();
     await refreshRecordings(currentProductionId);
     render();
@@ -3225,7 +3447,7 @@ function parseScript(rawText, fileName) {
   rawText = preProcessText(rawText);
 
   const knownChars = new Set();
-  const charPattern = /^([A-Z][A-Z.\s,]+(?:,\s*[A-Z][A-Z.\s]+)*)\.\s/gm;
+  const charPattern = /^([A-Z][A-Z.\s,]+)\.\s/gm;
   let m;
   while ((m = charPattern.exec(rawText)) !== null) {
     const name = m[1].trim();
@@ -3284,10 +3506,8 @@ function parseScript(rawText, fileName) {
 
     let foundCue = false;
     for (const char of sortedChars) {
-      const escaped = char.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const cueMatch = cleaned.match(new RegExp('^' + escaped + '\\.\\s+(.*)'));
-      if (cueMatch) {
-        flushDialogue(); currentChar = char; dialogueParts = [cueMatch[1]]; foundCue = true; break;
+      if (cleaned.startsWith(`${char}.`) && /\s/.test(cleaned.charAt(char.length + 1))) {
+        flushDialogue(); currentChar = char; dialogueParts = [cleaned.slice(char.length + 1).trim()]; foundCue = true; break;
       }
     }
     if (foundCue) continue;
@@ -3320,8 +3540,9 @@ function parseScript(rawText, fileName) {
     return false;
   }
   pushUndo();
+  const previous = { lines: scriptLines, scenes: scriptScenes };
   scriptLines = withKnownLineIds(result);
-  scriptScenes = deriveScenes(scriptLines);
+  scriptScenes = scenesAfterImport(scriptLines, previous);
   if (fileName) {
     scriptTitle = fileName.replace(/\.(txt|md|markdown)$/i, '')
       .replace(/[_-]/g, ' ')
@@ -3343,9 +3564,56 @@ function withKnownLineIds(imported) {
   const unsaved = scriptLines.filter(l => !used.has(l.id));
   for (const [id, old] of matchLineIds(unsaved, imported.filter(l => !idFor.has(l.id)))) idFor.set(id, old);
   for (const line of savedLines) if (!known.has(line.id)) known.set(line.id, line);
+  const names = new Set([...imported, ...scriptLines].flatMap(l => l.lineType === 'dialogue' ? [l.character] : []));
   return imported.map(line => {
     const old = known.get(idFor.get(line.id));
-    return { ...line, id: old?.id ?? line.id, multiCharacters: old?.multiCharacters ?? [] };
+    const shared = old?.multiCharacters?.length ? old.multiCharacters : namesIn(line.character, names);
+    return { ...line, id: old?.id ?? line.id, multiCharacters: shared };
+  });
+}
+
+/// "ANNA, BEN" and "ANNA AND BEN" are two people if both have lines of their own.
+function namesIn(character, known) {
+  const names = character.split(/,| AND /).map(n => n.trim()).filter(Boolean);
+  return names.length > 1 && names.every(n => known.has(n)) ? names : [];
+}
+
+/// The scenes of imported lines, with the names and notes they had before.
+function scenesAfterImport(lines, previous) {
+  const oldLines = new Map(previous.lines.map(l => [l.id, l]));
+  const oldScenes = new Map(previous.scenes.map(s => [s.id, s]));
+  const isKnown = l => oldScenes.has(oldLines.get(l.id)?.sceneId);
+
+  // A file that marks no scenes, like our own export, says nothing about them.
+  // If it is mostly this script, its scenes stay as they are.
+  if (!lines.some(l => l.scene) && lines.filter(isKnown).length * 2 > lines.length) {
+    let place = oldLines.get(lines.find(isKnown).id);
+    for (const line of lines) {
+      place = oldLines.get(line.id) ?? place;
+      Object.assign(line, { act: place.act, scene: place.scene, sceneId: place.sceneId });
+    }
+    return previous.scenes;
+  }
+
+  const scenes = deriveScenes(lines);
+  const taken = new Set();
+  return scenes.map(scene => {
+    const own = lines.filter(l => l.sceneId === scene.id);
+    const counts = new Map();
+    for (const line of own.filter(isKnown)) {
+      const id = oldLines.get(line.id).sceneId;
+      counts.set(id, (counts.get(id) || 0) + 1);
+    }
+    const [oldId, count] = [...counts].sort((a, b) => b[1] - a[1])[0] ?? [];
+    if (!count || count * 2 <= own.length || taken.has(oldId)) return scene;
+    taken.add(oldId);
+    own.forEach(l => { l.sceneId = oldId; });
+    const old = oldScenes.get(oldId);
+    const first = previous.lines.find(l => l.sceneId === oldId);
+    // The file decides on the name if it calls the scene something else now.
+    const sameMarks = first.act === own[0].act && first.scene === own[0].scene;
+    return sameMarks ? old : { ...scene, id: oldId, description: old.description,
+      location: old.location === first.scene ? scene.location : old.location };
   });
 }
 
@@ -3731,7 +3999,7 @@ function render() {
   // Something other than the person typing asked for this, such as a
   // recording that ended. Keep the text, and let them go on.
   const typing = isTyping()
-    ? { lineId: inlineEdit.lineId, caret: window.getSelection().focusOffset }
+    ? { lineId: inlineEdit.lineId, caret: caretOffset(inlineEdit.textEl) }
     : null;
   commitInlineEdit();
 
@@ -3778,7 +4046,6 @@ function render() {
   // Script area
   const area = document.getElementById('script-area');
   const hadFocus = area.contains(document.activeElement);
-  const searchLower = filterText.toLowerCase();
   const sceneStarts = new Map(scenes.map(s => [s.startIndex, s]));
   focusIndex = Math.max(0, Math.min(focusIndex, scriptLines.length - 1));
 
@@ -3786,11 +4053,7 @@ function render() {
 
   for (let i = 0; i < scriptLines.length; i++) {
     const line = scriptLines[i];
-    const matchesChar = !filterChar || speakersOf(line).includes(filterChar);
-    const matchesSearch = !searchLower ||
-      (line.text && line.text.toLowerCase().includes(searchLower)) ||
-      (line.character && line.character.toLowerCase().includes(searchLower));
-    const filtered = !matchesChar || !matchesSearch;
+    const filtered = !isShown(line);
     const selected = selectedIndices.has(i);
     const color = line.character ? charColor(line.character) : 'var(--text-dim)';
 
@@ -3842,6 +4105,13 @@ function render() {
   // Update scene panel if visible
   if (activeTab === 'scenes') renderScenePanel();
   if (activeTab === 'recordings') renderRecordingsPanel();
+}
+
+/// Whether the character filter and the search let a line through.
+function isShown(line) {
+  const search = filterText.toLowerCase();
+  return (!filterChar || speakersOf(line).includes(filterChar)) &&
+    (!search || line.text.toLowerCase().includes(search) || line.character.toLowerCase().includes(search));
 }
 
 function rowAt(idx) {
@@ -4246,7 +4516,7 @@ function startInlineEdit(idx, caret = null) {
   const textEl = document.querySelector(`.line-text[data-line-index="${idx}"]`);
   if (!textEl || inlineEdit?.textEl === textEl) return;
   commitInlineEdit();
-  inlineEdit = { lineId: scriptLines[idx].id, textEl };
+  inlineEdit = { lineId: scriptLines[idx].id, textEl, before: typedText(textEl) };
 
   textEl.setAttribute('contenteditable', 'true');
   textEl.classList.add('line-text-editable');
@@ -4269,10 +4539,38 @@ function startInlineEdit(idx, caret = null) {
   sel.addRange(range);
 }
 
+/// What is in the line, with a line break for every new row or paragraph.
+/// innerText does not work for rows that are not drawn at the moment.
+function typedText(textEl) {
+  const copy = textEl.cloneNode(true);
+  copy.querySelectorAll('br').forEach(el => el.replaceWith('\n'));
+  copy.querySelectorAll('div, p, li, h1, h2, h3, h4, h5, h6, tr').forEach(el => el.before('\n'));
+  return copy.textContent.trim();
+}
+
+/// Where the cursor is in the line, in characters.
+function caretOffset(textEl) {
+  const { focusNode, focusOffset } = window.getSelection();
+  if (!textEl.contains(focusNode)) return 0;
+  const range = document.createRange();
+  range.setStart(textEl, 0);
+  range.setEnd(focusNode, focusOffset);
+  return range.toString().length;
+}
+
 const isTyping = () => !!inlineEdit && document.activeElement === inlineEdit.textEl;
 
 function onInlineKeyDown(e) {
   e.stopPropagation(); // these keys belong to the text, not to the script
+  if (isSaveKey(e)) {
+    e.preventDefault();
+    const { lineId, textEl } = inlineEdit;
+    const caret = caretOffset(textEl);
+    commitInlineEdit();
+    startInlineEdit(scriptLines.findIndex(l => l.id === lineId), caret);
+    saveToCloud({ ...MANUAL, typing: true });
+    return;
+  }
   if (e.key !== 'Escape' && (e.key !== 'Enter' || e.shiftKey)) return;
   e.preventDefault();
   const row = e.currentTarget.closest('.script-line');
@@ -4289,16 +4587,18 @@ function commitInlineEdit() {
 /// release of a mouse button, and the button pressed must still be there.
 function finishInlineEdit(keep) {
   if (!inlineEdit) return;
-  const { lineId, textEl } = inlineEdit;
+  const { lineId, textEl, before } = inlineEdit;
   inlineEdit = null; // first, as the steps below end up here again
-  const typed = textEl.textContent.trim();
+  let typed = typedText(textEl);
   textEl.removeEventListener('keydown', onInlineKeyDown);
   textEl.removeEventListener('blur', commitInlineEdit);
   textEl.removeAttribute('contenteditable');
   textEl.classList.remove('line-text-editable');
   // By id: the line may have moved, or be gone, since the typing began.
   const line = scriptLines.find(l => l.id === lineId);
-  if (line && keep && typed !== line.text) {
+  if (line && keep && typed !== before) {
+    // Breaks are kept only where the edit dialog had put some.
+    if (!line.text.includes('\n')) typed = typed.replace(/\s*\n\s*/g, ' ');
     pushUndo();
     line.text = typed;
     markDirty();
@@ -4380,7 +4680,7 @@ function toggleSelect(e, idx) {
   if (e.shiftKey && selectedIndices.size > 0) {
     const last = Math.max(...selectedIndices);
     const [lo, hi] = idx > last ? [last, idx] : [idx, last];
-    for (let i = lo; i <= hi; i++) selectedIndices.add(i);
+    for (let i = lo; i <= hi; i++) if (isShown(scriptLines[i])) selectedIndices.add(i);
   } else if (e.metaKey || e.ctrlKey) {
     selectedIndices.has(idx) ? selectedIndices.delete(idx) : selectedIndices.add(idx);
   } else {
@@ -4393,7 +4693,7 @@ function toggleSelect(e, idx) {
 
 function selectAll() {
   for (let i = 0; i < scriptLines.length; i++) {
-    if (!filterChar || speakersOf(scriptLines[i]).includes(filterChar)) selectedIndices.add(i);
+    if (isShown(scriptLines[i])) selectedIndices.add(i);
   }
   showSelection();
 }
@@ -4517,7 +4817,6 @@ function scrollToLine(idx) {
 function openEditModal(idx) {
   if (!mayEdit()) return;
   commitInlineEdit();
-  editingIndex = idx;
   const line = scriptLines[idx];
   document.getElementById('edit-type').value = line.lineType;
   document.getElementById('edit-char').value = line.character;
@@ -4525,6 +4824,7 @@ function openEditModal(idx) {
   document.getElementById('edit-text').value = line.text;
   document.getElementById('edit-act').value = line.act || '';
   document.getElementById('edit-scene').value = line.scene || '';
+  editing = { lineId: line.id, opened: editFields() };
   updateEditModalFields();
   openModal('edit-modal');
   setTimeout(() => document.getElementById('edit-text').focus(), 50);
@@ -4537,19 +4837,35 @@ function updateEditModalFields() {
   document.getElementById('edit-direction-group').style.display = showChar ? '' : 'none';
 }
 
+function editFields() {
+  const value = id => document.getElementById(id).value.trim();
+  return {
+    lineType: value('edit-type'), character: value('edit-char'), direction: value('edit-direction'),
+    text: value('edit-text'), act: value('edit-act'), scene: value('edit-scene'),
+  };
+}
+
 function saveEdit() {
-  if (editingIndex < 0 || !mayEdit()) return;
+  if (!editing || !mayEdit()) return;
+  // By id: a newer version may have been loaded below the dialog.
+  const find = () => scriptLines.findIndex(l => l.id === editing.lineId);
+  if (find() < 0) {
+    toast('That line is no longer in the script. Copy your text to keep it, then press Cancel.');
+    return;
+  }
   pushUndo();
-  const line = scriptLines[editingIndex];
-  line.lineType = document.getElementById('edit-type').value;
-  setSpeaker(line, document.getElementById('edit-char').value.trim(), new Set(getCharacters().map(c => c.name)));
-  line.stageDirection = document.getElementById('edit-direction').value.trim();
-  line.text = document.getElementById('edit-text').value.trim();
-  retagLines([editingIndex],
-    document.getElementById('edit-act').value.trim(),
-    document.getElementById('edit-scene').value.trim());
+  const index = find();
+  const line = scriptLines[index];
+  const now = editFields();
+  // Only what was changed here, or the rest would go back to how it was then.
+  const changed = name => now[name] !== editing.opened[name];
+  if (changed('lineType')) line.lineType = now.lineType;
+  if (changed('character')) setSpeaker(line, now.character, new Set(getCharacters().map(c => c.name)));
+  if (changed('direction')) line.stageDirection = now.direction;
+  if (changed('text')) line.text = now.text;
+  retagLines([index], changed('act') ? now.act : null, changed('scene') ? now.scene : null);
   closeModal('edit-modal');
-  editingIndex = -1;
+  editing = null;
   markDirty();
   render();
   toast('Line updated');
@@ -4557,7 +4873,7 @@ function saveEdit() {
 
 function closeEditModal() {
   closeModal('edit-modal');
-  editingIndex = -1;
+  editing = null;
 }
 
 // ══════════════════════════════════════════════════════════
@@ -4578,6 +4894,7 @@ function filterByChar(name) {
 
 function filterLines() {
   filterText = document.getElementById('search-box').value;
+  for (const i of selectedIndices) if (!isShown(scriptLines[i])) selectedIndices.delete(i);
   render();
 }
 
@@ -4589,6 +4906,7 @@ function giveAllLines(from, into) {
   }
   pushUndo();
   const count = scriptLines.filter(line => replaceSpeaker(line, from, into)).length;
+  castMoves = [...castMoves, { id: crypto.randomUUID(), from, into }];
   if (filterChar === from) filterChar = into;
   markDirty();
   render();
@@ -4673,6 +4991,7 @@ function doReassign() {
     for (const line of scriptLines) {
       if (replaceSpeaker(line, oldChar, newName)) count++;
     }
+    if (oldChar !== newName) castMoves = [...castMoves, { id: crypto.randomUUID(), from: oldChar, into: newName }];
     filterChar = newName || null;
   }
 
@@ -4687,15 +5006,30 @@ function doReassign() {
 // IMPORT / EXPORT
 // ══════════════════════════════════════════════════════════
 
-function handleFile(file) {
-  const reader = new FileReader();
-  reader.onload = (e) => {
-    if (!parseScript(e.target.result, file.name)) return;
-    showEditor();
-    toast(`Imported ${scriptLines.length} lines`);
-  };
-  reader.onerror = () => toast("Couldn't read that file.");
-  reader.readAsText(file);
+async function handleFile(file) {
+  const productionId = currentProductionId;
+  let text;
+  try {
+    text = decodeText(await file.arrayBuffer());
+  } catch (_) {
+    toast("Couldn't read that file.");
+    return;
+  }
+  if (!productionId || productionId !== currentProductionId) return; // left meanwhile
+  if (!parseScript(text, file.name)) return;
+  showEditor();
+  toast(`Imported ${scriptLines.length} lines`);
+}
+
+function decodeText(bytes) {
+  const [first, second] = new Uint8Array(bytes);
+  if (first === 0xFF && second === 0xFE) return new TextDecoder('utf-16le').decode(bytes);
+  if (first === 0xFE && second === 0xFF) return new TextDecoder('utf-16be').decode(bytes);
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  } catch (_) {
+    return new TextDecoder('windows-1252').decode(bytes); // older Windows programs
+  }
 }
 
 function exportMarkdown() {
@@ -4810,6 +5144,11 @@ function openModal(id) {
 
 function closeModal(id) {
   document.getElementById(id).classList.remove('open');
+  const below = document.querySelector('.modal-overlay.open');
+  if (below) { // a question about saving can come on top of another dialog
+    (below.querySelector('textarea') || below.querySelector('input, select, button'))?.focus();
+    return;
+  }
   if (focusBeforeModal?.isConnected) focusBeforeModal.focus();
   focusBeforeModal = null;
 }
@@ -5095,6 +5434,8 @@ function toggleSidebar() {
 // KEYBOARD SHORTCUTS
 // ══════════════════════════════════════════════════════════
 
+const isSaveKey = e => e.key.toLowerCase() === 's' && (e.metaKey || e.ctrlKey);
+
 document.addEventListener('keydown', (e) => {
   // If in inline editing, skip global shortcuts
   if (isTyping()) return;
@@ -5141,6 +5482,13 @@ document.addEventListener('keydown', (e) => {
     return;
   }
 
+  // Cmd/Ctrl + S: save, also from the search box
+  if (isSaveKey(e) && document.getElementById('editor-screen').style.display === 'flex') {
+    e.preventDefault();
+    saveToCloud(MANUAL);
+    return;
+  }
+
   // Skip if focused on input/textarea
   if (['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target.tagName) || e.target.isContentEditable) return;
 
@@ -5157,13 +5505,6 @@ document.addEventListener('keydown', (e) => {
 
   // Editor must be visible
   if (document.getElementById('editor-screen').style.display !== 'flex') return;
-
-  // Cmd/Ctrl + S: save
-  if (e.key === 's' && (e.metaKey || e.ctrlKey)) {
-    e.preventDefault();
-    saveToCloud(false);
-    return;
-  }
 
   // Cmd/Ctrl + Z: undo
   if (e.key.toLowerCase() === 'z' && (e.metaKey || e.ctrlKey) && !e.shiftKey) {
@@ -5249,9 +5590,8 @@ function navigateSelection(direction, extend) {
   let next = selectedIndices.size > 0
     ? (direction > 0 ? Math.max(...selectedIndices) : Math.min(...selectedIndices)) + direction
     : focusIndex;
-  if (next < 0) next = 0;
-  if (next >= scriptLines.length) next = scriptLines.length - 1;
-  if (next < 0) return;
+  while (scriptLines[next] && !isShown(scriptLines[next])) next += direction;
+  if (!scriptLines[next]) return;
 
   if (!extend) selectedIndices.clear();
   selectedIndices.add(next);
@@ -5365,7 +5705,7 @@ function wireEvents() {
   });
 
   // Editor topbar
-  document.getElementById('btn-save-cloud').addEventListener('click', () => saveToCloud(false));
+  document.getElementById('btn-save-cloud').addEventListener('click', () => saveToCloud(MANUAL));
   document.getElementById('btn-import-new').addEventListener('click', showImportScreen);
   document.getElementById('btn-export-md').addEventListener('click', exportMarkdown);
   document.getElementById('btn-export-txt').addEventListener('click', exportPlainText);
@@ -5461,6 +5801,50 @@ function wireEvents() {
 // INIT
 // ══════════════════════════════════════════════════════════
 
+/// A request that never gets an answer would block saving for good.
+async function fetchWithTimeout(url, options = {}) {
+  const abort = new AbortController();
+  const timer = setTimeout(() => abort.abort(new TypeError('Failed to fetch: no answer')), REQUEST_TIMEOUT);
+  const cancel = () => abort.abort(options.signal.reason);
+  if (options.signal?.aborted) cancel();
+  options.signal?.addEventListener('abort', cancel);
+  try {
+    const response = await fetch(url, { ...options, signal: abort.signal });
+    // The answer counts only once all of it is here.
+    const body = [204, 205, 304].includes(response.status) ? null : await response.arrayBuffer();
+    return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
+  } finally {
+    clearTimeout(timer);
+    options.signal?.removeEventListener('abort', cancel);
+  }
+}
+
+/// Links in our emails sign people in. Asks first if somebody else is signed
+/// in here. Runs before supabase-js reads the address.
+async function askAboutSignInLink(fragment) {
+  const token = fragment.get('access_token');
+  if (!token) return;
+  let current = null;
+  let linked = {};
+  try { current = JSON.parse(localStorage.getItem(SESSION_KEY))?.user; } catch (_) {}
+  if (!current) return;
+  try {
+    const bytes = Uint8Array.from(atob(token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
+    linked = JSON.parse(new TextDecoder().decode(bytes)) || {};
+  } catch (_) {}
+  if (linked.sub === current.id) return;
+  const choice = await choose({
+    title: 'This link signs in someone else',
+    message: `You are signed in as ${current.email}. The link you opened is for ${linked.email || 'another account'}. Continue only if you asked for that link.`,
+    choices: [
+      { label: `Continue as ${linked.email || 'the other account'}`, value: 'follow' },
+      { label: `Stay signed in as ${current.email}`, value: 'stay' },
+    ],
+  });
+  if (choice === 'stay') window.location.replace(window.location.pathname);
+  return choice;
+}
+
 (async function init() {
   wireEvents();
 
@@ -5472,6 +5856,7 @@ function wireEvents() {
   const linkNotice = linkFailed
     ? 'That link has expired or was already used. Sign in, and we can send a new one if you need it.'
     : query.has('code') ? 'Email confirmed. Go back to the app and sign in.' : '';
+  if (await askAboutSignInLink(fragment) === 'stay') return; // the page loads again without the link
 
   // Wait for supabase-js
   const deadline = Date.now() + 15000;
@@ -5485,7 +5870,8 @@ function wireEvents() {
   // Implicit, so a reset link asked for in the app also opens here: with PKCE
   // only the browser or app that asked can use the link.
   sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
-    auth: { flowType: 'implicit', detectSessionInUrl: true },
+    auth: { flowType: 'implicit', detectSessionInUrl: true, storageKey: SESSION_KEY },
+    global: { fetch: fetchWithTimeout },
   });
   sb.auth.onAuthStateChange((event, session) => {
     // Every tab hears about a reset link; only the one it was opened in acts.
