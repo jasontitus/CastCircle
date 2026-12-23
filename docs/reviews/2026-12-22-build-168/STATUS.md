@@ -51,7 +51,9 @@ The fixes are listed in the [changelog](../../../CHANGELOG.md). Known and left:
 - iPhone: if iOS closes the app's window in the background and builds it again,
   an old invite may be shown once more.
 - A phone whose clock is wrong: a re-recorded take can be refused, with a message,
-  when you think for over two minutes about which take to keep.
+  when it is sent more than two minutes after it was recorded.
+- A take that is deleted before it was sent leaves an older take of the same
+  line, if there is one, with the cast. Build 168 does the same.
 - Android phones with only network voices for a language: the phone's speech
   service reads the lines when the app's own voices are not loaded.
 - App: undoing a merge gives back only one part to a person who played both.

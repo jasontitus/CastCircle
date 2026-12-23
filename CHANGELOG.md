@@ -27,8 +27,8 @@ Apply migration `20261222120000` before shipping; see `docs/RELEASING.md`.
 - "Save your performance" keeps existing takes unless you choose to replace
   them. The studio stops and saves before moving on, and offers Keep new or
   Keep old after a re-record.
-- Everything saved after signing in belongs to that account. Deleted takes stay
-  deleted, including when deleted offline.
+- Everything saved after signing in belongs to that account. Takes the cast has
+  stay deleted once you delete them, including when you are offline.
 - The cast hears the take you chose. Keeping the old take, or deleting a new
   one, now also counts when the app closes or the connection drops during the
   upload.
