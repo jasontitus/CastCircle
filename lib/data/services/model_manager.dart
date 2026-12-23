@@ -348,6 +348,7 @@ class ModelManager {
 
   Future<void>? _kokoroDownload;
   final _kokoroProgress = <void Function(String file, double progress)>[];
+  (String, double)? _kokoroLastProgress;
 
   bool get isDownloadingKokoro => _kokoroDownload != null;
 
@@ -356,15 +357,22 @@ class ModelManager {
   Future<void> downloadKokoro({
     void Function(String file, double progress)? onProgress,
   }) {
-    if (onProgress != null) _kokoroProgress.add(onProgress);
+    if (onProgress != null) {
+      _kokoroProgress.add(onProgress);
+      if (_kokoroLastProgress case (final file, final progress)) {
+        onProgress(file, progress);
+      }
+    }
     return _kokoroDownload ??=
         _downloadKokoro((file, progress) {
+          _kokoroLastProgress = (file, progress);
           for (final report in [..._kokoroProgress]) {
             report(file, progress);
           }
         }).whenComplete(() {
           _kokoroDownload = null;
           _kokoroProgress.clear();
+          _kokoroLastProgress = null;
         });
   }
 

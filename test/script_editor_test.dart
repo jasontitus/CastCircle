@@ -937,6 +937,16 @@ void main() {
       app.container.read(activeAccountNamespaceProvider.notifier).state = 'me';
       await app.settle(2);
       expect(find.byTooltip('Edit on web'), offered);
+      // Still waiting to go online.
+      await t.runAsync(
+        () => app.container
+            .read(productionsProvider.notifier)
+            .addPendingCloudCreation(
+              testProduction(id: 'p1', organizerId: organizer),
+            ),
+      );
+      await app.settle(2);
+      expect(find.byTooltip('Edit on web'), findsNothing);
       await app.close();
     }
   });

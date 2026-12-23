@@ -197,12 +197,18 @@ class _OcrReviewScreenState extends State<OcrReviewScreen> {
   int get _pendingNotScriptCount =>
       _notScriptLines.where((l) => !_removedIds.contains(l.id)).length;
 
-  void _saveEdit(ScriptLine line) {
+  void _saveEdit(ScriptLine line, {VoidCallback? onUndone}) {
     final controller = _controllerFor(line);
     final text = controller.text.trim();
     if (text.isEmpty) {
       // Nothing left of it, so there is no line to keep.
-      _removeLine(line, onUndone: () => controller.text = line.text);
+      _removeLine(
+        line,
+        onUndone: () {
+          controller.text = line.text;
+          onUndone?.call();
+        },
+      );
       return;
     }
     setState(() {
@@ -324,6 +330,13 @@ class _OcrReviewScreenState extends State<OcrReviewScreen> {
             final current = lastShown!;
             final page = current.sourcePage!;
             final theme = Theme.of(sheetContext);
+            void showAgain() {
+              // The sheet closes with the last line.
+              if (!sheetContext.mounted) return;
+              setSheetState(() {
+                idx = _pendingWithPages().indexWhere((l) => l.id == current.id);
+              });
+            }
 
             // Lift the sheet above the keyboard when the text field has
             // focus, or the field being edited sits under it.
@@ -436,18 +449,7 @@ class _OcrReviewScreenState extends State<OcrReviewScreen> {
                                 foregroundColor: theme.colorScheme.error,
                               ),
                               onPressed: () {
-                                _removeLine(
-                                  current,
-                                  onUndone: () {
-                                    // The sheet closes with the last line.
-                                    if (!sheetContext.mounted) return;
-                                    setSheetState(() {
-                                      idx = _pendingWithPages().indexWhere(
-                                        (l) => l.id == current.id,
-                                      );
-                                    });
-                                  },
-                                );
+                                _removeLine(current, onUndone: showAgain);
                                 setSheetState(() {}); // and refresh the sheet
                               },
                             ),
@@ -461,7 +463,8 @@ class _OcrReviewScreenState extends State<OcrReviewScreen> {
                               ),
                               label: const Text('Looks right'),
                               onPressed: () {
-                                _saveEdit(current); // keeps any typed edit
+                                // Keeps any typed edit.
+                                _saveEdit(current, onUndone: showAgain);
                                 setSheetState(() {});
                               },
                             ),
@@ -531,12 +534,11 @@ class _OcrReviewScreenState extends State<OcrReviewScreen> {
     for (final line in widget.lines) {
       if (_removedIds.contains(line.id)) continue;
       var current = _byId[line.id] ?? line;
-      final controller = _controllers[line.id];
-      if (controller != null) {
-        current = current.copyWith(text: controller.text.trim());
-      }
-      // Emptied here: they meant to take the line out.
-      if (current.text.trim().isEmpty && line.text.trim().isNotEmpty) continue;
+      final typed = _controllers[line.id]?.text.trim() ?? '';
+      if (typed.isNotEmpty) current = current.copyWith(text: typed);
+      // Only Save and Remove take a line out. Both can be undone; leaving
+      // with an empty field can't, so the line stays as it was.
+      if (current.text.trim().isEmpty) current = line;
       result.add(current);
     }
     Navigator.of(context).pop(OcrReviewResult(result));

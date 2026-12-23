@@ -181,6 +181,13 @@ void main() {
       ]);
       await network.asked.future;
       expect(seen, containsAll(['1', '2']));
+      final late = <double>[];
+      unawaited(
+        manager
+            .downloadKokoro(onProgress: (_, progress) => late.add(progress))
+            .catchError((_) {}),
+      );
+      expect(late, [0], reason: 'told at once how far it is');
       network.answer.completeError(const SocketException('gone'));
       await results;
       expect(network.requests, 1);

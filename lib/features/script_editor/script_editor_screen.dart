@@ -118,6 +118,11 @@ class _ScriptEditorScreenState extends ConsumerState<ScriptEditorScreen> {
     final lowOcrCount = _memoLowOcrCount(script);
     final canEdit = ref.watch(canEditScriptProvider);
     final shown = ref.watch(currentProductionProvider);
+    final waiting = ref.watch(productionCloudCreationProvider);
+    final online =
+        shown != null &&
+        !isOnThisDeviceOnly(shown) &&
+        !waiting.containsKey(shown.id);
 
     return Scaffold(
       appBar: AppBar(
@@ -129,7 +134,7 @@ class _ScriptEditorScreenState extends ConsumerState<ScriptEditorScreen> {
         ),
         actions: [
           // The web editor only sees productions that are online.
-          if (canEdit && shown != null && !isOnThisDeviceOnly(shown))
+          if (canEdit && online)
             IconButton(
               icon: const Icon(Icons.language),
               tooltip: 'Edit on web',
