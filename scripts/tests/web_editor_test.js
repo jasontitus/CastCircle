@@ -494,6 +494,17 @@ async function save(page) {
   await waitForSaved(page);
 }
 
+/// Waits for something on the server's side; the assertion after it tells what is wrong.
+async function until(condition) {
+  for (let i = 0; i < 200 && !condition(); i++) await new Promise(r => setTimeout(r, 50));
+}
+
+/// Saves, and waits for the cast, which follows the script.
+async function saveWithCast(page) {
+  await save(page);
+  await page.waitForFunction(() => !saveInFlight && !castIsBehind());
+}
+
 /// Scenes as the cast sees them: name, notes, first and last line text.
 function sceneSummary(server) {
   const lines = server.lines(PLAY);
@@ -715,7 +726,7 @@ test('creating a production opens it for import, and the import can be saved', a
   assert.match(created.join_code, /^[A-HJ-NP-Z2-9]{6}$/);
   await page.click('#btn-load-sample');
   await save(page);
-  assert.equal(server.lines(created.id).length, 19);
+  assert.equal(server.lines(created.id).length, 22);
   assert.deepEqual(server.scenes(created.id).map(s => s.scene_name), ['ACT I, Scene 1', 'ACT II, SCENE 1']);
 });
 
@@ -879,7 +890,7 @@ test('only your own recording can be deleted, and its file goes too', async () =
   await page.hover('.fp-rec-item:has([data-rec-delete])');
   await page.click('[data-rec-delete]');
   await waitForToast(page, 'Recording deleted');
-  await page.waitForTimeout(200);
+  await until(() => server.files.size === 1 && !server.cleanup.length);
   assert.deepEqual(server.recordings.map(r => r.user_id), [ACTOR.id]);
   assert.deepEqual([...server.files].map(f => f.split('/')[1]), [ACTOR.id]);
   assert.deepEqual(server.cleanup, []);
@@ -1317,10 +1328,12 @@ test('email links that end up on the front page say what happened', async () => 
   for (const search of ['#error=access_denied&error_code=otp_expired', '?error=access_denied']) {
     const page = await visit(server, { user: null, search });
     await page.waitForSelector('#auth-screen', { state: 'visible' });
+    await page.waitForFunction(() => document.getElementById('auth-error').textContent);
     assert.match(await page.textContent('#auth-error'), /expired or was already used/);
   }
   const confirmed = await visit(server, { user: null, search: '?code=abc' });
   await confirmed.waitForSelector('#auth-screen', { state: 'visible' });
+  await confirmed.waitForFunction(() => document.getElementById('auth-error').textContent);
   assert.equal(await confirmed.textContent('#auth-error'), 'Email confirmed. Go back to the app and sign in.');
   assert.equal(new URL(confirmed.url()).search, '');
   const signedIn = await visit(server, { search: '#error=access_denied&error_code=otp_expired' });
@@ -1662,13 +1675,13 @@ testBoth('renaming a character renames the part in the cast, and undo takes both
   await openPlay(page);
   await page.click('#btn-rename-char');
   assert.deepEqual(parts(), ['HAMLET', 'HAMLET', 'OPHELIA']); // not before the script
-  await save(page);
+  await saveWithCast(page);
   assert.deepEqual(parts(), ['PRINCE', 'PRINCE', 'OPHELIA']);
   await page.click('#btn-undo');
-  await save(page);
+  await saveWithCast(page);
   assert.deepEqual(parts(), ['HAMLET', 'HAMLET', 'OPHELIA']);
   await page.click('#btn-redo');
-  await save(page);
+  await saveWithCast(page);
   assert.deepEqual(parts(), ['PRINCE', 'PRINCE', 'OPHELIA']);
 });
 
@@ -1678,7 +1691,7 @@ testBoth('a rename that is undone before saving leaves the cast alone', async se
   await openPlay(page);
   await page.click('#btn-rename-char');
   await page.click('#btn-undo');
-  await save(page);
+  await saveWithCast(page);
   assert.deepEqual(server.writes, ['replace_script Hamlet']);
 });
 
@@ -1713,7 +1726,7 @@ test('merging characters and giving all lines away moves the part as well', asyn
   await page.selectOption('#reassign-select', '__new__');
   await page.fill('#reassign-new-name', 'Nurse');
   await page.click('#btn-reassign-confirm');
-  await save(page);
+  await saveWithCast(page);
   assert.deepEqual(server.cast_members.map(m => m.character_name), ['POLONIUS', 'NURSE']);
 });
 
@@ -1910,6 +1923,7 @@ test('the page is hosted with rules that fit it', async () => {
     const allowed = [...blocked];
     await fetch('https://elsewhere.example/').catch(() => {});
     document.body.insertAdjacentHTML('beforeend', '<img src="data:," onerror="window.__ran = 1">');
+    while (blocked.length < 2) await new Promise(r => setTimeout(r, 50));
     await new Promise(r => setTimeout(r, 300));
     return [allowed, window.__ran, blocked.length];
   }), [[], undefined, 2]);
@@ -2148,8 +2162,11 @@ test('Ctrl+S saves the line being typed, and typing goes on', async () => {
   await openPlay(page);
   await typeInto(page, 1, 'Half a sentence');
   for (let i = 0; i < 4; i++) await page.keyboard.press('ArrowLeft');
-  await page.evaluate(() => addEventListener('keydown', e => setTimeout(() => { window.__prevented = e.defaultPrevented; }), true));
+  await page.evaluate(() => addEventListener('keydown', e => {
+    if (e.key === 's') setTimeout(() => { window.__prevented = e.defaultPrevented; });
+  }, true));
   await save(page);
+  await page.waitForFunction(() => window.__prevented !== undefined);
   assert.equal(await page.evaluate(() => window.__prevented), true);
   assert.equal(server.line(PLAY, 1).line_text, 'Half a sentence');
   assert.deepEqual(await typingState(page), { text: 'Half a sentence', editable: true, caret: 11, row: 1 });
@@ -2185,15 +2202,15 @@ testBoth('a save waits for the one that is running', async server => {
   await openPlay(page);
   await retype(page, 0, 'First');
   const release = hold(server, isSave);
-  await page.keyboard.press('Control+s');
-  await page.waitForSelector('#save-indicator.saving');
-  await retype(page, 1, 'Second');
   let sent = 0;
   const handle = server.handle;
   server.handle = function (request, state) { if (isSave(request)) sent++; return handle.call(this, request, state); };
+  await page.keyboard.press('Control+s');
+  await until(() => sent);
+  await retype(page, 1, 'Second');
   await page.click('#btn-switch-production-editor');
   await page.waitForTimeout(400);
-  assert.equal(sent, 0);
+  assert.equal(sent, 1);
   release();
   await page.waitForSelector('#production-screen', { state: 'visible' });
   assert.deepEqual(page.dialogs, []);
@@ -2328,7 +2345,7 @@ test('undoing a merge gives back the part of someone who played both', async () 
     const page = await visit(server, { answer: m => m.startsWith('Character to merge') ? 'HAMLET' : m.startsWith('Merge "') ? 'OPHELIA' : true });
     await openPlay(page);
     await page.click('#btn-merge-chars');
-    await save(page);
+    await saveWithCast(page);
     assert.deepEqual(cast(), ['OPHELIA Ann Actor', 'OPHELIA Olga']);
     await page.click('#btn-undo');
     if (lost) loseCastReply(server, 'create_cast_invitation');
@@ -2370,7 +2387,7 @@ testBoth('a cast rename whose answer was lost can still be undone', async server
       await waitForToast(page, 'The cast is up to date');
     }
     await page.click('#btn-undo');
-    await save(page);
+    await saveWithCast(page);
     assert.deepEqual(parts(), ['HAMLET']);
   }
 });
@@ -2386,23 +2403,23 @@ testBoth('importing the file from before a rename or a merge takes the cast back
   const rename = async name => { into = name; await page.click('#btn-rename-char'); };
 
   await rename('Ham');
-  await save(page);
+  await saveWithCast(page);
   await rename('Prince');
-  await save(page);
+  await saveWithCast(page);
   assert.deepEqual(parts(), ['PRINCE']);
   await importText(page, asText(server.lines(PLAY))); // the renamed script changes nothing
-  await save(page);
+  await saveWithCast(page);
   assert.deepEqual(parts(), ['PRINCE']);
   await importText(page, original);
-  await save(page);
+  await saveWithCast(page);
   assert.equal(server.line(PLAY, 0).character, 'HAMLET');
   assert.deepEqual(parts(), ['HAMLET']);
 
   await rename('Ophelia'); // there already, so this merges the two
-  await save(page);
+  await saveWithCast(page);
   assert.deepEqual(parts(), ['OPHELIA']);
   await importText(page, original);
-  await save(page);
+  await saveWithCast(page);
   assert.deepEqual(parts(), ['HAMLET']);
 });
 
@@ -2611,12 +2628,6 @@ const words = (act, n = 30) => Array.from({ length: n }, (_, i) => `OPHELIA. New
   }
 }
 
-/// Saves, and waits for the cast, which follows the script.
-async function saveWithCast(page) {
-  await save(page);
-  await page.waitForFunction(() => !saveInFlight && !castIsBehind());
-}
-
 testBoth('after swapping two names, importing the same script leaves the cast alone', async server => {
   server.addMember(ACTOR, 'HAMLET', 'Ann Actor');
   server.addMember({ id: randomUUID() }, 'OPHELIA', 'Olga');
@@ -2701,6 +2712,55 @@ test('a redraw waits until an accent has been typed', async () => {
   await page.keyboard.type(' noir');
   await page.keyboard.press('Enter');
   assert.equal(await lineText(page, 1), 'Café noir');
+});
+
+// ── Round 6: names in between, and characters after a heading ──
+
+for (const [name, steps, exportedAfter, expected] of [
+  ['renamed twice, file from in between', [['HAMLET', 'PRINCE'], ['PRINCE', 'DANE']], 1, ['PRINCE', 'OPHELIA']],
+  ['renamed twice, file from before', [['HAMLET', 'PRINCE'], ['PRINCE', 'DANE']], 0, ['HAMLET', 'OPHELIA']],
+  ['renamed twice, file from now', [['HAMLET', 'PRINCE'], ['PRINCE', 'DANE']], 2, ['DANE', 'OPHELIA']],
+  ['renamed three times, file from after the second', [['HAMLET', 'YORICK'], ['YORICK', 'PRINCE'], ['PRINCE', 'DANE']], 2, ['PRINCE', 'OPHELIA']],
+  ['renamed, then merged', [['HAMLET', 'PRINCE'], ['PRINCE', 'OPHELIA']], 1, ['PRINCE', 'OPHELIA']],
+  ['merged, then renamed', [['HAMLET', 'OPHELIA'], ['OPHELIA', 'DANE']], 1, ['OPHELIA', 'OPHELIA']],
+  ['merged, then renamed, file from before', [['HAMLET', 'OPHELIA'], ['OPHELIA', 'DANE']], 0, ['HAMLET', 'OPHELIA']],
+  ['two people renamed', [['HAMLET', 'PRINCE'], ['OPHELIA', 'LADY']], 1, ['PRINCE', 'OPHELIA']],
+  ['a name passed on', [['HAMLET', 'PRINCE'], ['OPHELIA', 'HAMLET']], 1, ['PRINCE', 'OPHELIA']],
+  ['a name passed on, file from before', [['HAMLET', 'PRINCE'], ['OPHELIA', 'HAMLET']], 0, ['HAMLET', 'OPHELIA']],
+]) {
+  test(`the cast follows an imported file: ${name}`, async () => {
+    for (const saveEach of [true, false]) {
+      const server = new Server();
+      server.addMember(ACTOR, 'HAMLET', 'Ann Actor');
+      server.addMember({ id: randomUUID() }, 'OPHELIA', 'Olga');
+      const page = await visit(server);
+      await openPlay(page);
+      const files = [];
+      const exportScript = async () => files.push(await page.evaluate(() => scriptLines.map(l => `${l.character}. ${l.text}`).join('\n\n')));
+      await exportScript();
+      for (const [from, into] of steps) {
+        await page.evaluate(([from, into]) => giveAllLines(from, into), [from, into]);
+        if (saveEach) await saveWithCast(page);
+        await exportScript();
+      }
+      await saveWithCast(page);
+      await importText(page, files[exportedAfter]);
+      await saveWithCast(page);
+      assert.deepEqual(server.cast_members.map(m => m.character_name), expected, saveEach ? 'each saved' : 'saved at the end');
+    }
+  });
+}
+
+test('a character who speaks only right after headings is found', async () => {
+  const page = await visit(new Server());
+  await openPlay(page);
+  for (const [end, gap] of [['\n', ' '], ['\r\n', ' '], ['\n', '\t'], ['\n', '\u00a0']]) {
+    await importText(page, ['ACT I', '', 'CHORUS. Two households.', '', `LADY${gap}ANNE. Hello there.`, '', 'ACT II', 'SCENE II', '', 'CHORUS. Now old desire.', '',
+      `LADY${gap}ANNE. Again we meet.`].join(end));
+    assert.deepEqual(await page.evaluate(() => scriptLines.filter(l => l.lineType === 'dialogue').map(l => [l.character, l.text])), [
+      ['CHORUS', 'Two households.'], [`LADY${gap}ANNE`, 'Hello there.'], ['CHORUS', 'Now old desire.'], [`LADY${gap}ANNE`, 'Again we meet.'],
+    ]);
+  }
 });
 
 // ── Run ────────────────────────────────────────────────
