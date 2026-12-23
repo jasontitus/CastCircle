@@ -1096,6 +1096,35 @@ void main() {
       await backend.signOut(tester);
     });
 
+    testWidgets('sharing replaces an older choice that was never sent', (
+      tester,
+    ) async {
+      await backend.signIn(tester);
+      backend.rpc['create_production'] = (args) =>
+          FakeBackend.jsonResponse({'message': 'offline'}, 503);
+      final app = await open(tester, organizerId: 'local', id: 'older');
+      final production = app.container
+          .read(currentProductionProvider)!
+          .copyWith(locale: 'en-US');
+      final voices = VoiceConfigService.instance;
+      final pending = await tester.runAsync(() async {
+        await app.container.read(productionsProvider.notifier).add(production);
+        await voices.markVoiceCloudSyncPending(
+          'older',
+          presetId: 'victorian_english',
+          locale: 'en-GB',
+        );
+        await shareLocalProduction(
+          tester.element(find.byType(CastManagerScreen)) as WidgetRef,
+          production,
+        );
+        return voices.getPendingVoiceCloudSync('older');
+      });
+      expect(pending?.locale, 'en-US');
+      await app.close();
+      await backend.signOut(tester);
+    });
+
     testWidgets('go to the cast for the organizer', (tester) async {
       final sent = <String>[];
       backend.tables['productions'] = (request) {

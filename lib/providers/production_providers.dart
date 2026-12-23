@@ -14,7 +14,6 @@ import '../data/models/cast_member_model.dart';
 import '../data/models/production_models.dart';
 import '../data/models/script_models.dart';
 import '../data/models/script_sync_models.dart';
-import '../data/models/voice_preset.dart';
 import '../data/repositories/production_repository.dart';
 import '../data/repositories/script_backup.dart';
 import '../data/services/deep_link_service.dart';
@@ -573,20 +572,18 @@ Future<Production> shareLocalProduction(
     organizerId: userId,
     joinCode: production.joinCode ?? SupabaseService.generateJoinCode(),
   );
-  // So far the choice of voices was a setting of this device.
+  // So far the choice of voices was a setting of this device. Always noted, so
+  // that no older choice is sent instead.
   final voices = VoiceConfigService.instance;
   final preset = await voices.getPreset(
     production.id,
     locale: production.locale,
   );
-  if (production.locale != 'en-US' ||
-      preset.id != VoicePresets.modernAmerican.id) {
-    await voices.markVoiceCloudSyncPending(
-      production.id,
-      presetId: preset.id,
-      locale: production.locale,
-    );
-  }
+  await voices.markVoiceCloudSyncPending(
+    production.id,
+    presetId: preset.id,
+    locale: production.locale,
+  );
   final open = await repository.getCastMembers(production.id);
   await repository.shareLocalProduction(shared, [
     for (final member in open)
