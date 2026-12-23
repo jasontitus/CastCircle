@@ -54,6 +54,14 @@ The fixes are listed in the [changelog](../../../CHANGELOG.md). Known and left:
   when you think for over two minutes about which take to keep.
 - Android phones with only network voices for a language: the phone's speech
   service reads the lines when the app's own voices are not loaded.
+- App: undoing a merge gives back only one part to a person who played both.
+  Give them the other part again. The web editor says so; the app does not yet.
+- App: renaming a character moves only the cast the phone already knows. After a
+  rename on the web, open Cast & Roles first, or give the part again.
+- A recorded line that is cut and brought back has to be recorded again for the
+  cast, and a take still waiting for a cut line keeps trying to upload.
+- An app that is open while the migration runs uses the slower way of saving
+  until it is restarted.
 
 ## Reliability
 
