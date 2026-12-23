@@ -7,6 +7,8 @@
 Nothing here has run on a phone or against the live server yet. The device
 checks are at the end.
 
+**Next:** work through the [update checklist](UPDATE.md).
+
 ## Second review
 
 Three independent reviews of the fixes found 29 more defects, 28 of which are
@@ -64,6 +66,10 @@ The fixes are listed in the [changelog](../../../CHANGELOG.md). Known and left:
   cast, and a take still waiting for a cut line keeps trying to upload.
 - An app that is open while the migration runs uses the slower way of saving
   until it is restarted.
+- Web editor: importing a text with cues like "MR. BENNET." can give the name
+  without its title, so Mr. and Mrs. Bennet share one. `preProcessText` splits
+  the line after "MR."; simply not splitting there made a second import of our
+  own export worse for two samples, so it needs a careful fix.
 
 ## Reliability
 

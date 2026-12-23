@@ -66,6 +66,9 @@ changes what people use now. `supabase db dump` also needs Docker running.
 
 ### Order for the release after build 168
 
+The [checklist](reviews/2026-12-22-build-168/UPDATE.md) says what to expect at
+each step, when to stop, and what to try on a phone before shipping.
+
 Do all of it from one commit: the newest one on `main`, once its CI run is green.
 
 ```bash

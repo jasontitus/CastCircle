@@ -90,3 +90,53 @@ fingerprints before restricting, or Play-installed builds lose telemetry:
 
 Once that SHA-1 is in hand this is a two-minute `gcloud services
 api-keys update` — no App Check involved.
+
+---
+
+## 4. Privacy policy: Firebase
+
+**Opened:** 2026-12-22 · **Still open**
+
+The app sends usage statistics, crash reports and speed measurements to Google
+through Firebase Analytics, Crashlytics and Performance. The privacy policy does
+not mention them, and the store privacy forms should say the same as the policy.
+
+**Options**
+
+- **A — Name all three in the policy** and what they are for (recommended). One
+  paragraph; check the App Store and Play data forms at the same time.
+- **B — Remove what you do not use** and name the rest. Needs a new build.
+
+---
+
+## 5. Privacy policy: "encrypted storage"
+
+**Opened:** 2026-12-22 · **Still open**
+
+The policy says "Local data is stored on your device using encrypted storage".
+The app adds no encryption of its own; it relies on the phone's.
+
+**Options**
+
+- **A — Say what is so** (recommended): local data is stored in the app's private
+  storage and protected by the device's own encryption where that is on.
+- **B — Encrypt the local database.** A real project, with a migration of
+  everyone's data.
+
+---
+
+## 6. Licensed script in the public history
+
+**Opened:** 2026-12-22 · **Still open**
+
+`scripts/Wrinkle in Time by Sie.pdf` is no longer in the project, but it can
+still be downloaded from older commits.
+
+**Options**
+
+- **A — Rewrite the history** and force-push. Every clone has to be made again,
+  commit numbers in the documents change, and GitHub support has to clear its
+  cached copies.
+- **B — Make the repository private.** The privacy and support pages are served
+  from it, so check first that they stay online.
+- **C — Leave it.**
