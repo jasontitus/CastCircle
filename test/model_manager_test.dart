@@ -194,6 +194,40 @@ void main() {
       expect(network.requests, 2);
     }, network);
   });
+
+  for (final silentAt in _Silence.values) {
+    test('a connection silent at ${silentAt.name} fails, and can be tried '
+        'again', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(
+            const MethodChannel('plugins.flutter.io/path_provider'),
+            (_) async => temp.path,
+          );
+      await pack.delete(recursive: true);
+      manager = ModelManager.forTesting(
+        temp.path,
+        silenceLimit: const Duration(milliseconds: 100),
+      );
+      final network = _Network();
+      if (silentAt != _Silence.connecting) {
+        network.answer.complete(_Request(silentAt));
+      }
+      await HttpOverrides.runWithHttpOverrides(() async {
+        for (var attempt = 1; attempt <= 2; attempt++) {
+          await expectLater(
+            manager.downloadKokoro().timeout(
+              const Duration(seconds: 5),
+              onTimeout: () => fail('still waiting'),
+            ),
+            throwsA(isA<TimeoutException>()),
+          );
+          expect(manager.isDownloadingKokoro, isFalse);
+          expect(network.requests, attempt);
+        }
+      }, network);
+    });
+  }
 }
 
 /// Counts requests and fails them when the test says so.
@@ -222,6 +256,46 @@ class _Client implements HttpClient {
 
   @override
   void close({bool force = false}) {}
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+enum _Silence { connecting, response, body }
+
+class _Request implements HttpClientRequest {
+  _Request(this._silentAt);
+  final _Silence _silentAt;
+
+  @override
+  final HttpHeaders headers = _Headers();
+
+  @override
+  Future<HttpClientResponse> close() => _silentAt == _Silence.response
+      ? Completer<HttpClientResponse>().future
+      : Future.value(_Response());
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _Headers implements HttpHeaders {
+  @override
+  void set(String name, Object value, {bool preserveHeaderCase = false}) {}
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+/// Sends one piece of the file and then nothing more.
+class _Response extends StreamView<List<int>> implements HttpClientResponse {
+  _Response() : super((StreamController<List<int>>()..add([1, 2, 3])).stream);
+
+  @override
+  int get statusCode => 200;
+
+  @override
+  int get contentLength => 1000;
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
