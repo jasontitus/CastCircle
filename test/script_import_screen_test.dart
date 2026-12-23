@@ -96,6 +96,18 @@ void main() {
     await app.settle();
   }
 
+  /// The file is read; wait until its preview is there.
+  Future<void> showPreview(
+    AppHarness app,
+    _Import service,
+    ParsedScript script,
+  ) {
+    service.result.complete(script);
+    return app.settleUntil(
+      () => find.text('Accept Script').evaluate().isNotEmpty,
+    );
+  }
+
   ParsedScript flagged() {
     final script = demoScript();
     return ParsedScript(
@@ -134,8 +146,7 @@ void main() {
       expect(find.text('Cancel').hitTestable(), findsOneWidget);
       expect(t.takeException(), isNull);
 
-      service.result.complete(flagged());
-      await app.settle();
+      await showPreview(app, service, flagged());
       expect(t.takeException(), isNull);
       expect(find.text('Accept Script').hitTestable(), findsOneWidget);
       expect(
@@ -181,8 +192,7 @@ void main() {
       ),
     );
     await tapText(t, app, 'Import PDF');
-    service.result.complete(demoScript());
-    await app.settle();
+    await showPreview(app, service, demoScript());
     await tapText(t, app, 'Accept Script');
     expect(find.textContaining("hasn't been added"), findsOneWidget);
     expect(app.container.read(currentScriptProvider), isNull);
@@ -194,6 +204,7 @@ void main() {
       expect(await db.select(db.scriptLines).get(), isEmpty);
     });
     await tapText(t, app, 'Accept Script');
+    await app.settleUntil(() => app.location.contains('/production'));
     expect(app.location, contains('/production'));
     expect(pdf.readAsStringSync(), 'pdf');
     expect(app.container.read(currentProductionProvider)!.scriptPath, pdf.path);
@@ -213,9 +224,9 @@ void main() {
     String? whileSending;
     server.duringNextSave = () async => whileSending = pdf.readAsStringSync();
     await tapText(t, app, 'Import PDF');
-    service.result.complete(demoScript());
-    await app.settle();
+    await showPreview(app, service, demoScript());
     await tapText(t, app, 'Accept Script');
+    await app.settleUntil(() => app.location.contains('/production'));
     expect(whileSending, 'pdf');
     expect(app.location, contains('/production'));
     await app.close();
@@ -228,9 +239,9 @@ void main() {
     final pdf = earlierPdf(app);
     Directory('${pdf.path}.incoming').createSync(); // in the way of the copy
     await tapText(t, app, 'Import PDF');
-    service.result.complete(demoScript());
-    await app.settle();
+    await showPreview(app, service, demoScript());
     await tapText(t, app, 'Accept Script');
+    await app.settleUntil(() => app.location.contains('/production'));
     expect(find.textContaining("PDF couldn't be stored"), findsOneWidget);
     expect(find.textContaining("hasn't been added"), findsNothing);
     expect(app.location, contains('/production'));
@@ -291,8 +302,7 @@ void main() {
   testWidgets('leaving a finished import asks first', (t) async {
     final (app, service) = await openImport(t);
     await tapText(t, app, 'Import PDF');
-    service.result.complete(demoScript());
-    await app.settle();
+    await showPreview(app, service, demoScript());
 
     // The system back gesture as well as the arrow.
     for (final back in <Future<void> Function()>[
@@ -323,8 +333,7 @@ void main() {
   testWidgets('Discard leaves the import', (t) async {
     final (app, service) = await openImport(t);
     await tapText(t, app, 'Import PDF');
-    service.result.complete(demoScript());
-    await app.settle();
+    await showPreview(app, service, demoScript());
     await t.tap(find.byTooltip('Back').last);
     await app.settle();
     await tapText(t, app, 'Discard');
@@ -337,10 +346,9 @@ void main() {
   ) async {
     final (app, service) = await openImport(t);
     await tapText(t, app, 'Import PDF');
-    service.result.complete(demoScript());
-    await app.settle();
+    await showPreview(app, service, demoScript());
     await tapText(t, app, 'Accept Script');
-    await app.settle();
+    await app.settleUntil(() => app.location.endsWith('/production'));
     // The production's own screen is not under test here; it reports list
     // tiles drawn over a coloured box.
     t.takeException();
@@ -390,8 +398,7 @@ void main() {
 
     await check();
     await tapText(t, app, 'Import PDF');
-    service.result.complete(flagged());
-    await app.settle();
+    await showPreview(app, service, flagged());
     await check();
     await tapText(t, app, 'Review');
     expect(find.byType(OcrReviewScreen), findsOneWidget);
@@ -405,8 +412,7 @@ void main() {
   ) async {
     final (app, service) = await openImport(t);
     await tapText(t, app, 'Import PDF');
-    service.result.complete(demoScript());
-    await app.settle();
+    await showPreview(app, service, demoScript());
     Future<Object?> pending(String id) => t.runAsync<Object?>(
       () => VoiceConfigService.instance.getPendingVoiceCloudSync(id),
     );

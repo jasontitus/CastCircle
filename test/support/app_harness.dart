@@ -94,6 +94,18 @@ class AppHarness {
     }
   }
 
+  /// For work on real files, which a busy machine can slow down at will. When
+  /// [done] never comes true the test goes on, and fails at what it expects.
+  Future<void> settleUntil(bool Function() done) async {
+    for (var i = 0; i < 60 && !done(); i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      );
+      await tester.pump(const Duration(milliseconds: 20));
+    }
+    await settle();
+  }
+
   Future<void> open(String route) async {
     router.push(route);
     await settle();
