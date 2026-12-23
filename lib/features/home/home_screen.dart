@@ -1155,7 +1155,9 @@ class _ProductionCard extends StatelessWidget {
                     ),
                   ),
                   // The web editor only sees productions that are online.
-                  if (mine && !isOnThisDeviceOnly(production))
+                  if (mine &&
+                      !isOnThisDeviceOnly(production) &&
+                      cloudCreationStatus == null)
                     const PopupMenuItem(
                       value: 'web-editor',
                       child: ListTile(

@@ -427,6 +427,7 @@ class _CastCircleAppState extends ConsumerState<CastCircleApp> {
       ref.read(authGatePassedProvider.notifier).state = true;
     }
     ref.read(sessionEndedProvider.notifier).state = false;
+    ref.read(deletionUnconfirmedProvider.notifier).state = false;
 
     final router = ref.read(_routerProvider);
     if (ref.read(pendingJoinProvider) != null) {

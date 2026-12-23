@@ -282,14 +282,38 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('smudge'), findsOneWidget);
 
-    // Saved with its button, and with Done.
+    // Save takes it out. Done with an empty field keeps the line as it was.
     await tester.enterText(find.byType(TextField).first, '');
     await tester.tap(find.widgetWithText(FilledButton, 'Save').first);
     await tester.pumpAndSettle();
     await tester.enterText(find.byType(TextField).first, ' ');
     await tester.tap(find.text('Done'));
     await tester.pumpAndSettle();
-    expect(result!.lines.map((l) => l.id), ['3']);
+    expect(result!.lines.map((l) => l.text), ['stain', 'A real line']);
+    await tester.pump(const Duration(seconds: 6));
+  });
+
+  testWidgets('Undo of an emptied line shows it in the page sheet again', (
+    tester,
+  ) async {
+    await openSheet(tester, [
+      _line('1', 'smudge', 3),
+      _line('2', 'A real line', 4),
+    ]);
+    await tester.enterText(find.byType(TextField).last, '');
+    await tester.tap(find.widgetWithText(TextButton, 'Looks right'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(find.text('Flagged line 1 of 1'), findsOneWidget);
+    tester
+        .widget<TextButton>(find.widgetWithText(TextButton, 'Undo').last)
+        .onPressed!();
+    await tester.pump();
+    expect(find.text('Flagged line 1 of 2'), findsOneWidget);
+    expect(
+      tester.widget<TextField>(find.byType(TextField).last).controller!.text,
+      'smudge',
+    );
     await tester.pump(const Duration(seconds: 6));
   });
 }

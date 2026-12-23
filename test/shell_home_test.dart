@@ -178,10 +178,24 @@ void main() {
       );
       await productions.add(testProduction(id: 'here', title: 'Only Here'));
       await app.settle();
-      await app.tap(find.byTooltip('More for Only Here'));
-      expect(find.text('Edit on Web'), findsNothing);
-      await tester.tapAt(const Offset(2, 2));
+      FakeBackend.instance.rpc['create_production'] = (_) =>
+          FakeBackend.jsonResponse({'message': 'offline'}, 503);
+      await tester.runAsync(
+        () => productions.addPendingCloudCreation(
+          testProduction(
+            id: 'waiting',
+            title: 'Waiting',
+            organizerId: FakeBackend.userId,
+          ),
+        ),
+      );
       await app.settle();
+      for (final title in ['Only Here', 'Waiting']) {
+        await app.tap(find.byTooltip('More for $title'));
+        expect(find.text('Edit on Web'), findsNothing);
+        await tester.tapAt(const Offset(2, 2));
+        await app.settle();
+      }
       await app.tap(find.byTooltip('More for Shared'));
       await app.tap(find.text('Edit on Web'));
       expect(app.errors, isEmpty);

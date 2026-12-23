@@ -33,19 +33,27 @@ class KokoroPackArtifact {
 /// espeak-ng-data). Extraction runs in a separate isolate using streaming
 /// I/O to avoid OOM and main-thread watchdog kills.
 class ModelManager {
-  ModelManager._() : _activePackStagingPaths = {};
+  ModelManager._()
+    : _activePackStagingPaths = {},
+      _silenceLimit = const Duration(seconds: 30);
 
   @visibleForTesting
   ModelManager.forTesting(
     String modelsDirectory, {
     Set<String> activePackStagingPaths = const {},
+    Duration silenceLimit = const Duration(seconds: 30),
   }) : _modelsDir = modelsDirectory,
+       _silenceLimit = silenceLimit,
        _activePackStagingPaths = {...activePackStagingPaths};
 
   static final instance = ModelManager._();
 
   String? _modelsDir;
   final Set<String> _activePackStagingPaths;
+
+  /// How long a download may hear nothing before it fails. Without a limit a
+  /// dead connection would hold up every later attempt as well.
+  final Duration _silenceLimit;
   Future<void> _kokoroCriticalTail = Future<void>.value();
 
   /// Base directory for all cached models.
@@ -56,7 +64,6 @@ class ModelManager {
     await Directory(_modelsDir!).create(recursive: true);
     return _modelsDir!;
   }
-
 
   /// Directory holding the Kokoro MLX model bundle.
   Future<String> get kokoroModelDir async =>
@@ -341,6 +348,7 @@ class ModelManager {
 
   Future<void>? _kokoroDownload;
   final _kokoroProgress = <void Function(String file, double progress)>[];
+  (String, double)? _kokoroLastProgress;
 
   bool get isDownloadingKokoro => _kokoroDownload != null;
 
@@ -349,15 +357,22 @@ class ModelManager {
   Future<void> downloadKokoro({
     void Function(String file, double progress)? onProgress,
   }) {
-    if (onProgress != null) _kokoroProgress.add(onProgress);
+    if (onProgress != null) {
+      _kokoroProgress.add(onProgress);
+      if (_kokoroLastProgress case (final file, final progress)) {
+        onProgress(file, progress);
+      }
+    }
     return _kokoroDownload ??=
         _downloadKokoro((file, progress) {
+          _kokoroLastProgress = (file, progress);
           for (final report in [..._kokoroProgress]) {
             report(file, progress);
           }
         }).whenComplete(() {
           _kokoroDownload = null;
           _kokoroProgress.clear();
+          _kokoroLastProgress = null;
         });
   }
 
@@ -672,14 +687,17 @@ class ModelManager {
     final client = HttpClient();
     client.autoUncompress = false; // Don't decompress — we need raw bz2 bytes
     try {
-      final request = await client.getUrl(Uri.parse(url));
+      final request = await client
+          .getUrl(Uri.parse(url))
+          .timeout(_silenceLimit);
       // With autoUncompress off, a server that gzips the response writes
       // gzipped bytes into a file we then treat as the archive. Archives are
       // sha256-checked so it would fail loudly rather than corrupt silently,
       // but asking for identity avoids the round trip. (This is exactly what
       // broke tokens.txt in the model downloader.)
       request.headers.set(HttpHeaders.acceptEncodingHeader, 'identity');
-      final response = await request.close();
+      final response = await request.close().timeout(_silenceLimit);
+      final body = response.timeout(_silenceLimit);
 
       if (response.statusCode != 200) {
         if (response.isRedirect ||
@@ -688,7 +706,7 @@ class ModelManager {
             response.statusCode == 307) {
           final redirectUrl = response.headers.value('location');
           if (redirectUrl != null) {
-            await response.drain<void>();
+            await body.drain<void>();
             client.close();
             // Location may be relative; resolve it against the current URL.
             final target = Uri.parse(url).resolve(redirectUrl);
@@ -718,7 +736,7 @@ class ModelManager {
             return;
           }
         }
-        await response.drain<void>();
+        await body.drain<void>();
         throw Exception('Download failed: HTTP ${response.statusCode}');
       }
 
@@ -732,25 +750,27 @@ class ModelManager {
       // setState, and per-socket-chunk emission meant thousands of full
       // screen rebuilds over a 180 MB archive.
       var lastNotified = 0;
-      await for (final chunk in response) {
-        sink.add(chunk);
-        bytesReceived += chunk.length;
-        if (contentLength > 0 &&
-            (bytesReceived - lastNotified > 1024 * 1024 ||
-                bytesReceived == contentLength)) {
-          lastNotified = bytesReceived;
-          onProgress?.call(bytesReceived / contentLength);
+      try {
+        await for (final chunk in body) {
+          sink.add(chunk);
+          bytesReceived += chunk.length;
+          if (contentLength > 0 &&
+              (bytesReceived - lastNotified > 1024 * 1024 ||
+                  bytesReceived == contentLength)) {
+            lastNotified = bytesReceived;
+            onProgress?.call(bytesReceived / contentLength);
+          }
         }
+      } finally {
+        await sink.close();
       }
-
-      await sink.close();
       await tmpFile.rename(localPath);
       onProgress?.call(1.0);
       debugPrint(
         'Downloaded: ${p.basename(localPath)} (${(bytesReceived / 1024 / 1024).toStringAsFixed(1)} MB)',
       );
     } finally {
-      client.close();
+      client.close(force: true); // also a connection that went silent
     }
   }
 }
