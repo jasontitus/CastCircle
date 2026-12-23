@@ -25,6 +25,13 @@ final authStateProvider = StateProvider<bool>((ref) {
 /// there. True until the next sign-in or choice to go on without an account.
 final sessionEndedProvider = StateProvider<bool>((ref) => false);
 
+/// The server's answer to deleting the account was lost. Takes the place of
+/// "still here" when the session ends as well.
+final deletionUnconfirmedProvider = StateProvider<bool>((ref) => false);
+
+/// Where people can ask for their account to be deleted.
+const supportEmail = 'jason@tiltastech.com';
+
 /// True while the person is signing out on purpose.
 final signingOutProvider = StateProvider<bool>((ref) => false);
 
@@ -159,9 +166,16 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
                         child: Semantics(
                           liveRegion: true,
                           child: Text(
-                            'You\'ve been signed out. Sign in again to see '
-                            'your productions. Everything on this device is '
-                            'still here.',
+                            ref.watch(deletionUnconfirmedProvider)
+                                ? 'You\'ve been signed out, but we couldn\'t '
+                                      'confirm that your account was deleted. '
+                                      'If you can still sign in, try again. '
+                                      'If it keeps failing, email '
+                                      '$supportEmail and we\'ll delete it for '
+                                      'you.'
+                                : 'You\'ve been signed out. Sign in again to '
+                                      'see your productions. Everything on '
+                                      'this device is still here.',
                             style: TextStyle(
                               color: Theme.of(
                                 context,
@@ -641,6 +655,7 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
     ref.read(sharedPreferencesProvider).setBool('auth_skipped', true);
     ref.read(authStateProvider.notifier).state = true;
     ref.read(sessionEndedProvider.notifier).state = false;
+    ref.read(deletionUnconfirmedProvider.notifier).state = false;
     ref.read(authGatePassedProvider.notifier).state = true;
     context.go('/');
   }

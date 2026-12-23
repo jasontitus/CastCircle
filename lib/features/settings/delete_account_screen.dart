@@ -11,10 +11,10 @@ import '../../data/services/debug_log_service.dart';
 import '../../data/services/demo_production_service.dart';
 import '../../data/services/supabase_service.dart';
 import '../../providers/production_providers.dart';
+import '../auth/auth_screen.dart'
+    show deletionUnconfirmedProvider, supportEmail;
 import '../cast_manager/share_production.dart';
 import 'sign_out.dart';
-
-const _supportEmail = 'jason@tiltastech.com';
 
 /// A deletion is running, so the app must not leave the account by itself.
 final deletingAccountProvider = StateProvider<bool>((ref) => false);
@@ -63,7 +63,7 @@ class _DeleteAccountScreenState extends ConsumerState<DeleteAccountScreen> {
         () => _error = _notSupported(error)
             ? _notSupportedMessage
             : 'Couldn\'t check what would be deleted. Check your connection '
-                  'and try again. If it keeps failing, email $_supportEmail '
+                  'and try again. If it keeps failing, email $supportEmail '
                   'and we\'ll delete your account for you.',
       );
     }
@@ -81,7 +81,7 @@ class _DeleteAccountScreenState extends ConsumerState<DeleteAccountScreen> {
   static bool _notSupported(Object error) => error is ServerTooOldException;
 
   static const _notSupportedMessage =
-      'You can\'t delete your account in the app yet. Email $_supportEmail '
+      'You can\'t delete your account in the app yet. Email $supportEmail '
       'from the address you signed up with and we\'ll delete it for you.';
 
   /// Productions nobody else has a copy of. They belong to this account on
@@ -120,6 +120,7 @@ class _DeleteAccountScreenState extends ConsumerState<DeleteAccountScreen> {
     );
     if (confirmed != true || !mounted) return;
 
+    ref.read(deletionUnconfirmedProvider.notifier).state = false;
     final running = ref.read(deletingAccountProvider.notifier);
     running.state = true;
     try {
@@ -141,13 +142,16 @@ class _DeleteAccountScreenState extends ConsumerState<DeleteAccountScreen> {
     } catch (error, stack) {
       _log('Account deletion failed', error, stack);
       if (!mounted) return;
+      ref.read(deletionUnconfirmedProvider.notifier).state = !_notSupported(
+        error,
+      );
       setState(() {
         _deleting = false;
         _error = _notSupported(error)
             ? _notSupportedMessage
             : 'We couldn\'t confirm that your account was deleted. Check your '
                   'connection and try again. If it keeps failing, email '
-                  '$_supportEmail and we\'ll delete it for you.';
+                  '$supportEmail and we\'ll delete it for you.';
       });
       return;
     }

@@ -180,7 +180,8 @@ void main() {
     answer.completeError(StateError('no route'));
     await app.settle(12);
     await app.expectStack('/auth');
-    expect(_signedOut, findsOneWidget);
+    expect(find.textContaining('confirm that your account'), findsOneWidget);
+    expect(find.textContaining('still here'), findsNothing);
     expect(app.errors, isEmpty);
     await app.close();
   });
