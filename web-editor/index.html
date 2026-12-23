@@ -3298,36 +3298,37 @@ function moveInCast(from, into, isMerge) {
   castMoves = [...castMoves, { id: crypto.randomUUID(), from, into, isMerge }];
 }
 
-/// An import can bring back a character that was renamed or merged here. The
-/// part in the cast then goes back as well.
+/// An import can bring back characters that were renamed or merged here, also
+/// just the last few times. The cast then goes back to the moment whose names
+/// are most like those in the file; of two equally good ones, to the later.
 function forgetUndoneMoves() {
-  const names = new Set(getCharacters().map(c => c.name));
-  const groups = []; // moves that have names in common are judged by what they come to together
-  for (const move of castMoves) {
-    const related = groups.filter(g => g.names.has(move.from) || g.names.has(move.into));
-    const group = { moves: [], names: new Set([move.from, move.into]) };
-    for (const g of related) {
-      group.moves.push(...g.moves);
-      g.names.forEach(name => group.names.add(name));
-      groups.splice(groups.indexOf(g), 1);
-    }
-    group.moves.push(move);
-    groups.push(group);
+  const inFile = new Set(getCharacters().map(c => c.name));
+  let groups = []; // names that are linked by moves; each group is judged by itself
+  for (const { from, into } of castMoves) {
+    const linked = groups.filter(g => g.has(from) || g.has(into));
+    groups = [...groups.filter(g => !linked.includes(g)), new Set([from, into, ...linked.flatMap(g => [...g])])];
   }
-  const undone = new Set(groups.filter(({ moves }) => {
-    const now = new Map(); // name before the first move → name after the last
-    for (const { from, into, isMerge } of castMoves.filter(m => moves.includes(m))) {
-      const has = name => [...now.values()].includes(name);
-      if (!has(from)) now.set(from, from);
-      if (isMerge && !has(into)) now.set(into, into);
-      for (const [name, current] of now) if (current === from) now.set(name, into);
+  const undone = new Set(groups.flatMap(group => {
+    const moves = castMoves.filter(m => group.has(m.from));
+    const names = new Set(); // at first those before all moves
+    const seen = new Set();
+    for (const { from, into, isMerge } of moves) {
+      if (!seen.has(from)) names.add(from);
+      if (isMerge && !seen.has(into)) names.add(into);
+      seen.add(from).add(into);
     }
-    const before = [...now.keys()];
-    const after = [...now.values()];
-    const isNewThere = after.filter(name => !before.includes(name));
-    return before.some(name => !after.includes(name) && names.has(name)) &&
-      !(isNewThere.length && isNewThere.every(name => names.has(name)));
-  }).flatMap(g => g.moves));
+    const differences = () => [...group].filter(name => names.has(name) !== inFile.has(name)).length;
+    let fewest = differences();
+    let kept = 0;
+    moves.forEach(({ from, into }, i) => {
+      names.delete(from);
+      names.add(into);
+      if (differences() > fewest) return;
+      fewest = differences();
+      kept = i + 1;
+    });
+    return moves.slice(kept);
+  }));
   castMoves = castMoves.filter(m => !undone.has(m));
 }
 
@@ -3546,7 +3547,7 @@ function parseScript(rawText, fileName) {
   rawText = preProcessText(rawText);
 
   const knownChars = new Set();
-  const charPattern = /^([A-Z][A-Z.\s,]+)\.\s/gm;
+  const charPattern = /^([A-Z][A-Z. \t\u00a0,]+)\.\s/gm;
   let m;
   while ((m = charPattern.exec(rawText)) !== null) {
     const name = m[1].trim();
