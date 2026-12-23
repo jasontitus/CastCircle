@@ -290,7 +290,26 @@ class _LineEditorState extends ConsumerState<LineEditor> {
     final script = ref.watch(currentScriptProvider);
     final line = _find(script);
     if (script == null || line == null) {
-      return const Center(child: Text('This line is no longer in the script'));
+      return Center(
+        heightFactor: 1,
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.symmetric(vertical: 16),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Text(
+                'This line is no longer in the script',
+                textAlign: TextAlign.center,
+              ),
+              const SizedBox(height: 8),
+              FilledButton(
+                onPressed: widget.onClose,
+                child: const Text('Close'),
+              ),
+            ],
+          ),
+        ),
+      );
     }
 
     final page = widget.pdfPath != null && line.sourcePage != null

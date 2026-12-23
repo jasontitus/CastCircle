@@ -788,6 +788,31 @@ void main() {
       });
     }
 
+    for (final size in const [Size(320, 568), Size(568, 320)]) {
+      testWidgets('it can be closed when its line is gone: $size', (t) async {
+        final app = await openEditor(t, size: size, textScale: 2);
+        final before = app.script;
+        final line = firstOf(before, LineType.dialogue);
+        await openLine(app, line);
+        app.container.read(currentScriptProvider.notifier).state = ParsedScript(
+          title: before.title,
+          lines: [...before.lines.where((l) => l.id != line.id)],
+          characters: before.characters,
+          scenes: before.scenes,
+          rawText: before.rawText,
+        );
+        await app.settle();
+        final gone = find.text('This line is no longer in the script');
+        expect(gone, findsOneWidget);
+        expect(t.getSize(find.byType(BottomSheet)).height, lessThan(260));
+        await tap(app, find.widgetWithText(FilledButton, 'Close'));
+        expect(gone, findsNothing);
+        expect(app.location, '/ > /editor');
+        expect(t.takeException(), isNull);
+        await app.close();
+      });
+    }
+
     testWidgets('dragging it down does not close it', (t) async {
       final app = await openEditor(t);
       await openLine(app, firstOf(app.script, LineType.dialogue));
