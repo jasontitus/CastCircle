@@ -11,6 +11,7 @@ import '../../data/models/cast_member_model.dart';
 import '../../data/models/script_models.dart';
 import '../../data/services/contact_picker_service.dart';
 import '../../data/services/debug_log_service.dart';
+import '../../data/services/supabase_service.dart';
 import '../../providers/production_providers.dart';
 import '../../core/toast.dart';
 import 'invite_text.dart';
@@ -382,9 +383,12 @@ class _BulkCastSetupScreenState extends ConsumerState<BulkCastSetupScreen> {
         ScaffoldMessenger.of(context).showAutoToast(
           SnackBar(
             content: Text(
-              'Your cast is saved. Still sending invitations for '
-              '${_failedCloudInvites.join(', ')}. This finishes by itself '
-              'when you\'re online.',
+              SupabaseService.instance.isSignedIn
+                  ? 'Your cast is saved. Still sending invitations for '
+                        '${_failedCloudInvites.join(', ')}. This finishes by '
+                        'itself when you\'re online.'
+                  : 'Your cast is saved. Sign in to send the invitations for '
+                        '${_failedCloudInvites.join(', ')}.',
             ),
             duration: const Duration(seconds: 8),
           ),

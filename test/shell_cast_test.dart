@@ -773,6 +773,17 @@ void main() {
       await backend.signOut(tester);
     });
 
+    testWidgets('asks to sign in when the session is gone', (tester) async {
+      await backend.signIn(tester);
+      final app = await openSetup(tester, FakeBackend.userId);
+      await backend.signOut(tester);
+      await app.settle();
+      await save(app, 'Ann');
+      expect(find.textContaining('Sign in to send the'), findsOneWidget);
+      expect(find.textContaining('by itself'), findsNothing);
+      await app.close();
+    });
+
     testWidgets('hands out no codes before the production is online', (
       tester,
     ) async {
@@ -1030,6 +1041,60 @@ void main() {
         await backend.signOut(tester);
       });
     }
+
+    testWidgets('chosen before sharing reach the server when shared', (
+      tester,
+    ) async {
+      await backend.signIn(tester);
+      final sent = <String>[];
+      var refuse = true;
+      backend.rpc['create_production'] = (args) => refuse
+          ? FakeBackend.jsonResponse({'message': 'offline'}, 503)
+          : {'id': args['p_id'], 'join_code': args['p_join_code']};
+      backend.tables['productions'] = (request) {
+        if (request.method == 'PATCH') sent.add(request.body);
+        return [
+          {'id': 'chosen'},
+        ];
+      };
+      final app = await open(tester, organizerId: 'local', id: 'chosen');
+      final production = app.container
+          .read(currentProductionProvider)!
+          .copyWith(locale: 'en-GB');
+      final voices = VoiceConfigService.instance;
+      await tester.runAsync(() async {
+        await app.container.read(productionsProvider.notifier).add(production);
+        await voices.setPreset('chosen', 'victorian_english');
+        await shareLocalProduction(
+          tester.element(find.byType(CastManagerScreen)) as WidgetRef,
+          production,
+        );
+      });
+      await app.settle();
+      expect(sent, isEmpty);
+      expect(
+        (await tester.runAsync(
+          () => voices.getPendingVoiceCloudSync('chosen'),
+        ))?.locale,
+        'en-GB',
+      );
+
+      refuse = false;
+      await tester.runAsync(
+        () => app.container
+            .read(productionCloudCreationProvider.notifier)
+            .retry('chosen'),
+      );
+      await app.settle();
+      expect(sent.join(), contains('en-GB'));
+      expect(sent.join(), contains('victorian_english'));
+      expect(
+        await tester.runAsync(() => voices.getPendingVoiceCloudSync('chosen')),
+        isNull,
+      );
+      await app.close();
+      await backend.signOut(tester);
+    });
 
     testWidgets('go to the cast for the organizer', (tester) async {
       final sent = <String>[];

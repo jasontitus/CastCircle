@@ -14,6 +14,7 @@ import '../data/models/cast_member_model.dart';
 import '../data/models/production_models.dart';
 import '../data/models/script_models.dart';
 import '../data/models/script_sync_models.dart';
+import '../data/models/voice_preset.dart';
 import '../data/repositories/production_repository.dart';
 import '../data/repositories/script_backup.dart';
 import '../data/services/deep_link_service.dart';
@@ -144,6 +145,7 @@ final productionCloudCreationProvider =
           creator: ref.read(productionCreatorProvider),
           onJoinCodeChanged: (id, joinCode) =>
               _showJoinCode(container, id, joinCode),
+          onCreated: _sendVoiceSettings,
           stopWork: (id) =>
               _stopWork(container, repository, id, forEveryone: true),
         );
@@ -175,6 +177,38 @@ Future<void> _showJoinCode(
     open.state = production.copyWith(joinCode: joinCode);
   }
   return container.read(productionsProvider.notifier).reload();
+}
+
+/// Send the voice style and dialect chosen before the production was online.
+/// When it fails, Voices offers to try again.
+Future<void> _sendVoiceSettings(String productionId) async {
+  try {
+    final voices = VoiceConfigService.instance;
+    final pending = await voices.getPendingVoiceCloudSync(productionId);
+    if (pending == null) return;
+    final supabase = SupabaseService.instance;
+    final locale = pending.locale;
+    await Future.wait([
+      if (locale != null)
+        supabase.saveLocale(productionId: productionId, locale: locale),
+      supabase.saveVoicePreset(
+        productionId: productionId,
+        presetId: pending.presetId,
+      ),
+    ]);
+    await voices.clearPendingVoiceCloudSyncIfMatches(
+      productionId,
+      presetId: pending.presetId,
+      locale: locale,
+    );
+  } catch (error, stack) {
+    DebugLogService.instance.logError(
+      LogCategory.network,
+      'Voice settings of a new production remain pending',
+      error,
+      stack,
+    );
+  }
 }
 
 /// End what still runs for a production before it is removed: its uploads would
@@ -312,9 +346,11 @@ class ProductionCloudCreationNotifier
     required Future<Map<String, dynamic>> Function(Production)? Function()
     creator,
     Future<void> Function(String id, String joinCode)? onJoinCodeChanged,
+    Future<void> Function(String id)? onCreated,
     Future<void> Function(String id)? stopWork,
   }) : _creator = creator,
        _onJoinCodeChanged = onJoinCodeChanged,
+       _onCreated = onCreated,
        _stopWork = stopWork,
        super({}) {
     unawaited(_initialize());
@@ -322,6 +358,7 @@ class ProductionCloudCreationNotifier
 
   final Future<Map<String, dynamic>> Function(Production)? Function() _creator;
   final Future<void> Function(String id, String joinCode)? _onJoinCodeChanged;
+  final Future<void> Function(String id)? _onCreated;
   final Future<void> Function(String id)? _stopWork;
 
   final ProductionRepository _repo;
@@ -458,6 +495,7 @@ class ProductionCloudCreationNotifier
         if (mounted) await _onJoinCodeChanged?.call(productionId, joinCode);
       }
       await _repo.markProductionCloudCreateSynced(productionId);
+      if (_onCreated case final onCreated?) unawaited(onCreated(productionId));
       if (!mounted) return true;
       state = Map.from(state)..remove(productionId);
       return true;
@@ -535,6 +573,20 @@ Future<Production> shareLocalProduction(
     organizerId: userId,
     joinCode: production.joinCode ?? SupabaseService.generateJoinCode(),
   );
+  // So far the choice of voices was a setting of this device.
+  final voices = VoiceConfigService.instance;
+  final preset = await voices.getPreset(
+    production.id,
+    locale: production.locale,
+  );
+  if (production.locale != 'en-US' ||
+      preset.id != VoicePresets.modernAmerican.id) {
+    await voices.markVoiceCloudSyncPending(
+      production.id,
+      presetId: preset.id,
+      locale: production.locale,
+    );
+  }
   final open = await repository.getCastMembers(production.id);
   await repository.shareLocalProduction(shared, [
     for (final member in open)
