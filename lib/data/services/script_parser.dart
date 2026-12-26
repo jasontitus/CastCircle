@@ -773,6 +773,9 @@ class ScriptParser {
     final sourceLines = rawText.split('\n');
     final pageHeaders = _pageHeaders(sourceLines);
     final sharedCues = <String>[];
+    // Names with a shout below them, and names with a sentence below them.
+    final aboveShout = <(int, String)>[];
+    final aboveSentence = <String>{};
     for (var i = 0; i + 1 < sourceLines.length; i++) {
       final match = ownLineNoPeriod.firstMatch(sourceLines[i].trim());
       if (match == null) continue;
@@ -819,11 +822,39 @@ class ScriptParser {
         }
       }
       if (!dialogueStart.hasMatch(next) && !isShout) continue;
-      if (!isShared) {
+      if (isShared) {
+        if (!isShout) sharedCues.add(name);
+      } else if (isShout) {
+        aboveShout.add((i, name));
+      } else {
+        aboveSentence.add(name);
         _addCharacterCandidate(name);
-      } else if (!isShout) {
-        sharedCues.add(name);
       }
+    }
+
+    // "NO!" under "MACBETH" is a shout. "OH WHAT A DAY" under "OH WHAT A
+    // MORNING" is the second line of a song: the first stands right under a
+    // name, or nowhere else and without a period in the line below.
+    final sung = <int>{};
+    for (final (i, name) in aboveShout) {
+      final above = i == 0 ? '' : sourceLines[i - 1].trim();
+      final aboveName = ownLineNoPeriod.firstMatch(above)?.group(1)?.trim();
+      if (!aboveSentence.contains(name) &&
+          (sung.contains(i - 1) || aboveSentence.contains(aboveName))) {
+        sung.add(i);
+        continue;
+      }
+      final isOnce =
+          aboveShout.where((other) => other.$2 == name).length == 1 &&
+          !aboveSentence.contains(name);
+      final below = sourceLines
+          .skip(i + 1)
+          .firstWhere((line) => line.trim().isNotEmpty);
+      if (isOnce && !RegExp(r'[.!?…]\W*$').hasMatch(below)) {
+        sung.add(i);
+        continue;
+      }
+      _addCharacterCandidate(name);
     }
 
     // Dialogue on same line: "MACBETH. Speak if you can."
@@ -855,7 +886,7 @@ class ScriptParser {
   /// another number on every page, so no such line repeats, and the numbers
   /// do not start with the first pages or the name is that of a character.
   /// The title of the play is one too where it nearly always stands next to a
-  /// page number or the heading of an act. MACBETH heads the pages of his play
+  /// page number or above the heading of an act. MACBETH heads the pages of his play
   /// and has cues as well: those stand anywhere.
   static Set<String> _pageHeaders(List<String> sourceLines) {
     final numbered = _nameRe(r'^(\p{Lu}.*?) (\d{1,4})$');
@@ -888,11 +919,15 @@ class ScriptParser {
       for (final line in sourceLines)
         if (line.trim().isNotEmpty) line.trim(),
     ];
-    final pageMark = RegExp(r'^(?:\d{1,4}$|(?:ACT|SCENE)\b)');
+    final pageNumber = RegExp(r'^\d{1,4}$');
+    final heading = RegExp(r'^(?:ACT|SCENE)\b');
     final atPageMark = <String, int>{};
     for (var i = 0; i < lines.length; i++) {
-      if (i > 0 && pageMark.hasMatch(lines[i - 1]) ||
-          i + 1 < lines.length && pageMark.hasMatch(lines[i + 1])) {
+      // Below a heading it is a cue: NARRATOR opens every scene.
+      final below = i + 1 < lines.length ? lines[i + 1] : '';
+      if (i > 0 && pageNumber.hasMatch(lines[i - 1]) ||
+          pageNumber.hasMatch(below) ||
+          heading.hasMatch(below)) {
         atPageMark[lines[i]] = (atPageMark[lines[i]] ?? 0) + 1;
       }
     }

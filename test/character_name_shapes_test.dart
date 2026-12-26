@@ -332,6 +332,58 @@ Good day, good sister.
       }, {'MACBETH': 26, 'BANQUO': 27, 'ROSS': 27});
     });
 
+    test('a narrator who opens every scene is a character', () {
+      final lines = spoken(
+        [
+          for (var scene = 1; scene <= 6; scene++)
+            'SCENE $scene\n\nNARRATOR\nThis is day $scene.\n\n'
+                'ANNA\nIt is.\n\nBEN\nSo it is.',
+        ].join('\n\n'),
+      );
+      expect(lines.where((l) => l.startsWith('NARRATOR: ')), hasLength(6));
+    });
+
+    test('a song in capitals is sung by the name above it', () {
+      expect(
+        spoken('''
+ANNA
+Sing with me!
+
+ANNA
+OH WHAT A BEAUTIFUL MORNING
+OH WHAT A BEAUTIFUL DAY
+
+BEN
+I'VE GOT A WONDERFUL FEELING
+EVERYTHING'S GOING MY WAY
+LA LA LA
+
+ANNA
+There was a sign.
+
+NO SMOKING
+
+BEN
+Was there?
+
+GUARD
+STOP!
+
+ANNA
+Run.
+'''),
+        [
+          'ANNA: Sing with me!',
+          'ANNA: OH WHAT A BEAUTIFUL MORNING OH WHAT A BEAUTIFUL DAY',
+          "BEN: I'VE GOT A WONDERFUL FEELING EVERYTHING'S GOING MY WAY LA LA LA",
+          'ANNA: There was a sign. NO SMOKING',
+          'BEN: Was there?',
+          'GUARD: STOP!',
+          'ANNA: Run.',
+        ],
+      );
+    });
+
     test('a shouted line and a numbered part are no characters', () {
       expect(
         spoken('''
