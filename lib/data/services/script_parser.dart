@@ -1715,6 +1715,12 @@ class ScriptParser {
     caseSensitive: false,
   );
 
+  static final _actEndRe = RegExp(
+    r'^(?:(?:THE )?CURTAIN(?: FALLS| DROPS)?|(?:The )?Curtain(?: falls| drops)?'
+    r'|ACT[- ]DROP|(?:END|End) (?:OF|of) (?:(?:THE|the) )?'
+    r'(?:(?:ACT|Act)\b.{0,12}|\w+ (?:ACT|Act)))\.?$',
+  );
+
   /// Clean OCR artifacts from text.
   String _cleanLine(String text) {
     text = text.replaceAll(_ocrJunkCharsRe, '');
@@ -2021,6 +2027,22 @@ class ScriptParser {
     final result = <String>[];
     for (var i = 0; i < lines.length; i++) {
       var line = lines[i].trim();
+      // "Enter FAUSTUS, a HORSE-COURSER," / "and MEPHISTOPHILIS."
+      while (_isEnterExitLine(line) &&
+          _unfinishedEntranceRe.hasMatch(line) &&
+          i + 1 < lines.length) {
+        final next = lines[i + 1].trim();
+        if (_isNoise(next, allowNumberedFurniture: false) ||
+            _isEnterExitLine(next) ||
+            RegExp(r'^[(\[]').hasMatch(next) ||
+            _actHeaderRe.hasMatch(next) ||
+            _sceneHeaderRe.hasMatch(next) ||
+            _detectCharacterCue(next) != null) {
+          break;
+        }
+        line += ' $next';
+        i++;
+      }
       while (true) {
         final close = _unclosedDirection(line);
         if (close == null) break;
@@ -2052,6 +2074,13 @@ class ScriptParser {
     }
     return result;
   }
+
+  /// An entrance that goes on: it stops at a comma or a small word, or it
+  /// fills the line and has no period.
+  static final _unfinishedEntranceRe = RegExp(
+    r'(?:[,;]|\b(?:and|with|a|an|the|of|in|at|to|from|by|his|her|their)'
+    r'|^.{44,}[^.!?:\])_])$',
+  );
 
   static final _cueWithOpenParenRe = RegExp(r'^([^(\[]{2,50}?)\.?\s*\([^)]*$');
 
@@ -2295,15 +2324,19 @@ class ScriptParser {
         continue;
       }
 
+      // The end of an act: what follows is no longer the last speaker's.
+      if (_actEndRe.hasMatch(cleaned)) {
+        flushDialogue();
+        currentCharacter = '';
+        dialogueParts = [];
+        addStageDirection(cleaned);
+        continue;
+      }
+
       // Enter/Exit/Exeunt stage directions (common in Shakespeare texts)
       if (_isEnterExitLine(cleaned)) {
         flushDialogue();
-        if (_format == ScriptFormat.standard) {
-          currentCharacter = '';
-          dialogueParts = [];
-        } else {
-          dialogueParts = [''];
-        }
+        dialogueParts = [''];
         addStageDirection(cleaned);
         continue;
       }

@@ -194,4 +194,75 @@ No.
       ],
     );
   });
+
+  group('an entrance without brackets', () {
+    test('that wraps is one direction, and the speech goes on', () {
+      expect(
+        linesOf('''
+FAUSTUS. Go, and return an old Franciscan friar.
+Enter the CARDINALS and BISHOPS, some bearing crosiers, some
+the pillars.
+That holy shape becomes a devil best.
+
+WAGNER. Sir?
+Enter MOSES
+This is Sir Oliver.
+
+FAUSTUS. Come in.
+
+WAGNER. Sir?
+'''),
+        [
+          'FAUSTUS: Go, and return an old Franciscan friar.',
+          'Enter the CARDINALS and BISHOPS, some bearing crosiers, some the '
+              'pillars.',
+          'FAUSTUS: That holy shape becomes a devil best.',
+          'WAGNER: Sir?',
+          'Enter MOSES',
+          'WAGNER: This is Sir Oliver.',
+          'FAUSTUS: Come in.',
+          'WAGNER: Sir?',
+        ],
+      );
+    });
+
+    test('that stops short does not take the next cue', () {
+      expect(
+        linesOf(
+          'ANNA. Hello.\nEnter BEN, CARL and\nBEN. Good day.\n'
+          'ANNA. Sit.\nBEN. Thanks.',
+        ),
+        [
+          'ANNA: Hello.',
+          'Enter BEN, CARL and',
+          'BEN: Good day.',
+          'ANNA: Sit.',
+          'BEN: Thanks.',
+        ],
+      );
+    });
+  });
+
+  test('nobody speaks what follows the end of an act', () {
+    for (final end in [
+      'ACT DROP.',
+      'CURTAIN',
+      'Curtain.',
+      'END OF THE FIRST ACT',
+    ]) {
+      expect(
+        linesOf(
+          'ANNA. Good night.\nBEN. Good night.\n$end\nMorning-room at '
+          'the house.\nANNA. Good morning.\nBEN. Hm.',
+        ),
+        [
+          'ANNA: Good night.',
+          'BEN: Good night.',
+          end,
+          'ANNA: Good morning.',
+          'BEN: Hm.',
+        ],
+      );
+    }
+  });
 }
