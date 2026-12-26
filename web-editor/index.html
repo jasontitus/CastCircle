@@ -3532,14 +3532,17 @@ function stripMarkdown(text) {
 
 // The names and headings below are also in lib/data/services/script_parser.dart.
 
-/// A name in capitals: "ANNA", "MRS. BENNET", "SOLDIER 1", "O'BRIEN", "JOSÉ".
-const NAME = "(?:\\d+(?:ST|ND|RD|TH) )?\\p{Lu}[\\p{Lu}\\p{M}\\d. \\t\\u00a0,'\u2019\u2018\\-]+";
+/// A name in capitals: "ANNA", "MRS. BENNET", "SOLDIER 1", "MAN #2", "O'BRIEN", "JOSÉ", "Sir LUCIUS".
+const NAME = "(?:\\d+(?:ST|ND|RD|TH) |(?:Mrs?|Ms|Miss|Sir|Lady|Lord|Dr)\\.? (?=\\p{Lu}{3}))?\\p{Lu}[\\p{Lu}\\p{M}\\d#&. \\t\\u00a0,'\u2019\u2018\\-]+";
+/// A direction between the name and the speech: "MORELL (amused). Ah". "[185]" is a footnote.
+const CUE_DIRECTION = String.raw`(?:\([^)]*\)|\[(?!\d+\])[^\]]*\])[.:]?`;
 const NOT_A_NAME = /^(?:(?:ACT|SCENE|SETTING|NOTE|PRODUCTION)\b|(?:PAGE|PART|CHAPTER|VOLUME|FTLN) \d)/;
 /// "DON'T" and "THAT'S" are words, not names.
 const CONTRACTION = /N['\u2019]T(?!\p{L})|['\u2019](?:LL|RE|VE|D|M)(?!\p{L})|(?<!\p{L})(?:IT|THAT|WHAT|WHO|WHERE|THERE|HERE|HE|SHE|HOW|LET)['\u2019]S(?!\p{L})/u;
 /// An act or scene that was added later can have a letter: "ACT IB", "SCENE 3A".
-const ACT_NUMBER = /^ACT\s+(?:[IV]+|\d+)(?:[A-C](?![A-Za-z]))?(?![a-z])/;
-const SCENE_NUMBER = /^SCENE\s+(?:\d[\d.IV]*(?:[A-C](?![a-z]))?|(?!VIA\b)[\d.IV]+[A-C]?(?![a-z]))/i;
+/// The number can be a word: "ACT ONE", "ACT THE FIRST", "SCENE TWO: The garden".
+const ACT_NUMBER = /^ACT\s+(?:(?:[IV]+|\d+)(?:[A-C](?![A-Za-z]))?(?![a-z])|(?:(?:THE )?(?:FIRST|SECOND|THIRD|FOURTH|FIFTH)|ONE|TWO|THREE|FOUR|FIVE)(?=\s*(?:$|[.:,;([\u2013\u2014-]|SCENE)))/;
+const SCENE_NUMBER = /^SCENE\s+(?:\d[\d.IV]*(?:[A-C](?![a-z]))?|(?!VIA\b)[\d.IV]+[A-C]?(?![a-z])|(?:ONE|TWO|THREE|FOUR|FIVE|SIX|SEVEN|EIGHT|NINE|TEN)(?=\s*(?:$|[.:,;([\u2013\u2014-])))/i;
 
 /// The name in "NAME. ", as a line starts with it, or null.
 function cueName(text) {
@@ -3548,11 +3551,17 @@ function cueName(text) {
   if (CONTRACTION.test(name) || /\d\.\s/.test(name)) name = name.split(/\.\s/)[0];
   if (/\d\.|\.\d/.test(name)) return null; // "PARAGRAPH 1.F.3"
   if (name.length < 2 || name.length > 50 || NOT_A_NAME.test(name) || CONTRACTION.test(name)) return null;
+  if (/^(?:MRS?|MS|MISS|DR|REV|PROF)$/.test(name)) return null; // "MRS. PEEL, a widow"
+  if (/\s(?:IS|ARE|WAS|WERE|HAS|HAVE|NOT)\b|& (?:CO|SONS?)\b/.test(name)) return null; // "WAR IS OVER", a publisher
   return name;
 }
 
 function preProcessText(text) {
   text = text.replace(/\r\n/g, '\n');
+  // "FIRST ACT" alone on its line is the heading "ACT FIRST".
+  text = text.replace(/^[^\S\n]*(?:THE )?(FIRST|SECOND|THIRD|FOURTH|FIFTH) ACT\.?[^\S\n]*$/gm, 'ACT $1');
+  // "I met MRS." and "BENNET. She was out." below it are one sentence.
+  text = text.replace(/(?<!\p{L})(Mrs?|MRS?|Ms|MS|Dr|DR)\.[^\S\n]*\n(?=\p{Lu})/gu, '$1. ');
   // Headings in the middle of a line. What follows the number is the title,
   // unless it is a name and speech.
   const scene = String.raw`(?:SCENE|Scene)[^\S\n]+[\d.IV]+[A-C]?(?![A-Za-z\d])`;
@@ -3563,10 +3572,36 @@ function preProcessText(text) {
   const names = new Set();
   for (const m of text.matchAll(new RegExp(`^(${NAME})\\.\\s`, 'gmu'))) names.add(cueName(m[1]));
   // Not after a title: "MRS. BENNET. Who is there?"
-  text = text.replace(/(?<!(?<!\p{L})(?:MRS?|MS|MISS|DR|REV|PROF|CAPT|COL|LT|SGT|GEN|FR|ST))([.!?])\s+(?=((?:\d+(?:ST|ND|RD|TH) )?\p{Lu}[\p{Lu}\p{M}'\u2019\u2018\-]+(?:\s+(?:\p{Lu}[\p{Lu}\p{M}'\u2019\u2018\-]*|\d+))*)\.\s)/gu,
+  text = text.replace(/(?<!(?<!\p{L})(?:MRS?|MS|MISS|DR|REV|PROF|CAPT|COL|LT|SGT|GEN|FR|ST|\p{Lu}))([.!?])\s+(?=((?:\d+(?:ST|ND|RD|TH) )?\p{Lu}[\p{Lu}\p{M}'\u2019\u2018\-]+(?:\s+(?:\p{Lu}[\p{Lu}\p{M}'\u2019\u2018\-]*|\d+))*)\.\s)/gu,
     (all, end, name) => names.has(name) || /^[A-Z]{2,}(?:\s+[A-Z]+)*$/.test(name) ? `${end}\n` : all);
-  text = text.replace(/([.!?]\n)([A-Z]{2,}(?:\s+[A-Z]+)*)\.\s+/g, '$1$2. ');
+  // Not a heading or the end of a speech: "ACT II." or "NO." above "BEN. Oh."
+  text = text.replace(/([.!?]\n)(?!SCENE\b|ACT\b(?![A-Z ]*\.\s+SCENE\b))([A-Z]{2,}(?:\s+[A-Z]+)*)\.\s+(?!(?!SCENE\b)\p{Lu}[\p{Lu}\p{M}\d'\u2019\u2018 -]+\.\s)/gu, '$1$2. ');
   return text;
+}
+
+/// What follows the name in "MORELL (amused). Ah" or "HIGGINS [rising]". A dash
+/// after it makes it an entry of the cast list: "ANNA (30s) - a nurse".
+const CUE_WITH_DIRECTION = new RegExp(String.raw`^\.?\s*(${CUE_DIRECTION})(?:\s+(?![-\u2013\u2014])(.*))?$`);
+/// The last word of a sentence can stand alone on its line. Anything else of
+/// one or two letters is what text recognition makes of a speck.
+const SHORT_WORD = /^(?:[ioa]|am|an|as|at|be|by|do|go|he|if|in|is|it|me|my|no|of|oh|on|or|so|to|up|us|we|[^\P{L}\x00-\x7f]{1,2})$/iu;
+
+/// "MORELL (coming close" / "to him). Ah" on one line.
+function joinCueDirections(lines, names) {
+  const result = [];
+  for (let i = 0; i < lines.length; i++) {
+    let line = lines[i].trim();
+    const name = /[(\[]/.test(line) && names.find(n => line.startsWith(n) && /^\.?\s*[(\[]/.test(line.slice(n.length)));
+    if (name) {
+      const close = line.slice(name.length).trim().replace(/^\.\s*/, '')[0] === '(' ? ')' : ']';
+      let joined = line;
+      let next = i + 1;
+      while (!joined.includes(close) && lines[next]?.trim() && joined.length < 400) joined += ` ${lines[next++].trim()}`;
+      if (joined.includes(close) && next > i + 1) { line = joined; i = next - 1; }
+    }
+    result.push(line);
+  }
+  return result;
 }
 
 function parseScript(rawText, fileName) {
@@ -3577,6 +3612,7 @@ function parseScript(rawText, fileName) {
 
   const knownChars = new Set();
   const speaksOnLine = new Set(); // "ANNA. Hello", not "ANNA." and the speech below
+  const alone = new Map(); // how often a name has a line for itself
   let ownLines = 0;
   let cueLines = 0;
   for (const m of rawText.matchAll(new RegExp(`^(${NAME})\\.\\s`, 'gmu'))) {
@@ -3584,12 +3620,28 @@ function parseScript(rawText, fileName) {
     if (!name) continue;
     knownChars.add(name);
     cueLines++;
-    if (/^\.[^\S\n]*(?:\n|$)/.test(rawText.slice(m.index + m[1].length))) ownLines++;
+    if (/^\.[^\S\n]*(?:\n|$)/.test(rawText.slice(m.index + m[1].length))) {
+      ownLines++;
+      alone.set(name, (alone.get(name) || 0) + 1);
+    }
     else speaksOnLine.add(name);
   }
 
+  // "MORELL (amused). Ah" and "CYRANO: No" are cues as well. "TIME: 1920" is
+  // not, nor "NAME (words) more" if it is there once.
+  const others = [...rawText.matchAll(new RegExp(`^(${NAME}?)(?:\\s*(${CUE_DIRECTION})|:)\\s`, 'gmu'))]
+    .map(m => ({ name: cueName(m[1].replace(/[.\s]+$/, '')), isClear: m[2] ? /[.:]$/.test(m[2]) : true }))
+    .filter(({ name }) => name && !/^(?:TIME|PLACE|NOTES?|WARNING|CUE|CAST|CHARACTERS|FOOTNOTES?)$/.test(name));
+  for (const { name, isClear } of others) {
+    if ((isClear && others.length > 4) || others.filter(o => o.name === name).length > 1) knownChars.add(name);
+  }
+
   const sortedChars = [...knownChars].sort((a, b) => b.length - a.length);
-  const lines = rawText.split('\n');
+  const lines = joinCueDirections(rawText.split('\n'), sortedChars);
+  // "Hamlet Prince 47" is the top of a page if it is there time and again.
+  const withoutNumber = line => line.trim().replace(/^\d+\s+|\s+\d+$/, '');
+  const timesPrinted = new Map();
+  for (const line of lines) if (/^\s*\d+\s|\s\d+\s*$/.test(line)) timesPrinted.set(withoutNumber(line), (timesPrinted.get(withoutNumber(line)) || 0) + 1);
   const result = [];
   let currentAct = 'ACT I';
   let currentScene = '';
@@ -3607,11 +3659,15 @@ function parseScript(rawText, fileName) {
 
   function cueOf(text) {
     for (const char of sortedChars) {
+      if (!text.startsWith(char)) continue;
+      const [, direction, after] = text.slice(char.length).match(CUE_WITH_DIRECTION) ?? [];
+      if (direction) return { char, speech: `${direction} ${after ?? ''}`.trim() };
+      if (text.startsWith(`${char}:`) && /^(?:\s|$)/.test(text.slice(char.length + 1))) return { char, speech: text.slice(char.length + 1).trim() };
       if (!text.startsWith(`${char}.`)) continue;
       const speech = text.slice(char.length + 1);
       if (/^\s/.test(speech)) return { char, speech: speech.trim() };
       // A word in capitals can fill a line of a speech too.
-      if (!speech && (speaksOnLine.has(char) || ownLines * 2 >= cueLines)) return { char, speech: '' };
+      if (!speech && (speaksOnLine.has(char) || alone.get(char) > 2 || ownLines * 2 >= cueLines)) return { char, speech: '' };
     }
     return null;
   }
@@ -3635,7 +3691,8 @@ function parseScript(rawText, fileName) {
   for (const rawLine of lines) {
     const line = rawLine.trim();
     if (!line) continue;
-    if (/^\d+\s+\w+\s+\w+$/.test(line) || /^\w+\s+\w+\s+\d+$/.test(line) ||
+    if (((/^\d+\s+\w+\s+\w+$/.test(line) || /^\w+\s+\w+\s+\d+$/.test(line)) &&
+          (!currentChar || timesPrinted.get(withoutNumber(line)) > 2)) ||
         /^\d+$/.test(line) || /^[|}\s]+$/.test(line)) continue;
 
     const act = line.match(ACT_NUMBER)?.[0];
@@ -3696,7 +3753,7 @@ function parseScript(rawText, fileName) {
     }
 
     if (currentChar) {
-      if (dialogueParts.length ? cleaned.length > 2 && /\p{L}/u.test(cleaned) : /[\p{L}\d]/u.test(cleaned)) dialogueParts.push(cleaned);
+      if (dialogueParts.length ? (cleaned.length > 2 ? /\p{L}/u : SHORT_WORD).test(cleaned) : /[\p{L}\d]/u.test(cleaned)) dialogueParts.push(cleaned);
       continue;
     }
 
@@ -5375,7 +5432,12 @@ async function handleFile(file) {
   if (!productionId || productionId !== currentProductionId) return; // left meanwhile
   if (!parseScript(text, file.name)) return;
   showEditor();
-  toast(`Imported ${scriptLines.length} lines`);
+  // Names written another way ("Nora. Yes", or a line for the name alone) are
+  // not known here, and what stands before the first known one is left out.
+  const wordsIn = value => normalizeWords(value).split(' ').length;
+  const left = 1 - wordsIn(scriptLines.map(l => `${l.character} ${l.text}`).join(' ')) / wordsIn(text);
+  toast(`Imported ${scriptLines.length} lines` + (left > 0.25
+    ? `. About ${Math.round(left * 100)}% of the text was left out: write each line as CHARACTER. Dialogue text, with the name in capitals.` : ''));
 }
 
 function decodeText(bytes) {
