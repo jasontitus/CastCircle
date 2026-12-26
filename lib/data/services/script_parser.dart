@@ -720,19 +720,27 @@ class ScriptParser {
       _addCharacterCandidate(match.group(1)!);
     }
 
-    // Character name on own line WITHOUT period: "MACBETH"
-    // (common in PDFKit-extracted text). Must be ALL CAPS, 2-30 chars,
-    // followed by a line that looks like dialogue (a sentence or quotation,
-    // not another all-caps directive/header).
-    final ownLineNoPeriod = RegExp(r'^([A-Z][A-Z ]{1,29})$');
-    final dialogueStart = RegExp(r'''^(?:[a-z]|[A-Z][a-z]|I\b|["'“‘’])''');
+    // Character name on own line WITHOUT period: "MACBETH", "MRS. BENNET",
+    // "SOLDIER 1" (common in PDFKit-extracted text). Must be ALL CAPS, 2-30
+    // chars, followed by a line that looks like dialogue (a sentence or
+    // quotation, not another all-caps directive/header).
+    final ownLineNoPeriod = _nameRe('^($_nameStart[$_nameChars,]{1,49})\$');
+    final dialogueStart = RegExp(
+      r'''^(?:\p{Ll}|\p{Lu}\p{Ll}|I\b|["'“‘’])''',
+      unicode: true,
+    );
     final sourceLines = rawText.split('\n');
+    final pageHeaders = _numberedPageHeaders(sourceLines);
+    final sharedCues = <String>[];
     for (var i = 0; i + 1 < sourceLines.length; i++) {
       final match = ownLineNoPeriod.firstMatch(sourceLines[i].trim());
       if (match == null) continue;
       final name = match.group(1)!;
       // Skip common stage directions and headers.
       if (_isStageDirectionOrHeader(name)) continue;
+      final isShared = name.contains(',');
+      if (name.endsWith('.') || (name.length > 30 && !isShared)) continue;
+      if (_contractionRe.hasMatch(name) || pageHeaders.contains(name)) continue;
 
       // The bare all-caps shape is ambiguous (directives and shouted text
       // have it too). Only accept it when the next nonempty line looks like
@@ -757,7 +765,11 @@ class ScriptParser {
       }
       final isShout = _isAllCapsLine(next);
       if (!dialogueStart.hasMatch(next) && !isShout) continue;
-      _addCharacterCandidate(name);
+      if (!isShared) {
+        _addCharacterCandidate(name);
+      } else if (!isShout) {
+        sharedCues.add(name);
+      }
     }
 
     // Dialogue on same line: "MACBETH. Speak if you can."
@@ -765,6 +777,53 @@ class ScriptParser {
     for (final match in sameLine.allMatches(rawText)) {
       _addCharacterCandidate(match.group(1)!);
     }
+
+    // "MACBETH, LENNOX" without a period looks like the list of people above
+    // a scene, so it is a cue only when each of them has lines of their own.
+    for (final name in sharedCues) {
+      if (name.split(',').every((p) => knownCharacters.contains(p.trim()))) {
+        _addCharacterCandidate(name);
+      }
+    }
+  }
+
+  /// A verb in a shouted line ("I WON'T GO", "THAT'S IT"). Names have an
+  /// apostrophe too, but not these.
+  static final _contractionRe = RegExp(
+    r"N['’]T\b|['’](?:LL|RE|VE|D|M)\b"
+    r"|\b(?:IT|THAT|WHAT|WHO|WHERE|THERE|HERE|HE|SHE|HOW|LET)['’]S\b",
+  );
+
+  /// The lines of [sourceLines] that end in a number but are no numbered role
+  /// ("SOLDIER 1"): "PART 2", or a page header, "HAMLET 47". A header has
+  /// another number on every page, so no such line repeats, and the numbers
+  /// do not start with the first pages or the name is that of a character.
+  static Set<String> _numberedPageHeaders(List<String> sourceLines) {
+    final numbered = _nameRe(r'^(\p{Lu}.*?) (\d{1,4})$');
+    final part = RegExp(
+      r'^(?:PART|CHAPTER|PAGE|BOOK|VOLUME|SECTION|EPISODE|SONG|NUMBER|CUE)\b',
+    );
+    final count = <String, int>{};
+    final numbersOf = <String, Set<int>>{};
+    for (final line in sourceLines) {
+      final text = line.trim();
+      count[text] = (count[text] ?? 0) + 1;
+      final match = numbered.firstMatch(text);
+      if (match == null) continue;
+      (numbersOf[match.group(1)!] ??= {}).add(int.parse(match.group(2)!));
+    }
+    final headers = <String>{};
+    numbersOf.forEach((name, numbers) {
+      final lines = [for (final number in numbers) '$name $number'];
+      final isRole =
+          !part.hasMatch(name) &&
+          (lines.any((line) => count[line]! > 1) ||
+              (!count.containsKey(name) &&
+                  numbers.length < 10 &&
+                  numbers.any((number) => number <= 2)));
+      if (!isRole) headers.addAll(lines);
+    });
+    return headers;
   }
 
   /// ALL-CAPS words that begin a front-matter/running header, never a
@@ -859,6 +918,11 @@ class ScriptParser {
       return;
     }
     if (_titlePrefixes.contains(name)) return;
+    // The start of a list, cut at a title: "DORINE, MR" of "DORINE, MR. LOYAL".
+    if (name.contains(',') &&
+        _titlePrefixes.contains(name.split(',').last.trim())) {
+      return;
+    }
     // Reject front-matter / running headers that the colon-cue and name-cue
     // detectors would otherwise mistake for characters ("COPYRIGHT NOTICE:",
     // "STAGE DIRECTIONS:", "CAST:", "SCENES", ...). The first word is enough:
@@ -867,6 +931,14 @@ class ScriptParser {
     if (_nonCharacterHeaderWords.contains(firstWord)) return;
     // "TRANSCRIBER’S NOTE:", "DIRECTOR'S NOTES:"
     if (RegExp(r"['’]S? NOTES?$").hasMatch(name)) return;
+
+    // The end of a quoted letter ("HAMLET.’") and a stamp ("MAR 2 3 201").
+    if (RegExp(r"['’‘\-]$").hasMatch(name)) return;
+    if (name
+        .split(RegExp(r'[,/&]| AND '))
+        .any((part) => RegExp(r'\d+').allMatches(part).length > 1)) {
+      return;
+    }
 
     // Reject fragments: very short ALL-CAPS strings that aren't real names
     // (e.g. "EA", "INE" from broken markdown parsing)
@@ -1974,7 +2046,12 @@ class ScriptParser {
       line = _stripInlineHeaders(line);
 
       // Noise filter (after act/scene checks which look like noise)
-      if (_isNoise(line, allowNumberedFurniture: currentCharacter.isEmpty)) {
+      if (_isNoise(
+        line,
+        // "SOLDIER 1" alone on its line has the shape of a page header.
+        allowNumberedFurniture:
+            currentCharacter.isEmpty && _detectCharacterCue(line) == null,
+      )) {
         continue;
       }
 

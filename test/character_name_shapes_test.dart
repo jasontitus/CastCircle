@@ -134,4 +134,155 @@ BEN. Good evening.
       );
     });
   });
+
+  group('names alone on a line, without a period', () {
+    for (final name in [
+      'MRS. BENNET',
+      'MR. LOYAL',
+      'SOLDIER 1',
+      "O'BRIEN",
+      'JEAN-PAUL',
+      'JOSÉ',
+    ]) {
+      test(name, () {
+        expect(
+          spoken('''
+ACT I
+
+DORINE
+He is occupied.
+
+$name
+I am not by way of being unwelcome here.
+
+DORINE
+Your name, then?
+'''),
+          [
+            'DORINE: He is occupied.',
+            '$name: I am not by way of being unwelcome here.',
+            'DORINE: Your name, then?',
+          ],
+        );
+      });
+    }
+
+    test(
+      'a numbered role that opens a scene is not taken for a page number',
+      () {
+        expect(
+          spoken('''
+SCENE 1
+
+SOLDIER 1
+Halt!
+
+SOLDIER 2
+Who goes there?
+
+SOLDIER 1
+A friend.
+'''),
+          [
+            'SOLDIER 1: Halt!',
+            'SOLDIER 2: Who goes there?',
+            'SOLDIER 1: A friend.',
+          ],
+        );
+      },
+    );
+
+    test('a shared cue is one when its people have lines of their own', () {
+      expect(
+        spoken(
+          'MACBETH\nWho is there?\n\nLENNOX\nGood morrow.\n\n'
+          'MACBETH, LENNOX\nWhat is the matter?',
+        ),
+        [
+          'MACBETH: Who is there?',
+          'LENNOX: Good morrow.',
+          'MACBETH, LENNOX: What is the matter?',
+        ],
+      );
+    });
+
+    test('the people listed above a scene do not speak', () {
+      expect(
+        spoken('''
+DAMIS
+Good day.
+
+DORINE
+Good day.
+
+SCENE II
+
+DAMIS, DORINE
+
+DAMIS
+Who goes there?
+
+SCENE III
+
+DORINE, MR. LOYAL
+
+MR. LOYAL
+Good day, good sister.
+'''),
+        [
+          'DAMIS: Good day.',
+          'DORINE: Good day.',
+          'DAMIS: Who goes there?',
+          'MR. LOYAL: Good day, good sister.',
+        ],
+      );
+    });
+
+    test('the name under a letter that is read out is no cue', () {
+      expect(
+        spoken(
+          'HAMLET\nTo be.\n\nKING\n‘High and mighty, first asking\n'
+          'your pardon.\nHAMLET.’\nWhat should this mean?',
+        ),
+        [
+          'HAMLET: To be.',
+          'KING: ‘High and mighty, first asking your pardon. HAMLET.’ What should this mean?',
+        ],
+      );
+    });
+
+    test('a page header with its number is no character', () {
+      final text = [
+        for (var page = 1; page <= 12; page++) ...[
+          'HAMLET $page',
+          'and this goes on from the page before.',
+          'HAMLET',
+          'Words number $page, and more',
+          'HORATIO',
+          'My lord, I came to see you',
+        ],
+      ].join('\n');
+      expect(
+        ScriptParser().parse(text).characters.map((c) => c.name),
+        unorderedEquals(['HAMLET', 'HORATIO']),
+      );
+    });
+
+    test('a shouted line and a numbered part are no characters', () {
+      expect(
+        spoken('''
+PART 1
+
+ANNA
+Listen to me.
+I WON'T GO
+Do you hear?
+
+BEN
+Go now.
+'''),
+        ["ANNA: Listen to me. I WON'T GO Do you hear?", 'BEN: Go now.'],
+      );
+    });
+  });
 }
