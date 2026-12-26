@@ -63,6 +63,7 @@ The link asks for the database password (Supabase dashboard → Project Settings
 Database). `vngpbmqymdaxxnvqptsk` is the live project: the first part of the
 address in `lib/main.dart`. There is no test project, so every command below
 changes what people use now. `supabase db dump` also needs Docker running.
+The CLI (3.x) works on a local database unless told `--remote`.
 
 ### Order for the release after build 168
 
@@ -79,9 +80,9 @@ git rev-parse HEAD       # write it down; compare it with the green CI run
 
    ```bash
    mkdir -p ~/castcircle-backup && chmod 700 ~/castcircle-backup
-   supabase db dump --role-only -f ~/castcircle-backup/roles.sql
-   supabase db dump -f ~/castcircle-backup/schema.sql
-   supabase db dump --data-only --use-copy -f ~/castcircle-backup/data.sql
+   supabase db dump --remote --role-only -f ~/castcircle-backup/roles.sql
+   supabase db dump --remote -f ~/castcircle-backup/schema.sql
+   supabase db dump --remote --data-only --use-copy -f ~/castcircle-backup/data.sql
    ls -l ~/castcircle-backup    # three files, none empty
    ```
 
@@ -91,8 +92,8 @@ git rev-parse HEAD       # write it down; compare it with the green CI run
    shipping the next app build. Check first what would be applied:
 
    ```bash
-   supabase migration list
-   supabase db push --dry-run
+   supabase migration list --remote
+   supabase db push --dry-run --remote
    ```
 
    Exactly these may be listed as missing on the server:
@@ -109,8 +110,8 @@ git rev-parse HEAD       # write it down; compare it with the green CI run
    Otherwise:
 
    ```bash
-   supabase db push
-   supabase migration list      # both columns now match
+   supabase db push --remote
+   supabase migration list --remote      # both columns now match
    ```
 
    **There is no way back, only forward.** The old database allowed one part
