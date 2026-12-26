@@ -60,7 +60,7 @@ A biography.
   );
 
   test('short colon cues match their exact dialogue bodies', () {
-    for (final cue in ['MEG: No.', 'CHARLES: No.', 'MRS. WHO: No.']) {
+    for (final cue in ['MEG: No.', 'MAN #2: No.', 'MRS. WHO: No.']) {
       expect(OcrHighlightMatcher.stripCue(cue), 'No.');
       final match = OcrHighlightMatcher.bestMatch('No.', [cue]);
       expect(match?.index, 0, reason: cue);

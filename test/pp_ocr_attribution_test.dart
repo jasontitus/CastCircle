@@ -104,6 +104,16 @@ void main() {
     expect(dialogue.length, lessThan(1350));
   });
 
+  test('no speech is in the script twice around a scene shift', () {
+    final twice = [
+      for (var i = 1; i < dialogue.length; i++)
+        if (dialogue[i].character == dialogue[i - 1].character &&
+            dialogue[i].text == dialogue[i - 1].text)
+          dialogue[i].text,
+    ];
+    expect(twice, isEmpty);
+  });
+
   test('running page header is never glued onto a line (print p11, p13, ...)', () {
     // The title sits at the top of every page; OCR emits it as its own line and
     // the parser used to append it to the PRECEDING speech, producing lines like

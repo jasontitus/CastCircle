@@ -726,7 +726,8 @@ test('creating a production opens it for import, and the import can be saved', a
   assert.match(created.join_code, /^[A-HJ-NP-Z2-9]{6}$/);
   await page.click('#btn-load-sample');
   await save(page);
-  assert.equal(server.lines(created.id).length, 22);
+  assert.equal(server.lines(created.id).length, 21);
+  assert.ok(server.lines(created.id).every(l => !['MR', 'MRS'].includes(l.character)));
   assert.deepEqual(server.scenes(created.id).map(s => s.scene_name), ['ACT I, Scene 1', 'ACT II, SCENE 1']);
 });
 
@@ -1992,6 +1993,128 @@ test('files in other encodings keep their letters', async () => {
     await page.waitForSelector('#editor-screen', { state: 'visible' });
     assert.deepEqual(await page.evaluate(() => scriptLines.map(l => l.text)), ['Don\u2019t go, caf\u00e9.', 'Yes.'], name);
   }
+});
+
+/// What the page makes of a text file: "ANNA: Hello.", or the heading or
+/// direction itself, each with its scene.
+async function parsed(text) {
+  const page = await visit(new Server());
+  await openPlay(page);
+  await importText(page, text);
+  const lines = await page.evaluate(() => scriptLines.map(l => [l.character ? `${l.character}: ${l.text}` : l.text, `${l.act}/${l.scene}`]));
+  return { lines: lines.map(l => l[0]), scenes: [...new Set(lines.map(l => l[1]))] };
+}
+
+test('a name on a line of its own is a cue, whatever stands before it', async () => {
+  const { lines } = await parsed('ACT I\nSCENE 1\n\nFIRST WITCH.\nWhen shall we three meet\nagain?\n\n[Thunder]\n\n' +
+    'SECOND WITCH.\nWhen the battle\u2019s lost \u2013\n\nMRS. BENNET.\nWho is there?\nFIRST WITCH.\nHush');
+  assert.deepEqual(lines, ['ACT I', 'FIRST WITCH: When shall we three meet again? [Thunder]',
+    'SECOND WITCH: When the battle\u2019s lost \u2013', 'MRS. BENNET: Who is there?', 'FIRST WITCH: Hush']);
+});
+
+test('a word in capitals on a line of its own stays in the speech', async () => {
+  const { lines } = await parsed('ANNA. I told him,\nNEVER.\nHe went.\nBEN. So,\nANNA. Yes.\nBEN. Oh.');
+  assert.deepEqual(lines, ['ANNA: I told him, NEVER. He went.', 'BEN: So,', 'ANNA: Yes.', 'BEN: Oh.']);
+});
+
+test('names with a digit, an apostrophe, a hyphen or an accent are characters', async () => {
+  for (const name of ['SOLDIER 1', '1ST WITCH', "O'BRIEN", 'O\u2019BRIEN', 'MARY-ANN', 'JOS\u00c9', '\u00c9LISE', 'LIGNI\u00c8RE']) {
+    const { lines } = await parsed(`ACT I\n\n${name}. Halt!\n\nANNA. Who, me?\n\n${name}. Yes. ANNA. Oh! ${name}. You.`);
+    assert.deepEqual(lines, ['ACT I', `${name}: Halt!`, 'ANNA: Who, me?', `${name}: Yes.`, 'ANNA: Oh!', `${name}: You.`]);
+  }
+});
+
+test('Mr. and Mrs. Bennet are two characters', async () => {
+  const { lines } = await parsed('MRS. BENNET. My dear. Have you heard?\nMR. BENNET. No. MRS. BENNET. It is let!\nMR. BENNET. Who to?');
+  assert.deepEqual(lines, ['MRS. BENNET: My dear. Have you heard?', 'MR. BENNET: No.', 'MRS. BENNET: It is let!', 'MR. BENNET: Who to?']);
+});
+
+test('a shout and a numbered heading are no characters', async () => {
+  const { lines } = await parsed("ANNA. DON'T. Come back,\nDON\u2019T. Please. IT'S. Late.\nPAGE 12. BEN. Why?\nANNA. CAN'T. Say.");
+  assert.deepEqual(lines, ["ANNA: DON'T. Come back, DON\u2019T. Please. IT'S. Late. PAGE 12.", 'BEN: Why?', "ANNA: CAN'T. Say."]);
+});
+
+test('a speech goes on after a direction on its own line', async () => {
+  const { lines } = await parsed('ANNA. Hello\n(She sits.)\nHow are you?\n(The lights go down and\nthe curtain\nfalls.) Well?\n' +
+    '(A bell\nBEN. Fine.\n\nACT II\n(It is\nnight.)\nANNA. Ah.');
+  assert.deepEqual(lines, ['ANNA: Hello', '(She sits.)', 'ANNA: How are you? (The lights go down and the curtain falls.) Well? (A bell',
+    'BEN: Fine.', 'ACT II', '(It is night.)', 'ANNA: Ah.']);
+});
+
+test('a direction that wraps after another one is a direction', async () => {
+  const { lines } = await parsed('ANNA. Hello.\n(She sits.)\n(The lights go down and\nthe curtain falls.) Well?\nBEN. Fine.');
+  assert.deepEqual(lines, ['ANNA: Hello.', '(She sits.)', '(The lights go down and the curtain falls.)', 'ANNA: Well?', 'BEN: Fine.']);
+});
+
+test('headings keep their titles and their scenes', async () => {
+  for (const before of ['Hello.', 'Hello!', 'Hello?', 'Hello\n(He goes.)', 'Hello']) {
+    for (const gap of ['\n', '\n\n', '\r\n']) {
+      const { scenes } = await parsed(['ACT I, SCENE 1: THE HALL', `ANNA. ${before}`, 'SCENE 2: THE KITCHEN', `ANNA. ${before}`,
+        'ACT I, SCENE 3', `ANNA. ${before}`, 'ACT II. The garden', `ANNA. ${before}`].join(gap));
+      assert.deepEqual(scenes, ['ACT I/SCENE 1: THE HALL', 'ACT I/SCENE 2: THE KITCHEN', 'ACT I/SCENE 3', 'ACT II. The garden/'],
+        JSON.stringify([before, gap]));
+    }
+  }
+  // Acts and scenes that were added with a letter.
+  const added = await parsed('ANNA. One.\nACT IB, SCENE 3A\nBEN. Two.\nSCENE 3B\nANNA. Three. We act\nin the\nscene in the garden.');
+  assert.deepEqual(added.scenes, ['ACT I/', 'ACT IB/SCENE 3A', 'ACT IB/SCENE 3B']);
+  // In the middle of a line, as from a document without line ends.
+  const { scenes } = await parsed('ACT I. SCENE 1 ANNA. Hello. SCENE 2 BEN. Good day. (He goes.) ACT II SCENE 1 ANNA. Yes.');
+  assert.deepEqual(scenes, ['ACT I./', 'ACT I./SCENE 1', 'ACT I./SCENE 2', 'ACT II/SCENE 1']);
+});
+
+test('an act printed again at the top of a page does not end the speech', async () => {
+  const { lines, scenes } = await parsed('ACT I\nSCENE 2\nANNA. How do you\nACT I\nlike my\nACT I, SCENE 2\nplay,\nACT I 45\nBen?\n\nBEN. Well.');
+  assert.deepEqual(lines, ['ACT I', 'ANNA: How do you like my play, Ben?', 'BEN: Well.']);
+  assert.deepEqual(scenes, ['ACT I/', 'ACT I/SCENE 2']);
+});
+
+test('a direction between the name and the speech', async () => {
+  const { lines } = await parsed('LIZA. No.\nMORELL (amused). Ah!\nHIGGINS [walking up and\ndown] Yes.\nMORELL [rising]\nI go.\n' +
+    'LIZA. There was\nMORELL (30s) - my friend.\nHIGGINS. So.\nMORELL. Oh.\nALL (except LIZA). Hail!\nALL (together). Hail!');
+  assert.deepEqual(lines, ['LIZA: No.', 'MORELL: (amused). Ah!', 'HIGGINS: [walking up and down] Yes.', 'MORELL: [rising] I go.',
+    'LIZA: There was MORELL (30s) - my friend.', 'HIGGINS: So.', 'MORELL: Oh.', 'ALL: (except LIZA). Hail!', 'ALL: (together). Hail!']);
+});
+
+test('a name with a colon is a cue in a script that has them', async () => {
+  const cue = await parsed("ANNA: Hello.\nO'BRIEN: Good day.\nTIME: 1920.\nBEN (to ANNA): Who?\nANNA: Him.\nBEN:\nOh.\nMAN #2: Me.");
+  assert.deepEqual(cue.lines, ['ANNA: Hello.', "O'BRIEN: Good day. TIME: 1920.", 'BEN: (to ANNA): Who?', 'ANNA: Him.', 'BEN: Oh.', 'MAN #2: Me.']);
+  const word = await parsed('ANNA. I saw a sign.\nWARNING: Danger.\nOPEN: No.\nBEN. Oh.');
+  assert.deepEqual(word.lines, ['ANNA: I saw a sign. WARNING: Danger. OPEN: No.', 'BEN: Oh.']);
+});
+
+test('initials and titles belong to the name', async () => {
+  const { lines } = await parsed('MRS. PEEL, a widow\n\nACT I\n\nJ.B. PRIEST. I met MRS.\nPEEL. She was out.\nMRS. PEEL. I was in!\nSir LUCIUS. Ah.\nANNA & BEN. We too.');
+  assert.deepEqual(lines, ['ACT I', 'J.B. PRIEST: I met MRS. PEEL. She was out.', 'MRS. PEEL: I was in!', 'Sir LUCIUS: Ah.', 'ANNA & BEN: We too.']);
+});
+
+test('no line of a speech is dropped', async () => {
+  const { lines } = await parsed('ANNA. I do not know if\nI\nwant to do it or\nno\n| x\nbut he was\nborn in 1912\nand died\n12 days later.\nBEN. Oh.\nWAR IS OVER. Come home.');
+  assert.deepEqual(lines, ['ANNA: I do not know if I want to do it or no but he was born in 1912 and died 12 days later.', 'BEN: Oh. WAR IS OVER. Come home.']);
+  // Unless it is the top of every page.
+  const pages = await parsed([1, 2, 3].map(i => `ANNA. This goes over\nThe Seagull ${i}\nthe page.\nBEN. Yes ${i}.`).join('\n'));
+  assert.deepEqual(pages.lines, [1, 2, 3].flatMap(i => ['ANNA: This goes over the page.', `BEN: Yes ${i}.`]));
+});
+
+test('acts with their number in words are headings', async () => {
+  const { lines, scenes } = await parsed('ACT ONE\nSCENE ONE\nANNA. Yes.\nSCENE TWO: THE GARDEN\nBEN. No.\nSECOND ACT\nANNA. ACT\nONE of them. Oh.\nACT THE THIRD.\nBEN. So.');
+  assert.deepEqual(scenes, ['ACT ONE/', 'ACT ONE/SCENE ONE', 'ACT ONE/SCENE TWO: THE GARDEN', 'ACT SECOND/', 'ACT THE THIRD./']);
+  assert.ok(lines.includes('ANNA: ACT ONE of them. Oh.'), lines.join('\n'));
+});
+
+test('a heading with a period does not take the speech below it', async () => {
+  const { lines } = await parsed('ACT I.\nANNA. Hi.\nACT II.\nBEN. So.\nANNA. I told him.\nNO.\nBEN. Oh.\nACT III.\nANNA. He.');
+  assert.deepEqual(lines, ['ACT I.', 'ANNA: Hi.', 'ACT II.', 'BEN: So.', 'ANNA: I told him. NO.', 'BEN: Oh.', 'ACT III.', 'ANNA: He.']);
+});
+
+test('names written another way are said to be left out', async () => {
+  const page = await visit(new Server());
+  await openPlay(page);
+  await importText(page, `Nora. ${'Come in, my dear. '.repeat(9)}\nHelmer. ${'Is that my lark? '.repeat(9)}\nANNA. Yes.`);
+  await waitForToast(page, 'of the text was left out');
+  await importText(page, 'ANNA. Yes, and more.\nBEN. No, thank you.');
+  await waitForToast(page, 'Imported 2 lines');
+  assert.doesNotMatch(await page.textContent('#toast'), /left out/);
 });
 
 test('text in capitals does not freeze the page', async () => {

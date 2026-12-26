@@ -147,6 +147,7 @@ class ScriptParser {
     _cuePatterns = null;
     _cuePatternsCharCount = -1;
     _cuePatternsFormat = null;
+    rawText = _turnActHeadings(_simplifyWhitespace(rawText));
     // Strip Project Gutenberg preamble/postamble if present
     rawText = _stripGutenbergWrapper(rawText);
     // PDF text layers commonly indent every content line. Indentation is not
@@ -160,11 +161,12 @@ class ScriptParser {
     rawText = _stripMarkdown(rawText);
 
     // Pre-process: dehyphenate OCR line breaks ("dan-\ngerous" → "dangerous")
-    rawText = _dehyphenate(rawText);
+    rawText = _joinTitles(_dehyphenate(rawText));
 
     // Auto-detect the script format
     _format = _detectFormat(rawText);
 
+    _beforeShout.clear();
     // First pass: detect character names from the text
     _detectCharacters(rawText);
 
@@ -651,6 +653,51 @@ class ScriptParser {
     'PROF',
   };
 
+  /// What one character name is written with, for a RegExp character class:
+  /// capitals of any alphabet, digits ("SOLDIER 1", "MAN #2"), hyphens, and
+  /// straight or curly apostrophes. Every pattern that looks for a name in
+  /// capitals uses it; a name that one of them does not know ends up inside
+  /// the speech before it. Needs `unicode: true`.
+  static const _nameChars = r"\p{Lu}\p{M}0-9#. '’‘\-";
+
+  /// The start of a name in capitals: "ANNA", "1ST WITCH", "Sir LUCIUS".
+  static const _nameStart =
+      r'(?:\d+(?:ST|ND|RD|TH) |(?:Mrs?|Ms|Miss|Sir|Lady|Lord|Dr)\.? (?=\p{Lu}{3}))?'
+      r'\p{Lu}';
+
+  /// A direction between the name and the speech, with the text it belongs to:
+  /// "MORELL (amused). Ah", "HIGGINS [turning] Yes". A dash after it makes it
+  /// the entry of a cast list: "ANNA (30s) - a nurse". "[185]" is a footnote.
+  static const _cueDirection = r'(?:\([^)]*\)|\[(?!\d+\])[^\]]*\])';
+  static const _afterCueDirection = r'[.:]?\s+(?![-–—])';
+
+  /// In front of a line's text, once the name is known to be a character. The
+  /// speech can stand on the next line, "HIGGINS [rising]", or go on after a
+  /// dash, "LIZA [quietly]—but I owe you".
+  static const _afterKnownCueDirection =
+      '(?:$_afterCueDirection|[.:]\$|(?<=\\])(?:\$|(?=[-–—])))';
+
+  /// In title case a sentence can start like a cue, "Regina (my daughter)
+  /// said", so there a period is needed: "Mrs. Alving (rising)." or, inside,
+  /// "Mrs. Alving (with a smile.)".
+  static const _afterTitleCaseDirection =
+      r'(?:[.:](?:\s+|$)|(?<=[.:!?]\))(?:\s+|$))';
+
+  /// "Oswald", "Mrs. Alving", "Lady Bracknell", "First Gentleman", "Jean-Paul",
+  /// "O'Brien", "Soldier 1": up to three words, and a title.
+  static const _titleCaseWord =
+      r"\p{Lu}(?:['’]\p{Lu})?[\p{Ll}\p{M}]+(?:['’-]\p{L}[\p{Ll}\p{M}]*)*";
+  static const _titleCaseName =
+      '(?:(?:Mrs?|Ms|Dr|Rev|Prof|St)\\.? )?'
+      '$_titleCaseWord(?: $_titleCaseWord){0,2}(?: \\d+)? ?';
+
+  static RegExp _nameRe(String pattern) =>
+      RegExp(pattern, multiLine: true, unicode: true);
+
+  /// Headings and page furniture that a numbered name must not be taken for:
+  /// "ACT 1", "SCENE 2", "FTLN 0042".
+  static const _notNumberedHeading = r'(?!(?:ACT|SCENE|FTLN)\b.*\d)';
+
   /// Detect character names from the raw text.
   /// Pattern varies by detected [_format].
   void _detectCharacters(String rawText) {
@@ -670,31 +717,38 @@ class ScriptParser {
   /// Standard format: "ALL CAPS NAME. dialogue" on one line.
   void _detectCharactersStandard(String rawText) {
     // "NAME. dialogue" format
-    final pattern = RegExp(
-      r'^([A-Z][A-Z. ,]+(?:, *[A-Z][A-Z. ]+)*)\. ',
-      multiLine: true,
-    );
+    final pattern = _nameRe('^($_nameStart[$_nameChars,&]+)\\. ');
     for (final match in pattern.allMatches(rawText)) {
       _addCharacterCandidate(match.group(1)!);
     }
 
+    _detectCuesWithDirection(rawText);
+
     // "NAME: dialogue" and "NAME (aside): dialogue" formats. Licensed
     // Stage Partners PDFs use this convention throughout.
-    final colonInlinePattern = RegExp(
-      r'^([A-Z][A-Z0-9. ,&/-]+?)(?:\s*\([^)]*\))?\s*:\s+\S',
-      multiLine: true,
+    final colonInlinePattern = _nameRe(
+      '^($_nameStart[$_nameChars,&/]+?)(?:\\s*\\([^)]*\\))?\\s*:\\s+\\S',
     );
     for (final match in colonInlinePattern.allMatches(rawText)) {
       _addCharacterCandidate(match.group(1)!.trim());
     }
 
     // "NAME:" or "NAME (aside):" alone on a line.
-    final colonPattern = RegExp(
-      r'^([A-Z][A-Z0-9. ,&/-]+?)(?:\s*\([^)]*\))?\s*:\s*$',
-      multiLine: true,
+    final colonPattern = _nameRe(
+      '^($_nameStart[$_nameChars,&/]+?)(?:\\s*\\([^)]*\\))?\\s*:\\s*\$',
     );
     for (final match in colonPattern.allMatches(rawText)) {
       _addCharacterCandidate(match.group(1)!.trim());
+    }
+  }
+
+  /// "NAME (amused). dialogue", "NAME [turning] dialogue"
+  void _detectCuesWithDirection(String rawText) {
+    final pattern = _nameRe(
+      '^($_nameStart[$_nameChars,&]+?)\\s*$_cueDirection$_afterCueDirection\\S',
+    );
+    for (final match in pattern.allMatches(rawText)) {
+      _addCharacterCandidate(match.group(1)!);
     }
   }
 
@@ -703,27 +757,40 @@ class ScriptParser {
     // Character name on own line with trailing period: "MACBETH." — commas
     // allowed so shared cues like "MACBETH, LENNOX." are detected (and then
     // split into individuals by _detectMultiCharacterNames).
-    final ownLineWithPeriod = RegExp(
-      r'^([A-Z][A-Z. ,]+)\.\s*$',
-      multiLine: true,
+    final ownLineWithPeriod = _nameRe(
+      '^($_nameStart[$_nameChars,&]+)\\.\\s*\$',
     );
     for (final match in ownLineWithPeriod.allMatches(rawText)) {
       _addCharacterCandidate(match.group(1)!);
     }
 
-    // Character name on own line WITHOUT period: "MACBETH"
-    // (common in PDFKit-extracted text). Must be ALL CAPS, 2-30 chars,
-    // followed by a line that looks like dialogue (a sentence or quotation,
-    // not another all-caps directive/header).
-    final ownLineNoPeriod = RegExp(r'^([A-Z][A-Z ]{1,29})$');
-    final dialogueStart = RegExp(r'''^(?:[a-z]|[A-Z][a-z]|I\b|["'“‘’])''');
+    // Character name on own line WITHOUT period: "MACBETH", "MRS. BENNET",
+    // "SOLDIER 1" (common in PDFKit-extracted text). Must be ALL CAPS, 2-30
+    // chars, followed by a line that looks like dialogue (a sentence or
+    // quotation, not another all-caps directive/header).
+    // A direction may stand behind the name: "ORGON (to Cleante)".
+    final ownLineNoPeriod = _nameRe(
+      '^($_nameStart[$_nameChars,&]{1,49})(?:\\([^)]*\\)\\.?)?\$',
+    );
+    final dialogueStart = RegExp(
+      r'''^(?:\p{Ll}|\p{Lu}\p{Ll}|I\b|["'“‘’])''',
+      unicode: true,
+    );
     final sourceLines = rawText.split('\n');
+    final pageHeaders = _pageHeaders(sourceLines);
+    final sharedCues = <String>[];
+    // Names with a shout below them, and names with a sentence below them.
+    final aboveShout = <(int, String)>[];
+    final aboveSentence = <String>{};
     for (var i = 0; i + 1 < sourceLines.length; i++) {
       final match = ownLineNoPeriod.firstMatch(sourceLines[i].trim());
       if (match == null) continue;
-      final name = match.group(1)!;
+      final name = match.group(1)!.trim();
       // Skip common stage directions and headers.
       if (_isStageDirectionOrHeader(name)) continue;
+      final isShared = name.contains(',');
+      if (name.endsWith('.') || (name.length > 30 && !isShared)) continue;
+      if (_contractionRe.hasMatch(name) || pageHeaders.contains(name)) continue;
 
       // The bare all-caps shape is ambiguous (directives and shouted text
       // have it too). Only accept it when the next nonempty line looks like
@@ -747,18 +814,133 @@ class ScriptParser {
         next = sourceLines[nextIndex].trimLeft();
       }
       final isShout = _isAllCapsLine(next);
+      if (isShout) {
+        // "THE SEAGULL", "A PLAY", "ACT I": a title above the first heading.
+        final after = sourceLines
+            .skip(nextIndex + 1)
+            .firstWhere((line) => line.trim().isNotEmpty, orElse: () => '')
+            .trim();
+        if ([
+          next,
+          after,
+        ].any((l) => _actHeaderRe.hasMatch(l) || _sceneHeaderRe.hasMatch(l))) {
+          continue;
+        }
+      }
       if (!dialogueStart.hasMatch(next) && !isShout) continue;
+      if (isShared) {
+        if (!isShout) sharedCues.add(name);
+      } else if (isShout) {
+        aboveShout.add((i, name));
+      } else {
+        aboveSentence.add(name);
+        _addCharacterCandidate(name);
+      }
+    }
+
+    // "NO!" under "MACBETH" is a shout. "OH WHAT A DAY" under "OH WHAT A
+    // MORNING" is the second line of a song: the first stands right under a
+    // name, or nowhere else and without a period in the line below.
+    final sung = <int>{};
+    for (final (i, name) in aboveShout) {
+      final above = i == 0 ? '' : sourceLines[i - 1].trim();
+      final aboveName = ownLineNoPeriod.firstMatch(above)?.group(1)?.trim();
+      if (!aboveSentence.contains(name) &&
+          (sung.contains(i - 1) || aboveSentence.contains(aboveName))) {
+        sung.add(i);
+        continue;
+      }
+      final isOnce =
+          aboveShout.where((other) => other.$2 == name).length == 1 &&
+          !aboveSentence.contains(name);
+      final below = sourceLines
+          .skip(i + 1)
+          .firstWhere((line) => line.trim().isNotEmpty);
+      if (isOnce && !RegExp(r'[.!?…]\W*$').hasMatch(below)) {
+        sung.add(i);
+        continue;
+      }
       _addCharacterCandidate(name);
     }
 
     // Dialogue on same line: "MACBETH. Speak if you can."
-    final sameLine = RegExp(
-      r'^([A-Z][A-Z. ,]+(?:, *[A-Z][A-Z. ]+)*)\. \S',
-      multiLine: true,
-    );
+    final sameLine = _nameRe('^($_nameStart[$_nameChars,&]+)\\. \\S');
     for (final match in sameLine.allMatches(rawText)) {
       _addCharacterCandidate(match.group(1)!);
     }
+
+    _detectCuesWithDirection(rawText);
+
+    // "MACBETH, LENNOX" without a period looks like the list of people above
+    // a scene, so it is a cue only when each of them has lines of their own.
+    for (final name in sharedCues) {
+      if (name.split(',').every((p) => knownCharacters.contains(p.trim()))) {
+        _addCharacterCandidate(name);
+      }
+    }
+  }
+
+  /// A verb in a shouted line ("I WON'T GO", "THAT'S IT"). Names have an
+  /// apostrophe too, but not these.
+  static final _contractionRe = RegExp(
+    r"N['’]T\b|['’](?:LL|RE|VE|D|M)\b"
+    r"|\b(?:IT|THAT|WHAT|WHO|WHERE|THERE|HERE|HE|SHE|HOW|LET)['’]S\b",
+  );
+
+  /// The lines of [sourceLines] that end in a number but are no numbered role
+  /// ("SOLDIER 1"): "PART 2", or a page header, "HAMLET 47". A header has
+  /// another number on every page, so no such line repeats, and the numbers
+  /// do not start with the first pages or the name is that of a character.
+  /// The title of the play is one too where it nearly always stands next to a
+  /// page number or above the heading of an act. MACBETH heads the pages of his play
+  /// and has cues as well: those stand anywhere.
+  static Set<String> _pageHeaders(List<String> sourceLines) {
+    final numbered = _nameRe(r'^(\p{Lu}.*?) (\d{1,4})$');
+    final part = RegExp(
+      r'^(?:PART|CHAPTER|PAGE|BOOK|VOLUME|SECTION|EPISODE|SONG|NUMBER|CUE|FTLN)'
+      r'\b',
+    );
+    final count = <String, int>{};
+    // The number of every line as it is written: "FTLN 0001" has zeros.
+    final numbersOf = <String, Map<String, int>>{};
+    for (final line in sourceLines) {
+      final text = line.trim();
+      count[text] = (count[text] ?? 0) + 1;
+      final match = numbered.firstMatch(text);
+      if (match == null) continue;
+      (numbersOf[match.group(1)!] ??= {})[text] = int.parse(match.group(2)!);
+    }
+    final headers = <String>{};
+    numbersOf.forEach((name, numbers) {
+      final isRole =
+          !part.hasMatch(name) &&
+          (numbers.keys.any((line) => count[line]! > 1) ||
+              (!count.containsKey(name) &&
+                  numbers.length < 10 &&
+                  numbers.values.any((number) => number <= 2)));
+      if (!isRole) headers.addAll(numbers.keys);
+    });
+
+    final lines = [
+      for (final line in sourceLines)
+        if (line.trim().isNotEmpty) line.trim(),
+    ];
+    final pageNumber = RegExp(r'^\d{1,4}$');
+    final heading = RegExp(r'^(?:ACT|SCENE)\b');
+    final atPageMark = <String, int>{};
+    for (var i = 0; i < lines.length; i++) {
+      // Below a heading it is a cue: NARRATOR opens every scene.
+      final below = i + 1 < lines.length ? lines[i + 1] : '';
+      if (i > 0 && pageNumber.hasMatch(lines[i - 1]) ||
+          pageNumber.hasMatch(below) ||
+          heading.hasMatch(below)) {
+        atPageMark[lines[i]] = (atPageMark[lines[i]] ?? 0) + 1;
+      }
+    }
+    atPageMark.forEach((line, times) {
+      if (count[line]! >= 4 && times * 5 > count[line]! * 4) headers.add(line);
+    });
+    return headers;
   }
 
   /// ALL-CAPS words that begin a front-matter/running header, never a
@@ -822,10 +1004,10 @@ class ScriptParser {
   /// to filter noise; for small inputs, 1 occurrence is enough since
   /// format detection already confirmed title-case style.
   void _detectCharactersTitleCase(String rawText) {
-    final pattern = RegExp(r'^\s*([A-Z][a-z]+)\.\s', multiLine: true);
+    final pattern = _nameRe('^\\s*($_titleCaseName)$_cueDirection?\\.\\s');
     final counts = <String, int>{};
     for (final match in pattern.allMatches(rawText)) {
-      final name = match.group(1)!.toUpperCase();
+      final name = match.group(1)!.trim().toUpperCase();
       counts[name] = (counts[name] ?? 0) + 1;
     }
     // For small inputs (< 10 total matches), accept names with 1 occurrence
@@ -836,6 +1018,7 @@ class ScriptParser {
       if (entry.value >= minOccurrences) {
         final name = entry.key;
         if (name.length < 2 || name.length > 50) continue;
+        if (_titlePrefixes.contains(name) || _isEnterExitLine(name)) continue;
         if (RegExp(
           r'^(ACT|SCENE|SETTING|NOTE|PRODUCTION|ACTUS|SCENA|SCOENA)\b',
         ).hasMatch(name))
@@ -853,31 +1036,82 @@ class ScriptParser {
       return;
     }
     if (_titlePrefixes.contains(name)) return;
+    // The start of a list, cut at a title: "DORINE, MR" of "DORINE, MR. LOYAL".
+    if (name.contains(',') &&
+        _titlePrefixes.contains(name.split(',').last.trim())) {
+      return;
+    }
     // Reject front-matter / running headers that the colon-cue and name-cue
     // detectors would otherwise mistake for characters ("COPYRIGHT NOTICE:",
     // "STAGE DIRECTIONS:", "CAST:", "SCENES", ...). The first word is enough:
     // every such header starts with a clearly-non-character word.
     final firstWord = name.split(RegExp(r'\s+')).first;
     if (_nonCharacterHeaderWords.contains(firstWord)) return;
+    // "TRANSCRIBER’S NOTE:", "DIRECTOR'S NOTES:"
+    if (RegExp(r"['’]S? NOTES?$").hasMatch(name)) return;
+
+    // The end of a quoted letter ("HAMLET.’") and a stamp ("MAR 2 3 201").
+    if (RegExp(r"['’‘\-]$").hasMatch(name)) return;
+    if (name
+        .split(RegExp(r'[,/&]| AND '))
+        .any((part) => RegExp(r'\d+').allMatches(part).length > 1)) {
+      return;
+    }
+    // A sentence: "WAR IS OVER"
+    if (RegExp(r'\s(?:IS|ARE|WAS|WERE|HAS|HAVE|NOT)\b').hasMatch(name)) return;
+    // A publisher: "METHUEN & CO."
+    if (RegExp(r'& (?:CO|SONS?)\b').hasMatch(name)) return;
 
     // Reject fragments: very short ALL-CAPS strings that aren't real names
     // (e.g. "EA", "INE" from broken markdown parsing)
-    final letters = name.replaceAll(RegExp(r'[^A-Za-z]'), '');
-    if (letters.length < 2) return;
+    final letters = _nameRe(r'\p{L}').allMatches(name).length;
+    if (letters < 2) return;
 
     // Reject names that contain ". " followed by more text (e.g. "JANE. MI",
     // "ELIZABETH. E") — these are broken character cue + dialogue fragments
-    if (RegExp(r'\.\s+[A-Z]').hasMatch(name) &&
-        !name.startsWith('MR') &&
-        !name.startsWith('MRS') &&
-        !name.startsWith('DR') &&
-        !name.startsWith('ST.') &&
-        !name.startsWith('SIR')) {
+    if (_nameRe(r'\.\s+[\p{Lu}0-9]').hasMatch(name) &&
+        !name.startsWith(
+          _nameRe(
+            r'MR|DR|SIR|(?:MS|ST|REV|PROF|CAPT|COL|LT|SGT|GEN|FR)\.|Mrs?\.|Dr\.'
+            // Initials: "J.B. PRIEST"
+            r'|(?:\p{Lu}\.\s?){1,3}\p{Lu}{3}',
+          ),
+        )) {
+      // The speaker is still what stands before the first period: a speech
+      // can open with a shout ("ANNA. DON'T. Come back."). With a comma it
+      // is the rest of a list ("BASILDON, MRS. MARCHMONT, …").
+      final speaker = name.substring(0, name.indexOf('.'));
+      // "MKS. BENNET" is a misread title: the merge of similar names below
+      // finds the character, "MKS" alone would be a new one.
+      if (_misreadTitleRe.hasMatch(speaker)) {
+        knownCharacters.add(name);
+      } else if (!speaker.contains(',') &&
+          (!speaker.contains(' ') || !_beforeShout.add(speaker))) {
+        // "FATHER ILL. COME AT ONCE." is a telegram: two words count as a
+        // name when they stand there twice.
+        _addCharacterCandidate(speaker);
+      }
       return;
     }
 
     knownCharacters.add(name);
   }
+
+  final _beforeShout = <String>{};
+
+  /// "FIRST ACT" alone on its line is the heading "ACT FIRST".
+  static String _turnActHeadings(String text) => text.replaceAllMapped(
+    RegExp(
+      r'^ ?(?:THE )?(FIRST|SECOND|THIRD|FOURTH|FIFTH) ACT\.?$'
+      r'|^ ?(?:The )?(First|Second|Third|Fourth|Fifth) Act$',
+      multiLine: true,
+    ),
+    (m) => 'ACT ${(m.group(1) ?? m.group(2))!.toUpperCase()}',
+  );
+
+  static final _misreadTitleRe = RegExp(
+    r'^(?:M[^AEIOUY ]{1,2}|[^AEIOUY ]R[S5])$',
+  );
 
   /// Strip markdown bold/italic markers so character names parse correctly.
   /// "**MRS. BENNET.** Hello" → "MRS. BENNET. Hello"
@@ -886,6 +1120,11 @@ class ScriptParser {
   static String _stripMarkdown(String text) {
     // Bold/bold-italic: ***text*** or **text**
     text = text.replaceAll(RegExp(r'\*{2,3}'), '');
+    // An italic name: "_Ari._ All hail, great master!"
+    text = text.replaceAllMapped(
+      _nameRe(r'^_(\p{Lu}[^_\n]{0,40}\.)_(?= )'),
+      (m) => m.group(1)!,
+    );
     // Markdown heading markers (only if followed by a letter — avoids
     // stripping Gutenberg *** markers which are already removed)
     text = text.replaceAll(RegExp(r'^#{1,6}\s+(?=[A-Z])', multiLine: true), '');
@@ -934,7 +1173,7 @@ class ScriptParser {
     final previous = before.substring(before.lastIndexOf('\n') + 1).trim();
     // A separate speaker cue owns the following line, even at the ending.
     if (previous.endsWith(':') ||
-        RegExp(r'^[A-Z][A-Z .\-]+$').hasMatch(previous)) {
+        _nameRe('^$_nameStart[$_nameChars]+\$').hasMatch(previous)) {
       return text;
     }
     final after = text.substring(ending.end);
@@ -962,7 +1201,7 @@ class ScriptParser {
   /// Detects a repeated first act/scene header or a cast section before ACT I.
   static String _stripPreamble(String text) {
     final actOnePattern = RegExp(
-      r'^[ \t]*(?:ACT\s+(?:THE\s+)?(?:I(?:\b|$)|1\b|FIRST)\.?|Actus\s+Primus)',
+      r'^[ \t]*(?:ACT\s+(?:THE\s+)?(?:I(?:\b|$)|1\b|FIRST|ONE[ \t]*$)\.?|Actus\s+Primus)',
       multiLine: true,
       caseSensitive: false,
     );
@@ -988,13 +1227,37 @@ class ScriptParser {
       final firstHeader = headerLine(matches.first);
       RegExpMatch? actualStart;
       for (final match in matches.skip(1)) {
-        if (headerLine(match) == firstHeader) {
+        final header = headerLine(match);
+        // A list that says "ACT I. Morning-room" can stand above "FIRST ACT".
+        if (header == firstHeader ||
+            (RegExp(r'^act (?:the )?(?:first|one|i|1)$').hasMatch(header) &&
+                _anyActRe.hasMatch(
+                  text.substring(matches.first.end, match.start),
+                ))) {
           actualStart = match;
           break;
         }
       }
+      // The first play of several in one file is no contents list either.
+      if (actualStart != null &&
+          _isPlay(text.substring(matches.first.end, actualStart.start))) {
+        actualStart = null;
+      }
       if (actualStart != null) {
-        text = text.substring(actualStart.start);
+        // A heading on every page is no contents list: the play is under it.
+        final copies = matches.where((m) => headerLine(m) == firstHeader);
+        final between = text.substring(matches.first.end, actualStart.start);
+        final isPageHeader =
+            !_anyActRe.hasMatch(between) &&
+            (copies.length > 2 ||
+                _hasRepeatedCue(between) ||
+                (!_castListRe.hasMatch(between) &&
+                    !_prologueRe.hasMatch(between) &&
+                    _cuesIn(between).isNotEmpty));
+        text = isPageHeader
+            ? text.substring(matches.first.start)
+            : _prologueOf(text.substring(0, actualStart.start)) +
+                  text.substring(actualStart.start);
       }
     } else if (matches.length == 1) {
       final dramatisMatch = RegExp(
@@ -1002,10 +1265,72 @@ class ScriptParser {
         caseSensitive: false,
       ).firstMatch(text);
       if (dramatisMatch != null && dramatisMatch.start < matches[0].start) {
-        text = text.substring(matches[0].start);
+        text =
+            _prologueOf(text.substring(0, matches[0].start)) +
+            text.substring(matches[0].start);
       }
     }
     return text;
+  }
+
+  static final _anyActRe = RegExp(
+    r'^[ \t]*(?:ACT\s|Actus\s)',
+    multiLine: true,
+    caseSensitive: false,
+  );
+  static final _prologueRe = RegExp(
+    r'^[ \t]*(?:THE[ \t]+)?PROLOGUE\.?[ \t]*$',
+    multiLine: true,
+    caseSensitive: false,
+  );
+  static final _castListRe = RegExp(
+    r'^[ \t]*(?:Dramatis\s+Person|Cast\s+of\s+Characters'
+    r'|(?:The\s+)?Characters\b|Persons\s+of\s+the\s+Play)',
+    multiLine: true,
+    caseSensitive: false,
+  );
+
+  /// Names with their speech, on the same line or on the one below.
+  static List<String> _cuesIn(String text) => [
+    for (final m in _nameRe(
+      '^[ \\t]*($_nameStart[$_nameChars]*?)$_cueDirection?'
+      '(?:[.:][ \\t]+(?=\\S)|[.:]?[ \\t]*\\n(?=[ \\t]*\\S))',
+    ).allMatches(text))
+      if (!_prologueRe.hasMatch(m.group(1)!)) m.group(1)!,
+  ];
+
+  static bool _isPlay(String text) {
+    final cues = [
+      for (final cue in _cuesIn(text))
+        if (!RegExp(r'^(?:ACT|SCENE)\b').hasMatch(cue)) cue,
+    ];
+    return cues.length >= 20 && cues.toSet().length * 2 <= cues.length;
+  }
+
+  static bool _hasRepeatedCue(String text) {
+    final cues = _cuesIn(text);
+    return cues.toSet().length < cues.length;
+  }
+
+  /// The prologues in the pages before the first act that somebody speaks: a
+  /// name stands at the speech. The cast list can stand on either side of it.
+  static String _prologueOf(String frontMatter) {
+    final lastAct = _anyActRe.allMatches(frontMatter).lastOrNull;
+    final pages = frontMatter.substring(lastAct?.end ?? 0);
+    final headings = _prologueRe.allMatches(pages).toList();
+    final spoken = StringBuffer();
+    for (var i = 0; i < headings.length; i++) {
+      var prologue = pages.substring(
+        headings[i].start,
+        i + 1 < headings.length ? headings[i + 1].start : null,
+      );
+      final castList = _castListRe.firstMatch(prologue);
+      if (castList != null) prologue = prologue.substring(0, castList.start);
+      if (_cuesIn(prologue).isNotEmpty) {
+        spoken.write('${prologue.trimRight()}\n\n');
+      }
+    }
+    return spoken.toString();
   }
 
   /// Auto-detect the script formatting convention.
@@ -1013,24 +1338,21 @@ class ScriptParser {
     // Count lines matching each pattern
     // "NAME. dialogue" or "NAME: dialogue" or "NAME:"
     final standardCount =
-        RegExp(
-          r'^[A-Z][A-Z. ,]+[.:] \S',
-          multiLine: true,
+        _nameRe(
+          '^$_notNumberedHeading$_nameStart[$_nameChars,&]+[.:] \\S',
         ).allMatches(rawText).length +
-        RegExp(
-          r'^[A-Z][A-Z ]+:\s*$',
-          multiLine: true,
+        _nameRe(
+          '^$_notNumberedHeading$_nameStart[$_nameChars]+:\\s*\$',
         ).allMatches(rawText).length;
 
-    final ownLineCount = RegExp(
-      r'^[A-Z][A-Z. ]+\.?\s*$',
-      multiLine: true,
+    final ownLineCount = _nameRe(
+      '^$_notNumberedHeading$_nameStart[$_nameChars&]+'
+      '(?:\\([^)]*\\))?\\.?\\s*\$',
     ).allMatches(rawText).length;
 
     // Title case: optionally indented capitalized word + period + space + text
-    final titleCaseCount = RegExp(
-      r'^\s*[A-Z][a-z]+\. \S',
-      multiLine: true,
+    final titleCaseCount = _nameRe(
+      '^\\s*$_titleCaseName$_cueDirection?\\. \\S',
     ).allMatches(rawText).length;
 
     // Standard format takes priority when it has clear matches
@@ -1068,6 +1390,22 @@ class ScriptParser {
         .replaceAll(_stagePartnersCopyrightRe, '')
         .replaceAll(_stagePartnersLicenseRe, '');
   }
+
+  /// A tab after the name ("ANNA.\tHello"), as word processors write it, or a
+  /// space that does not break is a space like any other. Runs of spaces and
+  /// blank lines say nothing, and some patterns take very long on them.
+  static String _simplifyWhitespace(String text) => text
+      .replaceAll('\r\n', '\n')
+      .replaceAll(RegExp(r'[\r\f\v\u0085\u2028\u2029]'), '\n')
+      .replaceAll(RegExp(r'[^\S\n]+'), ' ')
+      .replaceAll(RegExp(r'(?:\n ?){12,}'), '\n' * 12);
+
+  /// Put a title back in front of its name: "I met Mrs." / "Alving. She left"
+  /// would read as a cue of somebody called ALVING.
+  static String _joinTitles(String text) => text.replaceAllMapped(
+    RegExp(r'\b(Mrs?|MRS?|Ms|MS|Dr|DR)\.[ \t]*\n(?=\p{Lu})', unicode: true),
+    (m) => '${m.group(1)}. ',
+  );
 
   /// Dehyphenate OCR line breaks: "dan-\ngerous" → "dangerous".
   /// PDF OCR often splits words at line breaks with hyphens.
@@ -1118,10 +1456,20 @@ class ScriptParser {
       }
 
       // 2. OCR garbage: no vowels in a 4+ letter name
-      final letters = name.replaceAll(RegExp(r'[^A-Za-z]'), '');
-      final vowels = letters.replaceAll(RegExp(r'[^AEIOUaeiou]'), '');
-      if (letters.length >= 4 && vowels.isEmpty) {
+      // An accented letter ("BJÖRN") may be the vowel.
+      final letters = name.replaceAll(_nameRe(r'\P{L}'), '');
+      if (RegExp(r'^[B-DF-HJ-NP-TV-Zb-df-hj-np-tv-z]{4,}$').hasMatch(letters)) {
         garbageCandidates.add(name);
+      }
+    }
+
+    // One name typed with a straight and with a curly apostrophe, or as "Miss
+    // HILL" and "MISS HILL", is one person, however often each spelling occurs.
+    for (final name in knownCharacters) {
+      final straight = name.replaceAll(RegExp('[’‘]'), "'").toUpperCase();
+      if (straight != name && knownCharacters.contains(straight)) {
+        toAlias[name] = straight;
+        toRemove.add(name);
       }
     }
 
@@ -1130,6 +1478,7 @@ class ScriptParser {
     // taking the first in set-iteration order sent "MRS, BENNET" (distance 1
     // from MRS. BENNET) to MR. BENNET (distance 2), swapping the speakers.
     final nameList = knownCharacters.toList();
+    final notLetter = _nameRe(r'\P{L}');
     for (final name in nameList) {
       if (toRemove.contains(name)) continue;
       final nameCount = counts[name] ?? 0;
@@ -1142,6 +1491,7 @@ class ScriptParser {
       // a scanned import). The rare-only / first-letter / merge-into-more-
       // common guards all still apply.
       final maxDist = name.length <= 5 ? 1 : (name.length >= 8 ? 3 : 2);
+      bool? isRealName;
       String? best;
       var bestDist = maxDist + 1;
       var bestCount = -1;
@@ -1154,12 +1504,21 @@ class ScriptParser {
         // MR. BENNET and MRS. BENNET are edit-distance 1 but are two PEOPLE —
         // never fuzzy-merge names that differ only in their title.
         if (_isConflictingTitleVariant(name, candidate)) continue;
+        // "SOLDIER 1" and "SOLDIER 2" are two roles, not a misread digit.
+        if (_differOnlyInNumber(name, candidate)) continue;
+        if (_differInRoleWords(name, candidate)) continue;
         // OCR rarely corrupts the leading capital; requiring it blocks
         // real-but-rare characters from vanishing into lookalikes (ANNE→JANE).
         if (name[0] != candidate[0]) continue;
 
         final dist = _editDistance(name, candidate);
         if (dist == 0 || dist > maxDist) continue;
+        if (isRealName ??= _occursOutsideCues(name, rawText)) {
+          // Unless it is the same name with an "H" read as "II".
+          String letters(String s) =>
+              s.replaceAll(notLetter, '').replaceAll('II', 'H');
+          if (letters(name) != letters(candidate)) continue;
+        }
         if (dist < bestDist ||
             (dist == bestDist && candidateCount > bestCount)) {
           best = candidate;
@@ -1182,10 +1541,13 @@ class ScriptParser {
     // 4. Title variant: "MR. DARCY" when "DARCY" exists and is more common.
     // Only merge rare titled variants (≤ 3 occurrences) — a character like
     // LADY MACBETH (60 lines) is distinct from MACBETH, not a title variant.
+    // So is LADY MONTAGUE with her 2: under a woman's title the bare surname
+    // is nearly always her husband or father, however little she says.
     for (final name in nameList) {
       if (toRemove.contains(name)) continue;
       final nameCount = counts[name] ?? 0;
       if (nameCount > 3) continue; // Not a rare variant — keep as distinct
+      if (RegExp(r'^(?:LADY|MRS|MISS|MS)\b').hasMatch(name)) continue;
       final withoutTitle = _stripTitle(name);
       if (withoutTitle != null && knownCharacters.contains(withoutTitle)) {
         final baseCount = counts[withoutTitle] ?? 0;
@@ -1221,7 +1583,12 @@ class ScriptParser {
       for (var j = i + 1; j < byLength.length; j++) {
         final shorter = byLength[j];
         if (characterAliases.containsKey(shorter)) continue;
-        if (longer.startsWith(shorter) && shorter.length >= 2) {
+        // An abbreviation stops inside a word. "LADY" next to "LADY BRACKNELL"
+        // and "MR" next to "MRS" are no abbreviations.
+        if (longer.startsWith(shorter) &&
+            shorter.length >= 2 &&
+            longer[shorter.length] != ' ' &&
+            !_titlePrefixes.contains(shorter)) {
           characterAliases[shorter] = longer;
         }
       }
@@ -1313,7 +1680,8 @@ class ScriptParser {
     // compositional cues — splitting those manufactured phantom characters
     // across the Cyrano corpus.
     if (name != name.toUpperCase()) return null;
-    if (name.contains(' ')) return null;
+    // "HORSE-COURSER" and "O'CONNELL" are written like this on purpose.
+    if (name.contains(RegExp(r"[ '’‘\-]"))) return null;
     final s = name.replaceAll(RegExp(r'[^A-Z]'), '');
     if (s.length < 10) return null;
 
@@ -1395,7 +1763,7 @@ class ScriptParser {
   /// Check if a string looks like a character name (ALL CAPS, 2+ chars).
   static bool _looksLikeCharacterName(String s) {
     if (s.length < 2) return false;
-    return RegExp(r'^[A-Z][A-Z. ]+$').hasMatch(s);
+    return _nameRe('^$_nameStart[$_nameChars]+\$').hasMatch(s);
   }
 
   /// True when [a] and [b] are the same surname under two DIFFERENT titles
@@ -1406,6 +1774,55 @@ class ScriptParser {
     final baseB = _stripTitle(b);
     if (baseA == null || baseB == null) return false;
     return baseA == baseB && a != b;
+  }
+
+  /// True for "SOLDIER 1" and "SOLDIER 2" or plain "SOLDIER", "1ST WITCH" and
+  /// "2ND WITCH".
+  static bool _differOnlyInNumber(String a, String b) {
+    final number = RegExp(r'\s*#?\b\d+(?:ST|ND|RD|TH)?\b\s*');
+    return a != b && a.replaceAll(number, '') == b.replaceAll(number, '');
+  }
+
+  /// Whether [name] also stands in the cast list, a direction or a speech, as
+  /// "MARIO" or "Mario". A misread cue is wrong in one place only.
+  static bool _occursOutsideCues(String name, String rawText) {
+    final titleCase = name.replaceAllMapped(
+      _nameRe(r'(\p{L})(\p{L}*)'),
+      (m) => '${m.group(1)}${m.group(2)!.toLowerCase()}',
+    );
+    final letter = _nameRe(r'\p{L}');
+    return _nameRe(
+      '(?<![\\p{L}\\p{M}])(?:${RegExp.escape(name)}|${RegExp.escape(titleCase)})'
+      '(?![\\p{L}\\p{M}])',
+    ).allMatches(rawText).any((m) {
+      final lineStart = rawText.lastIndexOf('\n', m.start) + 1;
+      return letter.hasMatch(rawText.substring(lineStart, m.start)) ||
+          !RegExp(r'^\s*(?:[.:(\[]|\n|$)').hasMatch(rawText.substring(m.end));
+    });
+  }
+
+  /// Words that name a role and can differ from another in a letter or two.
+  static const _roleWords = {
+    ..._maleRoles,
+    ..._femaleRoles,
+    'FIRST', 'SECOND', 'THIRD', 'FOURTH', 'FIFTH', 'SIXTH', 'SEVENTH', //
+    'WATCH', 'WITCH', 'LORD', 'LADIES', 'LORDS', 'MEN', 'WOMEN', 'BOYS',
+    'GUARD', 'GUEST', 'GHOST', 'HOST', 'HOSTESS', 'MAN\'S', 'WOMAN\'S',
+  };
+
+  /// True for "SECOND MAN" and "SECOND WOMAN": every word in which they differ
+  /// is a role of its own, so neither is a misreading of the other.
+  static bool _differInRoleWords(String a, String b) {
+    final wordsA = a.split(' ');
+    final wordsB = b.split(' ');
+    if (wordsA.length != wordsB.length) return false;
+    for (var i = 0; i < wordsA.length; i++) {
+      if (wordsA[i] == wordsB[i]) continue;
+      if (!_roleWords.contains(wordsA[i]) || !_roleWords.contains(wordsB[i])) {
+        return false;
+      }
+    }
+    return true;
   }
 
   /// Strip title prefix from a name, returning null if no title found.
@@ -1509,13 +1926,33 @@ class ScriptParser {
     r'ACT \d+\. SC\.',
     caseSensitive: false,
   );
+  // Not "act in haste" or "scene via", a line of a speech. An act or scene that
+  // was added later can have a letter: "ACT IB", "SCENE 3A".
   static final _actHeaderRe = RegExp(
-    r'^(?:ACT\s+(?:THE\s+)?(?:[IV]+|\d+|FIRST|SECOND|THIRD|FOURTH|FIFTH)\.?|Actus\s+\w+)',
+    r'^(?:ACT\s+(?:THE\s+)?(?:(?:(?!VIA\b)[IV]+[A-C]?|FIRST|SECOND|THIRD|FOURTH'
+    r'|FIFTH)(?=SCENE|(?![a-z]))|\d+(?:[A-C](?![a-z]))?)\.?'
+    // "ACT ONE", not "act one of them must learn".
+    r'|ACT\s+(?:ONE|TWO|THREE|FOUR|FIVE)(?=\s*(?:$|[.:,;(\[–—-]|SCENE))\.?'
+    // "ACT III" and "ACT II", as text recognition reads them.
+    r'|ACT\s+(?:in|hi|ni|n|h)(?=\]?$)|Actus\s+\w+)',
     caseSensitive: false,
   );
   static final _sceneHeaderRe = RegExp(
-    r'^(?:SCENE\s+[\d.IVXiv]+|Sc[oe]na\s+\w+)',
+    r'^(?:SCENE\s+(?:\d[\d.IVX]*(?:[A-C](?![a-z]))?'
+    r'|(?!VIA\b)[\d.IVX]+[A-C]?(?![a-z])'
+    r'|(?:ONE|TWO|THREE|FOUR|FIVE|SIX|SEVEN|EIGHT|NINE|TEN)'
+    r'(?=\s*(?:$|[.:,;(\[–—-])))|Sc[oe]na\s+\w+)',
     caseSensitive: false,
+  );
+
+  /// A scene without a number: "SCENE--An Alehouse Room", "SCENE changes".
+  static final _newPlaceRe = RegExp(
+    r'^SCENE(?:\.?\s*$|\s*[–—-]|[:.]\s|\s+(?:changes|CHANGES)\b|\s+_?(?:THE|the)\s)',
+  );
+  static final _actEndRe = RegExp(
+    r'^(?:(?:THE )?CURTAIN(?: FALLS| DROPS)?|(?:The )?Curtain(?: falls| drops)?'
+    r'|ACT[- ]DROP|(?:END|End) (?:OF|of) (?:(?:THE|the) )?'
+    r'(?:(?:ACT|Act)\b.{0,12}|\w+ (?:ACT|Act)))\.?$',
   );
 
   /// Clean OCR artifacts from text.
@@ -1539,6 +1976,7 @@ class ScriptParser {
       RegExp dot,
       RegExp colonEmpty,
       RegExp colonInline,
+      RegExp direction,
       RegExp? ownLine,
       RegExp? flexible,
     })
@@ -1553,6 +1991,7 @@ class ScriptParser {
       RegExp dot,
       RegExp colonEmpty,
       RegExp colonInline,
+      RegExp direction,
       RegExp? ownLine,
       RegExp? flexible,
     })
@@ -1573,15 +2012,21 @@ class ScriptParser {
             char: char,
             dot: RegExp('^$escaped\\.\\s+(.*)', caseSensitive: caseSensitive),
             colonEmpty: RegExp(
-              '^$escaped(?:\\s*\\([^)]*\\))?\\s*:\$',
+              '^$escaped(?:\\s*(\\([^)]*\\)))?\\s*:\$',
               caseSensitive: caseSensitive,
             ),
             colonInline: RegExp(
               '^$escaped(?:\\s*\\([^)]*\\))?\\s*:\\s+(.*)',
               caseSensitive: caseSensitive,
             ),
+            direction: RegExp(
+              '^$escaped\\.?\\s*($_cueDirection)'
+              '${caseSensitive ? _afterKnownCueDirection : _afterTitleCaseDirection}'
+              '(.*)',
+              caseSensitive: caseSensitive,
+            ),
             ownLine: _format == ScriptFormat.nameOnOwnLine
-                ? RegExp('^$escaped\\.?\$')
+                ? RegExp('^$escaped\\.?(?:\\s*(\\([^)]*\\))\\.?)?\$')
                 : null,
             flexible: tokens.length < 2
                 ? null
@@ -1594,7 +2039,11 @@ class ScriptParser {
     ];
   }
 
-  ({String character, String dialogue})? _detectCharacterCue(String line) {
+  /// [direction] is what stands behind a name on its own line,
+  /// "(to Cleante)", with the speech still to come.
+  ({String character, String dialogue, String direction})? _detectCharacterCue(
+    String line,
+  ) {
     if (_cuePatterns == null ||
         _cuePatternsCharCount != knownCharacters.length ||
         _cuePatternsFormat != _format) {
@@ -1608,22 +2057,48 @@ class ScriptParser {
       // Standard match: "NAME. dialogue..."
       final match = p.dot.firstMatch(line);
       if (match != null) {
-        return (character: p.char, dialogue: match.group(1)!);
+        return (character: p.char, dialogue: match.group(1)!, direction: '');
+      }
+
+      // "NAME (direction). dialogue": the direction leads the speech, as in
+      // "NAME. (direction) dialogue".
+      final direction = p.direction.firstMatch(line);
+      if (direction != null) {
+        final speech = direction.group(2)!;
+        return (
+          character: p.char,
+          dialogue: speech.isEmpty ? '' : '${direction.group(1)} $speech',
+          direction: speech.isEmpty ? direction.group(1)! : '',
+        );
       }
 
       // "NAME:" or "NAME (aside):" — colon format (Cyrano etc.)
-      if (p.colonEmpty.hasMatch(line)) {
-        return (character: p.char, dialogue: '');
+      final colonEmpty = p.colonEmpty.firstMatch(line);
+      if (colonEmpty != null) {
+        return (
+          character: p.char,
+          dialogue: '',
+          direction: colonEmpty.group(1) ?? '',
+        );
       }
       // "NAME: dialogue..." — colon with inline dialogue
       final colonInline = p.colonInline.firstMatch(line);
       if (colonInline != null) {
-        return (character: p.char, dialogue: colonInline.group(1)!);
+        return (
+          character: p.char,
+          dialogue: colonInline.group(1)!,
+          direction: '',
+        );
       }
 
-      // Name-on-own-line: "NAME." or "NAME" with nothing after
-      if (p.ownLine != null && p.ownLine!.hasMatch(line)) {
-        return (character: p.char, dialogue: '');
+      // Name-on-own-line: "NAME." or "NAME", at most with a direction after
+      final ownLine = p.ownLine?.firstMatch(line);
+      if (ownLine != null) {
+        return (
+          character: p.char,
+          dialogue: '',
+          direction: ownLine.group(1) ?? '',
+        );
       }
     }
 
@@ -1638,7 +2113,7 @@ class ScriptParser {
       if (flexible == null) continue; // single tokens: exact pass covers them
       final match = flexible.firstMatch(line);
       if (match != null) {
-        return (character: p.char, dialogue: match.group(1)!);
+        return (character: p.char, dialogue: match.group(1)!, direction: '');
       }
     }
     return null;
@@ -1658,7 +2133,8 @@ class ScriptParser {
     final leadMatch = RegExp(r'^\(([^)]+)\)\s*(.+)').firstMatch(dialogue);
     if (leadMatch != null) {
       direction = leadMatch.group(1)!.replaceAll(RegExp(r':$'), '').trim();
-      dialogue = leadMatch.group(2)!;
+      // The period belongs to the name: "RAINA." / "(carelessly). Good-night."
+      dialogue = leadMatch.group(2)!.replaceFirst(RegExp(r'^[.:]\s+'), '');
     }
 
     // 2. Trailing parenthetical: "...dialogue. (Direction)"
@@ -1702,6 +2178,39 @@ class ScriptParser {
       r"^(?:Enter|Exit|Exeunt|Re-enter|Manet|Manent|Thunder|Alarum|Flourish|Sennet|Retreat|Hautboys|Trumpets|Cornets)(?:\s|[.,;:!]|$)",
       caseSensitive: false,
     ).hasMatch(line);
+  }
+
+  static final _letterRe = RegExp(r'\p{L}', unicode: true);
+
+  /// The last word of a sentence can stand alone on its line. Anything else of
+  /// one or two letters is what text recognition makes of a speck.
+  static final _shortWordRe = RegExp(
+    r'^(?:[ioa]|am|an|as|at|be|by|do|go|he|if|in|is|it|me|my|no|of|oh|on|or|so'
+    r'|to|up|us|we|[^\P{L}\x00-\x7f]{1,2})$',
+    caseSensitive: false,
+    unicode: true,
+  );
+  static final _letterOrDigitRe = RegExp(r'[\p{L}\p{N}]', unicode: true);
+
+  /// Whether [line], which starts with a bracket, is directions and nothing
+  /// else: "(She sits.)", "[Aside.] [Exit.]". Something is spoken in
+  /// "[Sternly.] Yes, as usual. [He clears the table.]".
+  static bool _isOnlyDirections(String line) {
+    final open = line[0];
+    final close = open == '[' ? ']' : ')';
+    if (!line.endsWith(close)) return false;
+    var depth = 0;
+    final outside = StringBuffer();
+    for (final char in line.split('')) {
+      if (char == open) {
+        depth++;
+      } else if (char == close) {
+        if (depth > 0) depth--;
+      } else if (depth == 0) {
+        outside.write(char);
+      }
+    }
+    return !_letterOrDigitRe.hasMatch(outside.toString());
   }
 
   /// Check if a stage direction text indicates a scene transition.
@@ -1774,14 +2283,303 @@ class ScriptParser {
     return '';
   }
 
+  /// Leave out an act or scene heading that names the act and scene we are in
+  /// already. Many editions print it at the top of every page, and a speech
+  /// that runs over the page would end there.
+  static List<String> _dropRepeatedHeaders(List<String> lines) {
+    ({String number, String title})? act;
+    ({String number, String title})? scene;
+    final result = <String>[];
+    for (final raw in lines) {
+      final line = raw.trim().replaceFirst(
+        RegExp(r'^\d{1,3}\s+(?=(?:ACT|SCENE)\s)', caseSensitive: false),
+        '',
+      );
+      if (_folgerRunningHeaderRe.hasMatch(line)) {
+        result.add(raw);
+        continue;
+      }
+      final (:newAct, :newScene) = _headerParts(line);
+      if (newAct == null && newScene == null) {
+        result.add(raw);
+        continue;
+      }
+      bool same(
+        ({String number, String title})? now,
+        ({String number, String title}) next,
+      ) =>
+          now != null &&
+          now.number == next.number &&
+          (next.title.isEmpty || next.title == now.title);
+      final sameAct = newAct == null || same(act, newAct);
+      if (sameAct && (newScene == null || same(scene, newScene))) continue;
+      if (newAct != null && !sameAct) {
+        act = newAct;
+        scene = null;
+      }
+      if (newScene != null) scene = newScene;
+      result.add(raw);
+    }
+    return result;
+  }
+
+  /// The act and scene that a heading names, with the numbers in one form
+  /// and without the number of the page.
+  static ({
+    ({String number, String title})? newAct,
+    ({String number, String title})? newScene,
+  })
+  _headerParts(String line) {
+    ({String number, String title}) parts(String heading, String title) => (
+      number: _headingNumber(heading.trim().split(RegExp(r'\s+')).last),
+      title: title
+          .toLowerCase()
+          .replaceFirst(RegExp(r'\s\d{1,3}\s*$'), '')
+          .replaceAll(RegExp(r'[^\p{L}\p{N}]+', unicode: true), ' ')
+          .trim(),
+    );
+
+    final act = _actHeaderRe.firstMatch(line);
+    final rest = act == null
+        ? line
+        : line
+              .substring(act.end)
+              .replaceFirst(
+                RegExp(r'^[\s,.:;\-–—]+(?=Sc[eo])', caseSensitive: false),
+                '',
+              );
+    final scene = _sceneHeaderRe.firstMatch(rest);
+    return (
+      newAct: act == null
+          ? null
+          : parts(act.group(0)!, scene == null ? rest : ''),
+      newScene: scene == null
+          ? null
+          : parts(scene.group(0)!, rest.substring(scene.end)),
+    );
+  }
+
+  /// "II.", "2" and "SECOND" are the same number.
+  static String _headingNumber(String text) {
+    final read = text.toLowerCase().replaceFirst(RegExp(r'[.:]+$'), '');
+    final key = switch (read) {
+      'in' || 'hi' || 'ni' => 'iii',
+      'n' || 'h' => 'ii',
+      _ => read,
+    };
+    const words = ['first', 'second', 'third', 'fourth', 'fifth'];
+    if (words.contains(key)) return '${words.indexOf(key) + 1}';
+    const numbers = [
+      'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', //
+      'ten',
+    ];
+    if (numbers.contains(key)) return '${numbers.indexOf(key) + 1}';
+    if (!RegExp(r'^[ivx]+$').hasMatch(key)) return key;
+    const values = {'i': 1, 'v': 5, 'x': 10};
+    var total = 0;
+    for (var i = 0; i < key.length; i++) {
+      final value = values[key[i]]!;
+      final next = i + 1 < key.length ? values[key[i + 1]]! : 0;
+      total += value < next ? -value : value;
+    }
+    return '$total';
+  }
+
+  static final _bareNameRe = _nameRe('^($_nameStart[$_nameChars]+)\\.\$');
+  static final _sentenceEndRe = RegExp(r'''(?:^|[.!?:)\]"”’…—-]|\s\d{1,4})$''');
+
+  /// Put a name that stands alone on its line in front of its speech, in a
+  /// script that has them on the same line elsewhere. Scans break after the
+  /// name now and then, and verse can start below it:
+  /// "LIZA." / "Never mind.".
+  ///
+  /// A sentence can end with a name on a line of its own, so the text above
+  /// has to be finished. A name between other names belongs to a list.
+  List<String> _joinNamesAlone(List<String> lines) {
+    if (_format == ScriptFormat.nameOnOwnLine) return lines;
+    bool isName(String line) =>
+        line.endsWith('.') &&
+        line.length < 60 &&
+        _detectCharacterCue('$line x')?.dialogue == 'x';
+
+    final result = <String>[];
+    var above = '';
+    for (var i = 0; i < lines.length; i++) {
+      final line = lines[i].trim();
+      if (line.isEmpty) {
+        result.add(line);
+        continue;
+      }
+      if (isName(line) &&
+          !_bareNameRe.hasMatch(above) &&
+          (i == 0 ||
+              lines[i - 1].trim().isEmpty ||
+              _sentenceEndRe.hasMatch(above) ||
+              _isNoise(above, allowNumberedFurniture: true))) {
+        var next = i + 1;
+        while (next < lines.length &&
+            _isNoise(lines[next], allowNumberedFurniture: false)) {
+          next++;
+        }
+        final speech = next < lines.length ? lines[next].trim() : '';
+        if (speech.isNotEmpty &&
+            !_bareNameRe.hasMatch(speech) &&
+            !isName(speech) &&
+            _detectCharacterCue(speech) == null &&
+            !_actHeaderRe.hasMatch(speech) &&
+            !_sceneHeaderRe.hasMatch(speech) &&
+            !_isEnterExitLine(speech)) {
+          result.add('$line $speech');
+          above = speech;
+          i = next;
+          continue;
+        }
+      }
+      result.add(line);
+      above = line;
+    }
+    return result;
+  }
+
+  /// Put a direction that wraps back on one line, wherever it opens:
+  /// "Sir! [BORTSOV retires to a corner of the" / "room] Is that you?", or
+  /// "Mrs. Alving (gets up with a" / "cry). Oh". The rules below look at one
+  /// line at a time and would read the second half as speech.
+  ///
+  /// A bracket that is not closed soon, or not before the next cue, heading
+  /// or bracket, is noise of a scan and stays as it is.
+  List<String> _joinWrappedDirections(List<String> lines) {
+    const maxLength = 400;
+    final result = <String>[];
+    for (var i = 0; i < lines.length; i++) {
+      var line = lines[i].trim();
+      // "Enter FAUSTUS, a HORSE-COURSER," / "and MEPHISTOPHILIS."
+      while (_isEnterExitLine(line) &&
+          !_addressRe.hasMatch(line) &&
+          line.length < maxLength * 2 &&
+          i + 1 < lines.length) {
+        final next = lines[i + 1].trim();
+        if (!_goesOn(line, next) ||
+            _isNoise(next, allowNumberedFurniture: false) ||
+            _addressRe.hasMatch(next) ||
+            RegExp(r'[?!]').hasMatch(next) ||
+            _isEnterExitLine(next) ||
+            RegExp(r'^[(\[]').hasMatch(next) ||
+            _actHeaderRe.hasMatch(next) ||
+            _sceneHeaderRe.hasMatch(next) ||
+            _detectCharacterCue(next) != null) {
+          break;
+        }
+        line += ' $next';
+        i++;
+      }
+      // "SCENE--An Alehouse Room. Several shabby fellows" / "with punch."
+      while (_newPlaceRe.hasMatch(line) &&
+          line.length > 'SCENE changes.'.length &&
+          line.length < maxLength * 2 &&
+          i + 1 < lines.length) {
+        final next = lines[i + 1].trim();
+        if (_isNoise(next, allowNumberedFurniture: false) ||
+            _isEnterExitLine(next) ||
+            RegExp(r'^[(\[]').hasMatch(next) ||
+            _actHeaderRe.hasMatch(next) ||
+            _sceneHeaderRe.hasMatch(next) ||
+            _detectCharacterCue(next) != null) {
+          break;
+        }
+        line += ' $next';
+        i++;
+      }
+      while (true) {
+        final close = _unclosedDirection(line);
+        if (close == null) break;
+        var rest = '';
+        var end = -1;
+        for (var j = i + 1; j < lines.length && rest.length < maxLength; j++) {
+          final next = lines[j].trim();
+          // Blank lines and page furniture inside it are dropped.
+          if (_isNoise(next, allowNumberedFurniture: false)) continue;
+          if (_actHeaderRe.hasMatch(next) ||
+              _sceneHeaderRe.hasMatch(next) ||
+              _detectCharacterCue(next) != null) {
+            break;
+          }
+          final closeAt = next.indexOf(close);
+          final openAt = next.indexOf(close == ']' ? '[' : '(');
+          if (openAt >= 0 && (closeAt < 0 || openAt < closeAt)) break;
+          rest += ' $next';
+          if (closeAt >= 0) {
+            end = j;
+            break;
+          }
+        }
+        if (end < 0) break;
+        line += rest;
+        i = end;
+      }
+      result.add(line);
+    }
+    return result;
+  }
+
+  /// An entrance that stops at a comma or a small word goes on below.
+  static final _unfinishedEntranceRe = RegExp(
+    r'(?:[,;]|\b(?:and|with|a|an|the|of|in|at|to|from|by|his|her|their))$',
+  );
+  static final _fullLineRe = RegExp(r'^.{44,}[^.!?:\])_]$');
+
+  /// Whether the entrance on [line] goes on in [next]. One that fills its line
+  /// and has no period does when a sentence or a list of names goes on there,
+  /// not when a new line of verse starts.
+  static bool _goesOn(String line, String next) {
+    if (_unfinishedEntranceRe.hasMatch(line)) return true;
+    if (!_fullLineRe.hasMatch(line) || next.isEmpty) return false;
+    if (!_upperCaseStartRe.hasMatch(next)) return true;
+    if (_verseStartRe.hasMatch(next)) return false;
+    final words = next.split(' ');
+    final capitals = words.where((w) => _upperCaseStartRe.hasMatch(w)).length;
+    return words.first == words.first.toUpperCase() ||
+        capitals * 10 >= words.length * 3;
+  }
+
+  static final _verseStartRe = RegExp(
+    r'^(?:The|An?|And|But|For|So|Then|That|This|These|Those|There|Here|What'
+    r'|Who|Where|When|Why|How|Is|Are|Was|To|In|On|At|Of|If|As|With|By|From'
+    r'|It|He|She|They|His|Her|O|Oh|Nay|Ay|Yes|No|Not|Good|Now|Come|Go)\b',
+  );
+  static final _upperCaseStartRe = RegExp(r'^\p{Lu}', unicode: true);
+
+  /// Somebody talks to somebody, so it is no direction: "Exit with me, and".
+  static final _addressRe = RegExp(
+    r"\b(?:I(?=['’]| [a-z])"
+    r'|(?:[Mm]e|[Mm]y|[Mm]ine|[Yy]ou|[Yy]ours?|[Ww]e|[Uu]s|[Oo]ur|[Tt]hou'
+    r'|[Tt]hee|[Tt]hy|[Tt]hine)\b)',
+  );
+
+  static final _cueWithOpenParenRe = RegExp(r'^([^(\[]{2,50}?)\.?\s*\([^)]*$');
+
+  /// What closes the direction that [line] leaves open, or null.
+  String? _unclosedDirection(String line) {
+    if (line.lastIndexOf('[') > line.lastIndexOf(']')) return ']';
+    final name = _cueWithOpenParenRe.firstMatch(line)?.group(1);
+    if (name == null) return null;
+    final isCue = knownCharacters.contains(
+      _format == ScriptFormat.titleCase ? name.toUpperCase() : name,
+    );
+    return isCue ? ')' : null;
+  }
+
   List<ScriptLine> _parseLines(String rawText) {
-    final textLines = rawText.split('\n');
+    final textLines = _joinWrappedDirections(
+      _joinNamesAlone(_dropRepeatedHeaders(rawText.split('\n'))),
+    );
     final result = <ScriptLine>[];
 
     var currentAct = 'ACT I';
     var currentScene = '';
     var currentCharacter = '';
     var dialogueParts = <String>[];
+    var cueDirection = '';
     var sceneLineNum = 0;
     var orderIndex = 0;
     var sceneCounter = 0;
@@ -1791,6 +2589,10 @@ class ScriptParser {
         var fullText = dialogueParts.join(' ');
         fullText = _cleanLine(fullText);
         if (fullText.isEmpty) return;
+        if (cueDirection.isNotEmpty) {
+          fullText = '$cueDirection $fullText';
+          cueDirection = '';
+        }
 
         final extracted = _extractInlineDirection(fullText);
         final charName = _normalizeCharacter(currentCharacter);
@@ -1943,7 +2745,12 @@ class ScriptParser {
       line = _stripInlineHeaders(line);
 
       // Noise filter (after act/scene checks which look like noise)
-      if (_isNoise(line, allowNumberedFurniture: currentCharacter.isEmpty)) {
+      if (_isNoise(
+        line,
+        // "SOLDIER 1" alone on its line has the shape of a page header.
+        allowNumberedFurniture:
+            currentCharacter.isEmpty && _detectCharacterCue(line) == null,
+      )) {
         continue;
       }
 
@@ -1955,12 +2762,13 @@ class ScriptParser {
       if (cue != null) {
         flushDialogue();
         currentCharacter = cue.character;
+        cueDirection = cue.direction;
         dialogueParts = [cue.dialogue];
         continue;
       }
 
       // Standalone stage direction (parenthesized)
-      if (cleaned.startsWith('(') && cleaned.endsWith(')')) {
+      if (cleaned.startsWith('(') && _isOnlyDirections(cleaned)) {
         flushDialogue();
         // Acting editions (e.g. Jon Jory's) continue a speech after a
         // centered parenthetical with NO repeated cue — keep the speaker so
@@ -1975,49 +2783,56 @@ class ScriptParser {
       // Opening fragment of a multi-line parenthetical direction.
       if (cleaned.startsWith('(') && !cleaned.contains(')')) {
         flushDialogue();
+        // The speech is written: a scene shift flushes again when it closes.
+        dialogueParts = [''];
         pendingDirection = cleaned;
         continue;
       }
 
       // Bracketed stage direction: [_Exeunt._] or [Exit.]
-      if (cleaned.startsWith('[') && cleaned.endsWith(']')) {
+      if (cleaned.startsWith('[') && _isOnlyDirections(cleaned)) {
         flushDialogue();
-        // In Shakespeare formats, dialogue often continues after stage
-        // directions (e.g., Macbeth's "Is this a dagger" after [_Exit Servant._]).
-        // Preserve currentCharacter so continuation lines are still attributed.
-        if (_format == ScriptFormat.standard) {
-          currentCharacter = '';
-          dialogueParts = [];
-        } else {
-          dialogueParts = [''];
-        }
+        // A speech often continues after a direction with no repeated cue
+        // (Macbeth's "Is this a dagger" after [_Exit Servant._], what Faustus
+        // says after [Reads.]), so the speaker stays.
+        dialogueParts = [''];
+        addStageDirection(cleaned);
+        continue;
+      }
+
+      // The end of an act, or another place: what follows is no longer the last
+      // speaker's.
+      if (_actEndRe.hasMatch(cleaned) || _newPlaceRe.hasMatch(cleaned)) {
+        flushDialogue();
+        currentCharacter = '';
+        dialogueParts = [];
         addStageDirection(cleaned);
         continue;
       }
 
       // Enter/Exit/Exeunt stage directions (common in Shakespeare texts)
-      if (_isEnterExitLine(cleaned)) {
+      if (_isEnterExitLine(cleaned) &&
+          (currentCharacter.isEmpty || !_addressRe.hasMatch(cleaned))) {
         flushDialogue();
-        if (_format == ScriptFormat.standard) {
-          currentCharacter = '';
-          dialogueParts = [];
-        } else {
-          dialogueParts = [''];
-        }
+        dialogueParts = [''];
         addStageDirection(cleaned);
         continue;
       }
 
       // Continuation of current dialogue
       if (currentCharacter.isNotEmpty && dialogueParts.isNotEmpty) {
-        if (cleaned.length > 2 && RegExp(r'[a-zA-Z]').hasMatch(cleaned)) {
+        if (cleaned.length > 2
+            ? _letterRe.hasMatch(cleaned)
+            : _shortWordRe.hasMatch(cleaned)) {
           dialogueParts.add(cleaned);
         }
         continue;
       }
 
       // Orphan stage direction
-      if (currentCharacter.isEmpty && cleaned.startsWith('(')) {
+      if (currentCharacter.isEmpty &&
+          (cleaned.startsWith('(') ||
+              (cleaned.startsWith('[') && cleaned.endsWith(']')))) {
         addStageDirection(cleaned);
       }
     }
