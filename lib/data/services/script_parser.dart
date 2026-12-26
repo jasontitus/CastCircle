@@ -1053,7 +1053,7 @@ class ScriptParser {
     }
     // Strip table of contents + Dramatis Personæ preamble. A TOC repeats the
     // first real act/scene header; _stripPreamble selects that second copy.
-    text = _stripPreamble(text);
+    text = _stripPreamble(text.replaceAll('\r\n', '\n'));
     // A spoken "End of Play" can appear well before the actual ending.
     // Only trim a final marker directly followed by author matter, allowing
     // known page furniture in between, never intervening dialogue or scenes.
@@ -1140,7 +1140,20 @@ class ScriptParser {
         }
       }
       if (actualStart != null) {
-        text = text.substring(actualStart.start);
+        // A heading on every page is no contents list: the play is under it.
+        final copies = matches.where((m) => headerLine(m) == firstHeader);
+        final between = text.substring(matches.first.end, actualStart.start);
+        final isPageHeader =
+            !_anyActRe.hasMatch(between) &&
+            (copies.length > 2 ||
+                _hasRepeatedCue(between) ||
+                (!_castListRe.hasMatch(between) &&
+                    !_prologueRe.hasMatch(between) &&
+                    _cuesIn(between).isNotEmpty));
+        text = isPageHeader
+            ? text.substring(matches.first.start)
+            : _prologueOf(text.substring(0, actualStart.start)) +
+                  text.substring(actualStart.start);
       }
     } else if (matches.length == 1) {
       final dramatisMatch = RegExp(
@@ -1148,10 +1161,64 @@ class ScriptParser {
         caseSensitive: false,
       ).firstMatch(text);
       if (dramatisMatch != null && dramatisMatch.start < matches[0].start) {
-        text = text.substring(matches[0].start);
+        text =
+            _prologueOf(text.substring(0, matches[0].start)) +
+            text.substring(matches[0].start);
       }
     }
     return text;
+  }
+
+  static final _anyActRe = RegExp(
+    r'^[ \t]*(?:ACT\s|Actus\s)',
+    multiLine: true,
+    caseSensitive: false,
+  );
+  static final _prologueRe = RegExp(
+    r'^[ \t]*(?:THE[ \t]+)?PROLOGUE\.?[ \t]*$',
+    multiLine: true,
+    caseSensitive: false,
+  );
+  static final _castListRe = RegExp(
+    r'^[ \t]*(?:Dramatis\s+Person|Cast\s+of\s+Characters'
+    r'|(?:The\s+)?Characters\b|Persons\s+of\s+the\s+Play)',
+    multiLine: true,
+    caseSensitive: false,
+  );
+
+  /// Names with their speech, on the same line or on the one below.
+  static List<String> _cuesIn(String text) => [
+    for (final m in _nameRe(
+      '^[ \\t]*($_nameStart[$_nameChars]*?)$_cueDirection?'
+      '(?:[.:][ \\t]+(?=\\S)|[.:]?[ \\t]*\\n(?=[ \\t]*\\S))',
+    ).allMatches(text))
+      if (!_prologueRe.hasMatch(m.group(1)!)) m.group(1)!,
+  ];
+
+  static bool _hasRepeatedCue(String text) {
+    final cues = _cuesIn(text);
+    return cues.toSet().length < cues.length;
+  }
+
+  /// The prologues in the pages before the first act that somebody speaks: a
+  /// name stands at the speech. The cast list can stand on either side of it.
+  static String _prologueOf(String frontMatter) {
+    final lastAct = _anyActRe.allMatches(frontMatter).lastOrNull;
+    final pages = frontMatter.substring(lastAct?.end ?? 0);
+    final headings = _prologueRe.allMatches(pages).toList();
+    final spoken = StringBuffer();
+    for (var i = 0; i < headings.length; i++) {
+      var prologue = pages.substring(
+        headings[i].start,
+        i + 1 < headings.length ? headings[i + 1].start : null,
+      );
+      final castList = _castListRe.firstMatch(prologue);
+      if (castList != null) prologue = prologue.substring(0, castList.start);
+      if (_cuesIn(prologue).isNotEmpty) {
+        spoken.write('${prologue.trimRight()}\n\n');
+      }
+    }
+    return spoken.toString();
   }
 
   /// Auto-detect the script formatting convention.
@@ -1706,15 +1773,20 @@ class ScriptParser {
     r'ACT \d+\. SC\.',
     caseSensitive: false,
   );
+  // Not "act in haste" or "scene via", a line of a speech. An act or scene that
+  // was added later can have a letter: "ACT IB", "SCENE 3A".
   static final _actHeaderRe = RegExp(
-    r'^(?:ACT\s+(?:THE\s+)?(?:[IV]+|\d+|FIRST|SECOND|THIRD|FOURTH|FIFTH)\.?|Actus\s+\w+)',
+    r'^(?:ACT\s+(?:THE\s+)?(?:(?:(?!VIA\b)[IV]+[A-C]?|FIRST|SECOND|THIRD|FOURTH'
+    r'|FIFTH)(?=SCENE|(?![a-z]))|\d+(?:[A-C](?![a-z]))?)\.?'
+    // "ACT III" and "ACT II", as text recognition reads them.
+    r'|ACT\s+(?:in|hi|ni|n|h)(?=\]?$)|Actus\s+\w+)',
     caseSensitive: false,
   );
   static final _sceneHeaderRe = RegExp(
-    r'^(?:SCENE\s+[\d.IVXiv]+|Sc[oe]na\s+\w+)',
+    r'^(?:SCENE\s+(?:\d[\d.IVX]*(?:[A-C](?![a-z]))?'
+    r'|(?!VIA\b)[\d.IVX]+[A-C]?(?![a-z]))|Sc[oe]na\s+\w+)',
     caseSensitive: false,
   );
-
   static final _actEndRe = RegExp(
     r'^(?:(?:THE )?CURTAIN(?: FALLS| DROPS)?|(?:The )?Curtain(?: falls| drops)?'
     r'|ACT[- ]DROP|(?:END|End) (?:OF|of) (?:(?:THE|the) )?'
@@ -2015,6 +2087,103 @@ class ScriptParser {
     return '';
   }
 
+  /// Leave out an act or scene heading that names the act and scene we are in
+  /// already. Many editions print it at the top of every page, and a speech
+  /// that runs over the page would end there.
+  static List<String> _dropRepeatedHeaders(List<String> lines) {
+    ({String number, String title})? act;
+    ({String number, String title})? scene;
+    final result = <String>[];
+    for (final raw in lines) {
+      final line = raw.trim().replaceFirst(
+        RegExp(r'^\d{1,3}\s+(?=(?:ACT|SCENE)\s)', caseSensitive: false),
+        '',
+      );
+      if (_folgerRunningHeaderRe.hasMatch(line)) {
+        result.add(raw);
+        continue;
+      }
+      final (:newAct, :newScene) = _headerParts(line);
+      if (newAct == null && newScene == null) {
+        result.add(raw);
+        continue;
+      }
+      bool same(
+        ({String number, String title})? now,
+        ({String number, String title}) next,
+      ) =>
+          now != null &&
+          now.number == next.number &&
+          (next.title.isEmpty || next.title == now.title);
+      final sameAct = newAct == null || same(act, newAct);
+      if (sameAct && (newScene == null || same(scene, newScene))) continue;
+      if (newAct != null && !sameAct) {
+        act = newAct;
+        scene = null;
+      }
+      if (newScene != null) scene = newScene;
+      result.add(raw);
+    }
+    return result;
+  }
+
+  /// The act and scene that a heading names, with the numbers in one form
+  /// and without the number of the page.
+  static ({
+    ({String number, String title})? newAct,
+    ({String number, String title})? newScene,
+  })
+  _headerParts(String line) {
+    ({String number, String title}) parts(String heading, String title) => (
+      number: _headingNumber(heading.trim().split(RegExp(r'\s+')).last),
+      title: title
+          .toLowerCase()
+          .replaceFirst(RegExp(r'\s\d{1,3}\s*$'), '')
+          .replaceAll(RegExp(r'[^\p{L}\p{N}]+', unicode: true), ' ')
+          .trim(),
+    );
+
+    final act = _actHeaderRe.firstMatch(line);
+    final rest = act == null
+        ? line
+        : line
+              .substring(act.end)
+              .replaceFirst(
+                RegExp(r'^[\s,.:;\-–—]+(?=Sc[eo])', caseSensitive: false),
+                '',
+              );
+    final scene = _sceneHeaderRe.firstMatch(rest);
+    return (
+      newAct: act == null
+          ? null
+          : parts(act.group(0)!, scene == null ? rest : ''),
+      newScene: scene == null
+          ? null
+          : parts(scene.group(0)!, rest.substring(scene.end)),
+    );
+  }
+
+  /// "II.", "2" and "SECOND" are the same number.
+  static String _headingNumber(String text) {
+    final read = text.toLowerCase().replaceFirst(RegExp(r'[.:]+$'), '');
+    final key = switch (read) {
+      'in' || 'hi' || 'ni' => 'iii',
+      'n' || 'h' => 'ii',
+      _ => read,
+    };
+    const words = ['first', 'second', 'third', 'fourth', 'fifth'];
+    if (words.contains(key)) return '${words.indexOf(key) + 1}';
+    if (!RegExp(r'^[ivx]+$').hasMatch(key)) return key;
+    const values = {'i': 1, 'v': 5, 'x': 10};
+    var total = 0;
+    for (var i = 0; i < key.length; i++) {
+      final value = values[key[i]]!;
+      final next = i + 1 < key.length ? values[key[i + 1]]! : 0;
+      total += value < next ? -value : value;
+    }
+    return '$total';
+  }
+
   /// Put a direction that wraps back on one line, wherever it opens:
   /// "Sir! [BORTSOV retires to a corner of the" / "room] Is that you?", or
   /// "Mrs. Alving (gets up with a" / "cry). Oh". The rules below look at one
@@ -2096,7 +2265,9 @@ class ScriptParser {
   }
 
   List<ScriptLine> _parseLines(String rawText) {
-    final textLines = _joinWrappedDirections(rawText.split('\n'));
+    final textLines = _joinWrappedDirections(
+      _dropRepeatedHeaders(rawText.split('\n')),
+    );
     final result = <ScriptLine>[];
 
     var currentAct = 'ACT I';
