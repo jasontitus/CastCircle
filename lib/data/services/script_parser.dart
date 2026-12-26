@@ -2628,8 +2628,9 @@ class ScriptParser {
         sceneCounter++;
         currentScene = location.isNotEmpty ? location : 'Scene $sceneCounter';
         sceneLineNum = 0;
-        currentCharacter = '';
-        dialogueParts = [];
+        // Written already. The speaker stays: the next line without a name is
+        // what he goes on to say in the new scene.
+        dialogueParts = [''];
       }
 
       sceneLineNum++;
@@ -2773,8 +2774,7 @@ class ScriptParser {
         // Acting editions (e.g. Jon Jory's) continue a speech after a
         // centered parenthetical with NO repeated cue — keep the speaker so
         // the continuation is attributed (as its own line) instead of
-        // silently dropped. Scene transitions still clear the speaker
-        // inside addStageDirection.
+        // silently dropped, after a scene shift too.
         dialogueParts = [''];
         addStageDirection(cleaned);
         continue;
