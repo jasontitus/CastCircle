@@ -13,7 +13,13 @@ select t.eq('one of two parts',
 select t.sign_in(t.a());
 select t.eq('still in the cast', (select count(*) from script_lines where production_id = t.p1()), 6::bigint);
 
--- Her last part: she is out, and nothing she knows lets her back in.
+-- Her last part: she is out, and nothing she knows lets her back in. A session
+-- that was open before reads nothing more, except the files she made herself.
+select t.sign_in(t.b());
+select t.record(t.p1(), 3, 'raj', now());
+select t.sign_in(t.a());
+select t.record(t.p1(), 1, 'ann', now());
+select t.eq('a member reads the takes', (select count(*) from storage.objects where bucket_id = 'recordings'), 2::bigint);
 select t.sign_in(t.d());
 select remove_cast_member(t.p1(), 'cccccccc-0000-4000-8000-000000000002')->>'join_code' as new_code \gset
 select t.eq('the new code is stored', t.code(t.p1()), :'new_code');
@@ -24,6 +30,11 @@ select t.eq('claiming an open part', claim_cast_invitation('cccccccc-0000-4000-8
 select t.fails('the cast list', $$select fetch_cast_for_join(t.p1()::text, 'ABCDEF')$$, 'P0001', 'Invalid join code%');
 select t.ok('the lookup', lookup_production_by_join_code('ABCDEF') is null);
 select t.eq('the script', (select count(*) from script_lines where production_id = t.p1()), 0::bigint);
+select t.eq('the scenes', (select count(*) from script_scenes where production_id = t.p1()), 0::bigint);
+select t.eq('the cast', (select count(*) from cast_members where production_id = t.p1()), 0::bigint);
+select t.eq('the recordings', (select count(*) from recordings where production_id = t.p1()), 0::bigint);
+select t.eq('the files of others', (select array_agg(name) from storage.objects where bucket_id = 'recordings'), array[t.object(t.p1(), 1, 'ann')]);
+select t.fails('a new file', $$select t.upload(t.object(t.p1(), 1, 'later'))$$, '42501');
 select t.eq('the production with its new code', (select count(*) from productions where id = t.p1()), 0::bigint);
 
 -- Everybody else stays, and new people join with the new code.
@@ -42,6 +53,10 @@ select t.eq('not the organizer', remove_cast_member(t.p1(),
   (select id from cast_members where production_id = t.p1() and user_id = t.d() limit 1))->>'removed', 'false');
 select t.eq('not from another production', remove_cast_member(t.p2(),
   (select id from cast_members where production_id = t.p1() and user_id = t.b() limit 1))->>'removed', 'false');
+
+-- An invitation nobody has used is withdrawn without changing the code.
+select t.eq('an open invitation', remove_cast_member(t.p1(), 'cccccccc-0000-4000-8000-000000000003')::jsonb,
+  jsonb_build_object('removed', true, 'join_code', :'new_code'));
 
 -- Changing the code on its own.
 select change_join_code(t.p1()) as third_code \gset

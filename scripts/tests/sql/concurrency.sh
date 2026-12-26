@@ -87,6 +87,19 @@ as 't.b()' "select t.eq('claim', claim_cast_invitation('cccccccc-0000-4000-8000-
 finish 'join'
 sql -d race -c "select t.eq('one row', (select count(*) from cast_members where user_id = t.b() and character_name = 'GHOST'), 1::bigint)" >/dev/null
 
+# Somebody asks for another part with the code they know, in the moment they are
+# being removed: they stay out.
+invited="'cccccccc-0000-4000-8000-000000000003'"
+for request in "t.fails('join', \$\$select join_production(t.p1()::text, 'ABCDEF', 'LAERTES', 'Ann')\$\$, 'P0001', 'Invalid join code%')" \
+               "t.eq('claim', claim_cast_invitation($invited, 'ABCDEF'), 'invalid_code')"; do
+  hold 't.d()' "select remove_cast_member(t.p1(), 'cccccccc-0000-4000-8000-000000000001')" 1
+  as 't.a()' "select $request"
+  finish 'removal'
+  sql -d race -c "select t.eq('out', (select count(*) from cast_members where production_id = t.p1() and user_id = t.a()), 0::bigint)" \
+    -c "update productions set join_code = 'ABCDEF' where id = t.p1()" \
+    -c "insert into cast_members (id, production_id, user_id, character_name) values ('cccccccc-0000-4000-8000-000000000001', t.p1(), t.a(), 'HAMLET')" >/dev/null
+done
+
 # Deleting a production while its script is being saved.
 hold 't.d()' "select replace_script(t.p1(), t.lines(t.p1(), 6), '[]')" 1
 as 't.d()' "select t.eq('delete', delete_production(t.p1())->>'deleted', 'true')"
