@@ -13,8 +13,7 @@ are described in detail; older history is condensed from commit notes.
 
 **Server side:** `20261010130000`, `20261222120000`, `20261226090000` and
 `20261227120000` were applied to production on 2026-12-26, and the web editor was
-deployed. Account deletion has not yet been tried against the real storage
-service.
+deployed.
 
 `main` (the review of build 168) and the beta branch (builds 169 to 171) are
 one again. Where both had built the same thing:
@@ -30,10 +29,63 @@ one again. Where both had built the same thing:
 - **Rehearsal recording** is main's rewrite; it replaces the fix of build 171
   for lines that are left early.
 - Signing out while a deletion is unconfirmed first asks the server what
-  happened.
+  happened. If the session ends while the app checks this at launch, the
+  sign-in page says that the deletion could not be confirmed, not that
+  everything is still here.
+- **Invitations** have one wording: where to get the app, the join code, then
+  the link. They also say when somebody is invited as an understudy.
 
 Fixes from the full review of build 168. What was done for each finding is in
 [docs/reviews/2026-12-22-build-168/STATUS.md](docs/reviews/2026-12-22-build-168/STATUS.md).
+
+### Security
+- **Removing somebody who has joined changes the join code** in the same step,
+  in the app and in the web editor, so the old code no longer lets them back
+  in. The app can keep the old code if you choose so, and "Change code" gives a
+  new one at any time. People who are in the cast are not affected.
+- Asking for a part at the very moment of being removed no longer keeps
+  somebody in the cast.
+- Withdrawing an invitation says that the person still knows the join code, and
+  that "Change code" shuts them out.
+- Apps and web pages can no longer write productions and recordings directly.
+  Everything goes through functions that check who is asking, and a new
+  function is closed to everyone until it is opened on purpose.
+- A sign-in that outlives its deleted account is refused.
+- Two people can no longer overwrite each other's script: a save says which
+  version it started from, and is refused when that is not the newest.
+- Deleting a production really removes its audio. Before, the server could keep
+  the files while the app believed they were gone. Audio left behind earlier is
+  still there (`docs/OPEN_DECISIONS.md` 4g).
+- Web editor: signing out leaves no email and password in the form.
+
+### Script import
+Many speeches went to the wrong character, or were missing, without a message.
+Among the sample scripts, single fixes took Candida from 299 to 667 speeches and
+Tartuffe from 605 to 675.
+- **More names are found**: with a title (MRS. BENNET, REV. COLE, Lady
+  Bracknell), a number, hyphen, apostrophe or accent (SOLDIER 1, MAN #2,
+  O'BRIEN, JOSÉ), initials, in italics, without a vowel (FLYNN, LYNCH), and
+  STAGE MANAGER, NARRATOR, PROLOGUE and EPILOGUE when they have lines.
+- A name is also found when a direction stands behind it ("MORELL (amused). Ah"),
+  when it stands alone on its line, or when a line break cuts it off.
+- Similar names stay apart: LADY MONTAGUE and MONTAGUE, SECOND MAN and SECOND
+  WOMAN, MARIO and MARIA.
+- A speech goes on after an entrance, a direction, a scene shift or a page break
+  with the act printed on top, and ends with the act. No line of it is dropped,
+  also not short ones or those in Cyrillic or Greek.
+- A direction that wraps stays in one piece, and a speech before a wrapped scene
+  shift is no longer there twice.
+- ACT ONE, FIRST ACT and SCENE ONE are headings, and a spoken prologue is kept.
+- Scanned scripts: page headers and handwritten notes are told apart from the
+  names of the speakers. Tried with made-up pages only, not with a scan on a
+  device.
+- Scanned scripts: confirming the last marked line no longer closes the review
+  and loses the corrections.
+- Scripts with tabs after the names no longer come out empty, and long runs of
+  spaces no longer keep the import busy for many seconds.
+
+A script that is already imported stays as it is. Importing it again brings the
+better result; see the next section for what happens to its recordings.
 
 ### Scripts and recordings are kept
 - Load scripts and recordings completely, whatever the server's row limit, and
@@ -41,7 +93,11 @@ Fixes from the full review of build 168. What was done for each finding is in
 - Save edits even when the editor is left at once, and keep sending them until
   the cast has them. Ask before replacing a newer version from another device,
   and before removing lines that someone has recorded.
-- Keep line identities on re-import, so recordings stay attached.
+- Keep line identities on re-import, so recordings stay attached, also when only
+  the name of the character was read differently. Not every line can be matched;
+  the app asks before a recorded one is removed.
+- Importing the right script after a wrong one keeps the cast's recordings.
+- A line that resembles a deleted one no longer gets its recording.
 - iPhone: closing, jumping or pausing on your own line no longer leaves the
   recorder open, which lost later takes or filed them under another line.
 - "Save your performance" keeps existing takes unless you choose to replace
@@ -67,6 +123,15 @@ Fixes from the full review of build 168. What was done for each finding is in
   deletions no longer wait for a long first sync.
 - A take that was replaced by a newer one from another device is labelled so and
   no longer counts as "not shared yet".
+- Takes that castmates recorded while the app was in the background or offline
+  arrive when you come back, and a request that is never answered no longer
+  stops syncing until a restart.
+- Sharing a production also sends the lines, voice settings and dialect from
+  before it was shared.
+- Castmates also get changed scenes, stage directions and line types, and a
+  script the director cut to less than half.
+- Opening a production again from Home looks for changes made elsewhere, and the
+  menu of its card fetches a script that is only online.
 - Script text no longer ends up in the support log when saving fails.
 
 ### Rehearsal
@@ -97,10 +162,17 @@ Fixes from the full review of build 168. What was done for each finding is in
 - A take that could not be written is reported instead of silently missing, and
   large leftover files on iPhone are removed.
 
+- A wrong short word no longer counts as right: "He is" passed for "I am".
+- The rehearsal pauses while another page is open above it. Before, it went on
+  recording and speaking behind that page.
+- The voice download gives up on a silent connection after 30 seconds and can be
+  tried again.
+
 ### Productions, cast and accounts
 - Invites survive signing in, signing up and confirming the email.
-- An invite link opens once and leaves open work alone. On iPhone, a link that
-  starts the app is no longer lost.
+- An invite link opens once and leaves open work alone: joining asks before it
+  closes a rehearsal, an import or the editor. On iPhone, a link that starts the
+  app is no longer lost.
 - When the server ends a session, for example after a password reset, the app
   says so and asks you to sign in. A rehearsal, recording or edit that is open
   stays open until you leave it, and nothing on the device is lost.
@@ -121,7 +193,11 @@ Fixes from the full review of build 168. What was done for each finding is in
 - Deleting a production is fast, also with thousands of recordings.
 - The server checks more strictly what an app or web page may write, and two
   productions that are saved at the same moment cannot affect each other.
-- Deleting your account always removes your own recordings.
+- Deleting your account removes your own recordings too. Files the app cannot
+  remove right away stay on a list on the server.
+- Renaming or merging a character moves every actor with it, also those this
+  device has not seen yet and when you leave the screen at once.
+- Picking a contact keeps the phone number or email already typed.
 - One line editor on phone and tablet, with Undo for deleting, splitting,
   merging and renaming. Import can be cancelled and is not discarded by
   accident.
@@ -132,6 +208,12 @@ Fixes from the full review of build 168. What was done for each finding is in
 - Finished lines are saved while you type the next one, and the page recognises
   its own save when the answer was lost.
 - "Edit line" always changes the line it was opened for.
+- Split keeps every word of the line. Merge joins only lines of the same
+  character that you can see, and keeps the direction of the second one.
+- Edits given up with "Load from Cloud" are no longer saved afterwards.
+- The import finds far more names and keeps whole speeches, much like the app.
+  It says so when it had to leave out a large part of a file.
+- On a phone, the last buttons of a page are no longer behind the toolbar.
 - Renaming or merging a character also changes the part in the cast.
 - Importing a script again keeps scene names and notes, also with new acts, and
   a long, very different script no longer freezes the page.
@@ -139,6 +221,10 @@ Fixes from the full review of build 168. What was done for each finding is in
 - The page loads one fixed version of its outside script and refuses any other.
 
 ### Project
+- `scripts/check.sh` also passes on a Mac. Three app tests are skipped there and
+  run in CI on Linux.
+- The Supabase commands in `docs/RELEASING.md` name the live project
+  (`--remote`); version 3 of the tool uses a local database otherwise.
 - CI compiles iOS and Android and runs the Flutter, Python, database and web
   editor tests. The native iOS and macOS tests and the tests that need a device
   still have to be run by hand.
@@ -155,6 +241,16 @@ Fixes from the full review of build 168. What was done for each finding is in
 - The privacy policy, support page and store texts say what is really processed
   on the device, what the cast can see, and what the phone's own speech services
   may receive.
+
+### Not verified
+- The merged rehearsal and quiet-speaker code has been installed on a phone but
+  not tried in a rehearsal.
+- Account deletion has not been run against the real storage service, and the
+  web editor has not been tried since it was deployed.
+- Password reset emails open the reset form only once its address is allowed in
+  the Supabase dashboard (`docs/RELEASING.md`, step 4).
+- CI has not run on this build's commit. The same checks passed on the Mac.
+- Android has not been built or shipped from it.
 
 ## 0.1.1+171 — 2026-10-11 (TestFlight)
 
