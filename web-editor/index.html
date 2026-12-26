@@ -2193,6 +2193,13 @@ function togglePassword(button) {
   button.setAttribute('aria-label', show ? 'Hide password' : 'Show password');
 }
 
+/// Nobody at this browser can read or use the password after this.
+function clearPassword() {
+  const input = document.getElementById('auth-password');
+  input.value = '';
+  if (input.type !== 'password') togglePassword(document.querySelector('[data-toggle-password="auth-password"]'));
+}
+
 /// Check URL for ?production=ID and auto-open that production after login.
 async function autoOpenFromUrl() {
   const id = new URLSearchParams(window.location.search).get('production');
@@ -2243,6 +2250,7 @@ async function doAuth() {
       return;
     }
     currentUser = user;
+    clearPassword();
     if (!await autoOpenFromUrl()) await showProductionScreen();
   } catch (e) {
     if (e?.code === 'email_not_confirmed') showCheckEmail(email); // offers a new link
@@ -2307,6 +2315,8 @@ async function doSignOut() {
   if (browserSession) await sb.auth.signOut({ scope: 'local' });
   sessionLost = false;
   sessionAsked = false;
+  document.getElementById('auth-email').value = '';
+  clearPassword();
   showScreen('auth-screen');
 }
 

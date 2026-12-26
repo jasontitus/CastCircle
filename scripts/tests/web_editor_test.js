@@ -1417,6 +1417,22 @@ test('a changed session is noticed before saving, also without an announcement',
   assert.equal(await page.textContent('#user-email-display'), 'actor@example.com');
 });
 
+test('the sign-in form is empty for the next person', async () => {
+  const page = await visit(new Server(), { user: null });
+  await page.fill('#auth-email', DIRECTOR.email);
+  await page.fill('#auth-password', 'correct horse battery');
+  await page.click('[data-toggle-password="auth-password"]');
+  await page.click('#auth-submit');
+  await page.waitForSelector('#production-screen', { state: 'visible' });
+  assert.equal(await page.inputValue('#auth-password'), '');
+  await page.click('#btn-signout-production');
+  await page.waitForSelector('#auth-screen', { state: 'visible' });
+  assert.equal(await page.inputValue('#auth-email'), '');
+  assert.equal(await page.inputValue('#auth-password'), '');
+  assert.equal(await page.getAttribute('#auth-password', 'type'), 'password');
+  assert.equal(await page.textContent('[data-toggle-password="auth-password"]'), 'Show');
+});
+
 test('signing out in another tab keeps the open script', async () => {
   const server = new Server();
   const page = await visit(server);
