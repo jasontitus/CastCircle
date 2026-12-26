@@ -217,4 +217,35 @@ void main() {
     await app.close();
     await backend.signOut(tester);
   });
+
+  testWidgets('what is recorded while the app is away during a sync arrives', (
+    tester,
+  ) async {
+    final answer = Completer<Object?>();
+    var first = true;
+    final rows = backend.tables['recordings']!;
+    backend.tables['recordings'] = (request) {
+      if (!first) return rows(request);
+      first = false;
+      return answer.future;
+    };
+    final app = await open(tester, 5);
+    await goAway(tester);
+    castmateRecords('away1');
+    await comeBack(tester);
+    await app.settle();
+    expect(takes(app), isEmpty);
+    // The list as it was before.
+    answer.complete(<Object?>[]);
+    await app.settle();
+    expect(takes(app), {'away1'});
+
+    // Once is enough.
+    final before = reads;
+    network.add([ConnectivityResult.wifi]);
+    await app.settle();
+    expect(reads, before);
+    await app.close();
+    await backend.signOut(tester);
+  });
 }

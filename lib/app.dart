@@ -238,6 +238,9 @@ class _CastCircleAppState extends ConsumerState<CastCircleApp>
   /// The production whose recordings are being synced, as its epoch.
   int? _syncingEpoch;
   bool _syncAgain = false;
+
+  /// The app was away or offline since the last sync began.
+  bool _missedEvents = false;
   DateTime? _syncedAt;
   static const _syncStaysFresh = Duration(seconds: 30);
   bool _wasAway = false;
@@ -458,21 +461,22 @@ class _CastCircleAppState extends ConsumerState<CastCircleApp>
       _wasAway = true;
     } else if (state == AppLifecycleState.resumed && _wasAway) {
       _wasAway = false;
-      _syncedAt = null;
+      _missedEvents = true;
       unawaited(_syncRecordings(quiet: true));
     }
   }
 
   void _onNetworkChanged(List<ConnectivityResult> results) {
     if (results.every((result) => result == ConnectivityResult.none)) {
-      _syncedAt = null;
+      _missedEvents = true;
     } else {
       unawaited(_syncRecordings(quiet: true));
     }
   }
 
   /// Sync the recordings of the open production, unless that was done just
-  /// now. While it is going on, a second wish means: again, if this one fails.
+  /// now. While it is going on, a second wish means: again, if this one fails
+  /// or may have read the list too early.
   Future<void> _syncRecordings({bool quiet = false}) async {
     final id = ref.read(currentProductionProvider)?.id;
     if (id == null) return;
@@ -482,11 +486,14 @@ class _CastCircleAppState extends ConsumerState<CastCircleApp>
       return;
     }
     final last = _syncedAt;
-    if (last != null && DateTime.now().difference(last) < _syncStaysFresh) {
+    if (last != null &&
+        !_missedEvents &&
+        DateTime.now().difference(last) < _syncStaysFresh) {
       return;
     }
     _syncingEpoch = epoch;
     _syncAgain = false;
+    _missedEvents = false;
     final runToken = activateRecordingProduction(id);
     var complete = false;
     // Load this production's local recordings BEFORE the cloud sync runs, or
@@ -509,7 +516,9 @@ class _CastCircleAppState extends ConsumerState<CastCircleApp>
     if (!mounted || epoch != _productionEpoch) return;
     _syncingEpoch = null;
     _syncedAt = complete ? DateTime.now() : null;
-    if (!complete && _syncAgain) unawaited(_syncRecordings(quiet: true));
+    if (_syncAgain && (_missedEvents || !complete)) {
+      unawaited(_syncRecordings(quiet: true));
+    }
   }
 
   Future<void> _setupDeepLinks() async {
