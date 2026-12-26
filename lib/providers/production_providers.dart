@@ -178,6 +178,43 @@ Future<void> _showJoinCode(
   return container.read(productionsProvider.notifier).reload();
 }
 
+/// Store and show a join code that was changed, here or on another device.
+Future<void> adoptJoinCode(
+  ProviderContainer container,
+  String productionId,
+  String joinCode,
+) async {
+  final repository = container.read(productionRepositoryProvider);
+  final stored = await repository.getProduction(productionId);
+  if (stored == null || stored.joinCode == joinCode) return;
+  await repository.setJoinCode(productionId, joinCode);
+  await _showJoinCode(container, productionId, joinCode);
+}
+
+/// Ask the server for the join code, which may have been changed on another
+/// device or on the web page. Keeps the known one when that fails.
+Future<void> refreshJoinCode(
+  ProviderContainer container,
+  String productionId,
+) async {
+  try {
+    final repository = container.read(productionRepositoryProvider);
+    final before = (await repository.getProduction(productionId))?.joinCode;
+    final code = await SupabaseService.instance.fetchJoinCode(productionId);
+    // Changed here in the meantime: the answer may be older than that.
+    final now = (await repository.getProduction(productionId))?.joinCode;
+    if (code == null || code.isEmpty || now != before) return;
+    await adoptJoinCode(container, productionId, code);
+  } catch (error, stack) {
+    DebugLogService.instance.logError(
+      LogCategory.network,
+      'Join code refresh failed',
+      error,
+      stack,
+    );
+  }
+}
+
 /// Send the voice style and dialect chosen before the production was online.
 /// When it fails, Voices offers to try again.
 Future<void> _sendVoiceSettings(String productionId) async {
@@ -1535,8 +1572,9 @@ String? Function(String lineId) _speakerLookup(WidgetRef ref) {
 /// A reinstall / new device used to show an EMPTY home screen forever — the
 /// memberships and productions exist in Supabase but nothing ever fetched
 /// them (actors had to re-enter join codes; organizers had no recovery path
-/// at all). Merges cloud productions the local DB doesn't have; never
-/// overwrites local rows. Safe to call on every home-screen load.
+/// at all). Merges cloud productions the local DB doesn't have. Of the others
+/// it only takes over a changed join code. Safe to call on every home-screen
+/// load.
 Future<void> restoreCloudProductions(WidgetRef ref) async {
   final supa = SupabaseService.instance;
   if (!supa.isInitialized || !supa.isSignedIn) return;
@@ -1546,10 +1584,14 @@ Future<void> restoreCloudProductions(WidgetRef ref) async {
     // put this account's productions into whoever is active by then.
     final userId = supa.currentUser?.id;
     final namespace = ref.read(activeAccountNamespaceProvider);
+    final container = ProviderScope.containerOf(ref.context, listen: false);
+    final knownCodes = {
+      for (final p in ref.read(productionsProvider)) p.id: p.joinCode,
+    };
     final rows = await supa.fetchMyProductions();
     if (rows.isEmpty) return;
     if (supa.currentUser?.id != userId ||
-        ref.read(activeAccountNamespaceProvider) != namespace) {
+        container.read(activeAccountNamespaceProvider) != namespace) {
       DebugLogService.instance.log(
         LogCategory.network,
         'Cloud production restore dropped: the account changed meanwhile',
@@ -1574,9 +1616,22 @@ Future<void> restoreCloudProductions(WidgetRef ref) async {
           ),
         )
         .toList();
+    for (final local in container.read(productionsProvider)) {
+      final code = rows
+          .where((row) => row['id'] == local.id)
+          .map((row) => row['join_code'])
+          .firstOrNull;
+      // A code changed here in the meantime is newer than this answer.
+      if (code is String &&
+          code.isNotEmpty &&
+          code != local.joinCode &&
+          knownCodes[local.id] == local.joinCode) {
+        await adoptJoinCode(container, local.id, code);
+      }
+    }
     if (missing.isEmpty) return;
 
-    await ref.read(productionsProvider.notifier).addAll(missing);
+    await container.read(productionsProvider.notifier).addAll(missing);
     DebugLogService.instance.log(
       LogCategory.network,
       'Cloud production restore complete; restored_count=${missing.length}',

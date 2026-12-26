@@ -429,6 +429,66 @@ class SupabaseService {
     _dlog.log(LogCategory.network, 'Cast member removed from the cloud');
   }
 
+  /// Remove somebody who has joined. When this was their last part, the server
+  /// changes the join code in the same step. Returns the code in force, or null
+  /// from a server that cannot change it yet; the person is removed there too.
+  Future<String?> removeFromProduction({
+    required String productionId,
+    required String castMemberId,
+  }) async {
+    final Object? result;
+    try {
+      result = await _client.rpc(
+        'remove_cast_member',
+        params: {'p_production_id': productionId, 'p_member_id': castMemberId},
+      );
+    } catch (error) {
+      if (!_isMissingFunction(error)) rethrow;
+      await removeCastMember(castMemberId);
+      return null;
+    }
+    // Not removed means already gone, as after a lost reply.
+    if (result is! Map || result['join_code'] is! String) {
+      throw StateError('The cast service returned an invalid response.');
+    }
+    _dlog.log(LogCategory.network, 'Cast member removed from the cloud');
+    return result['join_code'] as String;
+  }
+
+  /// Give a production a new join code. The old one stops working at once;
+  /// whoever has joined stays. Throws [ServerTooOldException] when the server
+  /// cannot do it yet.
+  Future<String> changeJoinCode(String productionId) async {
+    final Object? result;
+    try {
+      result = await _client.rpc(
+        'change_join_code',
+        params: {'p_production_id': productionId},
+      );
+    } catch (error) {
+      if (_isMissingFunction(error)) {
+        throw const ServerTooOldException('change_join_code');
+      }
+      rethrow;
+    }
+    if (result is! String || result.isEmpty) {
+      throw StateError('The join code service returned an invalid response.');
+    }
+    _dlog.log(LogCategory.network, 'Join code changed');
+    return result;
+  }
+
+  /// The join code in force, or null when this account cannot see the
+  /// production.
+  Future<String?> fetchJoinCode(String productionId) async {
+    final row = await _client
+        .from('productions')
+        .select('join_code')
+        .eq('id', productionId)
+        .maybeSingle();
+    return row?['join_code'] as String?;
+  }
+
   /// Recreate a cast row as compensation after a later operation fails.
   ///
   /// The live backend has no organizer-side INSERT policy and no

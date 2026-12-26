@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -14,6 +16,7 @@ import '../../data/database/app_database.dart' show PendingCastInvitationRow;
 import '../../data/models/cast_member_model.dart';
 import '../../data/models/production_models.dart';
 import '../../data/models/script_models.dart';
+import '../../data/models/script_sync_models.dart' show ServerTooOldException;
 import '../../data/models/voice_preset.dart';
 import '../../data/services/contact_picker_service.dart';
 import '../../data/services/debug_log_service.dart';
@@ -92,6 +95,7 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
   bool _castSyncFailed = false;
   int _castSyncGeneration = 0;
   bool _voiceConfigCorrupt = false;
+  bool _changingCode = false;
 
   @override
   void initState() {
@@ -125,6 +129,12 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
       return;
     }
 
+    unawaited(
+      refreshJoinCode(
+        ProviderScope.containerOf(context, listen: false),
+        productionId,
+      ),
+    );
     final generation = ++_castSyncGeneration;
     setState(() => _castSyncing = true);
 
@@ -445,6 +455,14 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
                   tooltip: 'Share code',
                   onPressed: () => _shareJoinCode(joinCode),
                 ),
+                if (canManage)
+                  IconButton(
+                    icon: const Icon(Icons.autorenew),
+                    tooltip: 'Change code',
+                    onPressed: _changingCode
+                        ? null
+                        : () => _changeJoinCode(production),
+                  ),
               ],
             ),
           ),
@@ -1505,14 +1523,23 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
         );
       }
 
-      if (!await _unassignRole(member) || !mounted) return;
+      // The server changes the join code if they have joined in the meantime.
+      final oldCode = production?.joinCode;
+      if (!await _unassignRole(member, changeCode: shared) || !mounted) return;
+      final code = ref.read(currentProductionProvider)?.joinCode;
+      final who = _nameOf(member);
+      final withdrawn = member.characterName.isEmpty
+          ? '$who is no longer invited.'
+          : '$who is no longer invited to play ${member.characterName}.';
       messenger.showAutoToast(
         SnackBar(
           content: Text(
-            member.characterName.isEmpty
-                ? '${_nameOf(member)} is no longer invited.'
-                : '${_nameOf(member)} is no longer invited to play '
-                      '${member.characterName}.',
+            !shared || code == null
+                ? withdrawn
+                : code != oldCode
+                ? '$withdrawn The join code is now $code.'
+                : '$withdrawn If they have the join code, they can still join '
+                      'until you change it.',
           ),
           duration: const Duration(seconds: 6),
           action: SnackBarAction(label: 'Undo', onPressed: undo),
@@ -1540,22 +1567,50 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
         ? ''
         : 'They\'ll no longer play ${member.characterName}. ';
     final who = _nameOf(member);
+    final leaves =
+        !isMe &&
+        otherEntries.isEmpty &&
+        production != null &&
+        !isOnThisDeviceOnly(production);
+    var changeCode = leaves;
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
+        scrollable: true,
         title: Text(
           isMe
               ? 'Stop playing ${member.characterName}?'
               : 'Remove $who from $title?',
         ),
-        content: Text(
-          isMe
-              ? 'Someone else can then take the part.'
-              : keepsParts
-              ? '${stops}They keep their other parts.'
-              : otherEntries.isNotEmpty
-              ? '${stops}They stay in the cast without a part.'
-              : 'They\'ll lose access to this production.',
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              isMe
+                  ? 'Someone else can then take the part.'
+                  : keepsParts
+                  ? '${stops}They keep their other parts.'
+                  : otherEntries.isNotEmpty
+                  ? '${stops}They stay in the cast without a part.'
+                  : 'They\'ll lose access to this production.',
+            ),
+            if (leaves)
+              StatefulBuilder(
+                builder: (context, setChoice) => CheckboxListTile(
+                  contentPadding: const EdgeInsets.only(top: 8),
+                  controlAffinity: ListTileControlAffinity.leading,
+                  title: const Text('Change the join code'),
+                  subtitle: const Text(
+                    'With the old one they could join again. Anyone you '
+                    'invited who hasn\'t joined yet needs the new code.',
+                  ),
+                  value: changeCode,
+                  onChanged: (value) =>
+                      setChoice(() => changeCode = value ?? false),
+                ),
+              ),
+          ],
         ),
         actions: [
           TextButton(
@@ -1569,11 +1624,89 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
         ],
       ),
     );
-    if (confirmed == true && mounted) await _unassignRole(member);
+    if (confirmed != true || !mounted) return;
+    final messenger = ScaffoldMessenger.of(context);
+    final oldCode = production?.joinCode;
+    if (!await _unassignRole(member, changeCode: changeCode)) return;
+    if (!changeCode || !mounted) return;
+    final code = ref.read(currentProductionProvider)?.joinCode;
+    messenger.showAutoToast(
+      SnackBar(
+        content: Text(
+          code != null && code != oldCode
+              ? '$who was removed. The join code is now $code. Send it to '
+                    'anyone who hasn\'t joined yet.'
+              : '$who was removed, but the join code is still the same. They '
+                    'can join again with it until you change it.',
+        ),
+        duration: const Duration(seconds: 8),
+      ),
+    );
   }
 
-  /// Returns whether [member] was removed.
-  Future<bool> _unassignRole(CastMemberModel member) async {
+  Future<void> _changeJoinCode(Production production) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        scrollable: true,
+        title: const Text('Change the join code?'),
+        content: const Text(
+          'The old code stops working, and so do the invitations you have '
+          'already sent. Everyone who has joined stays in the cast.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Change'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    final messenger = ScaffoldMessenger.of(context);
+    final container = ProviderScope.containerOf(context, listen: false);
+    setState(() => _changingCode = true);
+    String message;
+    try {
+      final code = await SupabaseService.instance.changeJoinCode(production.id);
+      await adoptJoinCode(container, production.id, code);
+      message = 'The join code is now $code.';
+    } on ServerTooOldException catch (error) {
+      message = '$error';
+    } catch (error, stack) {
+      DebugLogService.instance.logError(
+        LogCategory.network,
+        'Changing the join code failed',
+        error,
+        stack,
+      );
+      // Only the reply may have been lost.
+      await refreshJoinCode(container, production.id);
+      final code = container.read(currentProductionProvider);
+      message =
+          code?.id == production.id && code?.joinCode != production.joinCode
+          ? 'The join code is now ${code?.joinCode}.'
+          : 'Couldn\'t change the join code. Check your connection and try '
+                'again.';
+    } finally {
+      if (mounted) setState(() => _changingCode = false);
+    }
+    messenger.showAutoToast(
+      SnackBar(content: Text(message), duration: const Duration(seconds: 6)),
+    );
+  }
+
+  /// Returns whether [member] was removed. With [changeCode], the join code
+  /// changes too if nothing is left of them in the cast.
+  Future<bool> _unassignRole(
+    CastMemberModel member, {
+    bool changeCode = false,
+  }) async {
+    final container = ProviderScope.containerOf(context, listen: false);
     final who = member.displayName.isNotEmpty ? member.displayName : 'Actor';
     final supa = SupabaseService.instance;
     final production = ref.read(currentProductionProvider);
@@ -1602,7 +1735,17 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
     if (production != null && !isOnThisDeviceOnly(production)) {
       try {
         if (!supa.isSignedIn) throw StateError('Not signed in');
-        await supa.removeCastMember(member.id);
+        if (changeCode) {
+          final code = await supa.removeFromProduction(
+            productionId: production.id,
+            castMemberId: member.id,
+          );
+          if (code != null) {
+            await adoptJoinCode(container, production.id, code);
+          }
+        } else {
+          await supa.removeCastMember(member.id);
+        }
       } catch (error, stack) {
         DebugLogService.instance.logError(
           LogCategory.network,
@@ -1611,6 +1754,8 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
           stack,
         );
         final gone = await _isGoneFromServer(production.id, member.id);
+        // They may be gone because only the reply was lost.
+        if (gone) await refreshJoinCode(container, production.id);
         if (!mounted) return false;
         if (gone) {
           await cast.remove(member.id);

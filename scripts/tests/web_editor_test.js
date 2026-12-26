@@ -54,6 +54,7 @@ const FUNCTIONS = {
   delete_recording_metadata: ['p_production_id', 'p_line_id', 'p_user_id', 'p_audio_url', 'p_object_name'],
   claim_recording_cleanup: ['p_production_id', 'p_requested_by'],
   complete_recording_cleanup: ['p_cleanup_id'],
+  remove_cast_member: ['p_production_id', 'p_member_id'], // only when migrated
 };
 const fail = (message, code = 'P0001', details = null) => { throw { message, code, details }; };
 
@@ -182,7 +183,8 @@ class Server {
     const signature = [...(FUNCTIONS[name] || [])];
     if (name === 'replace_script' && this.migrated) signature.push('p_base_revision?', 'p_remove_recorded?');
     const known = signature.map(a => a.replace('?', ''));
-    if (!signature.length || Object.keys(args).some(a => !known.includes(a)) ||
+    const missing = name === 'remove_cast_member' && !this.migrated;
+    if (missing || !signature.length || Object.keys(args).some(a => !known.includes(a)) ||
         signature.some(a => !a.endsWith('?') && !(a in args))) {
       fail(`Could not find the function public.${name}(${Object.keys(args).join(', ')}) in the schema cache`, 'PGRST202');
     }
@@ -248,6 +250,19 @@ class Server {
     const row = Object.assign(this.addMember(null, args.p_character_name, args.p_display_name), args.p_id && { id: args.p_id }, { contact_info: args.p_contact_info });
     this.writes.push('create_cast_invitation');
     return row;
+  }
+
+  remove_cast_member({ p_production_id, p_member_id }, user) {
+    const production = this.production(p_production_id);
+    if (production?.organizer_id !== user.id) fail('Only the production organizer may remove cast members');
+    const member = this.cast_members.find(m => m.id === p_member_id && m.production_id === p_production_id);
+    this.cast_members = this.cast_members.filter(m => m !== member);
+    if (member?.user_id && !this.cast_members.some(m => m.production_id === p_production_id && m.user_id === member.user_id)) {
+      production.join_code = 'NEW567';
+      this.writes.push('remove_cast_member');
+    }
+    if (this.loseReply) { this.loseReply = false; fail('Failed to fetch', ''); }
+    return { removed: !!member, join_code: production.join_code };
   }
 
   lookup_production_by_join_code({ lookup_code }) {
@@ -862,6 +877,60 @@ test('inviting and removing a cast member', async () => {
   assert.equal(server.cast_members.length, 0);
 });
 
+testBoth('removing somebody who has joined changes the join code', async server => {
+  const page = await visit(server);
+  server.addMember(ACTOR, 'HAMLET', 'Ann');
+  server.addMember(ACTOR, 'OPHELIA', 'Ann');
+  await openPlay(page);
+  await page.click('[data-nav=cast]');
+  await page.waitForSelector('.cast-member-item');
+  // One of two parts: she stays, and so does the code.
+  await page.click('[data-remove-member]');
+  await waitForToast(page, 'Removed');
+  assert.equal(server.production(PLAY).join_code, 'ABC234');
+  assert.doesNotMatch(page.dialogs.at(-1), /join code/);
+  await page.waitForFunction(() => document.querySelectorAll('.cast-member-item').length === 1);
+  await page.click('[data-remove-member]');
+  assert.match(page.dialogs.at(-1), /join code changes/);
+  await waitForToast(page, server.migrated ? 'is now NEW567' : 'still the same');
+  assert.equal(server.cast_members.length, 0);
+  const code = server.migrated ? 'NEW567' : 'ABC234';
+  await page.waitForFunction(c => document.getElementById('cast-join-code').textContent === c, code);
+  assert.equal(await page.textContent('#topbar-join-code'), code);
+  assert.match(await page.textContent('#cast-share-link'), new RegExp(code));
+});
+
+testBoth('removing an invitation says that the join code still works', async server => {
+  const page = await visit(server);
+  server.addMember({ id: null }, 'HAMLET', 'Ann');
+  server.addMember({ id: null }, 'OPHELIA', 'Bob');
+  await openPlay(page);
+  await page.click('[data-nav=cast]');
+  await page.waitForSelector('.cast-member-item');
+  await page.click('[data-remove-member]');
+  await waitForToast(page, 'can still join');
+  assert.equal(server.production(PLAY).join_code, 'ABC234');
+  await page.waitForFunction(() => document.querySelectorAll('.cast-member-item').length === 1);
+  if (!server.migrated) return;
+  // Bob joined after the list was loaded.
+  server.cast_members[0].user_id = ACTOR.id;
+  await page.click('[data-remove-member]');
+  await waitForToast(page, 'is now NEW567');
+  assert.equal(await page.textContent('#topbar-join-code'), 'NEW567');
+});
+
+test('the new join code is shown also when the answer to a removal got lost', async () => {
+  const server = new Server();
+  server.addMember(ACTOR, 'HAMLET', 'Ann');
+  const page = await visit(server);
+  await openPlay(page);
+  await page.click('[data-nav=cast]');
+  await page.waitForSelector('.cast-member-item');
+  server.loseReply = true;
+  await page.click('[data-remove-member]');
+  await page.waitForFunction(() => document.getElementById('cast-join-code').textContent === 'NEW567');
+});
+
 test('joining with a code shows only free parts, and the script is read-only', async () => {
   const server = new Server();
   server.addMember({ id: randomUUID() }, 'OPHELIA', 'Taken');
@@ -1346,6 +1415,22 @@ test('a changed session is noticed before saving, also without an announcement',
   await page.waitForSelector('#production-screen', { state: 'visible' });
   assert.match(page.dialogs[0], /aren't saved/);
   assert.equal(await page.textContent('#user-email-display'), 'actor@example.com');
+});
+
+test('the sign-in form is empty for the next person', async () => {
+  const page = await visit(new Server(), { user: null });
+  await page.fill('#auth-email', DIRECTOR.email);
+  await page.fill('#auth-password', 'correct horse battery');
+  await page.click('[data-toggle-password="auth-password"]');
+  await page.click('#auth-submit');
+  await page.waitForSelector('#production-screen', { state: 'visible' });
+  assert.equal(await page.inputValue('#auth-password'), '');
+  await page.click('#btn-signout-production');
+  await page.waitForSelector('#auth-screen', { state: 'visible' });
+  assert.equal(await page.inputValue('#auth-email'), '');
+  assert.equal(await page.inputValue('#auth-password'), '');
+  assert.equal(await page.getAttribute('#auth-password', 'type'), 'password');
+  assert.equal(await page.textContent('[data-toggle-password="auth-password"]'), 'Show');
 });
 
 test('signing out in another tab keeps the open script', async () => {

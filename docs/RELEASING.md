@@ -87,8 +87,8 @@ git rev-parse HEAD       # write it down; compare it with the green CI run
 
    The dashboard may also have daily backups (Database → Backups). Neither
    includes the recorded audio files.
-2. **Apply the migrations**, all three together, before shipping the next app
-   build. Check first what would be applied:
+2. **Apply the migrations**, all four together with one `db push`, before
+   shipping the next app build. Check first what would be applied:
 
    ```bash
    supabase migration list
@@ -99,12 +99,14 @@ git rev-parse HEAD       # write it down; compare it with the green CI run
 
    - `20261010130000_account_deletion.sql`
    - `20261222120000_script_sync_and_accounts.sql`
+   - `20261226090000_change_join_code.sql`
    - `20261227120000_one_account_deletion.sql`
 
    If others are, or if a command reports an error, stop and find out why
-   before going on. Each one is applied completely or not at all. **Never stop
-   between the second and the third**: the second alone makes account deletion
-   leave other people's audio behind without an error. Otherwise:
+   before going on. Each one is applied completely or not at all. **Do not stop
+   before the last one**: from the second on, account deletion leaves other
+   people's audio behind without an error until the fourth is applied.
+   Otherwise:
 
    ```bash
    supabase db push
@@ -118,9 +120,9 @@ git rev-parse HEAD       # write it down; compare it with the green CI run
    for a disaster, and to look up what a row was before.
 
    Build 168 keeps working against the new database. The next build also works
-   against the old one, but without account deletion and the protection
-   against two people overwriting each other's script. So there is no hurry
-   between this step and the last one.
+   against the old one, but without account deletion, a new join code and the
+   protection against two people overwriting each other's script. So there is
+   no hurry between this step and the last one.
 3. **Raise Max rows** in the Supabase dashboard (Project Settings → Data API)
    from 1000 to 10000. Installed builds up to 168 load a script in one
    request, so a longer script arrives cut short.

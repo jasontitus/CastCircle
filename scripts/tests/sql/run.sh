@@ -41,11 +41,12 @@ sql() { "$bin/psql" -X -q -v ON_ERROR_STOP=1 "$@"; }
 # Migrations run as postgres, like `supabase db push`.
 migrate() { PGUSER=postgres sql -d "$1" -f "$2" >/dev/null; }
 
-latest="$repo/supabase/migrations/20261222120000_script_sync_and_accounts.sql"
+# The first migration after build 168. "before" is the schema until then.
+first_new="$repo/supabase/migrations/20261222120000_script_sync_and_accounts.sql"
 sql -d postgres -c 'create database cc'
 sql -d cc -f "$here/supabase_stub.sql"
 for file in "$repo"/supabase/migrations/*.sql; do
-  [[ "$file" == "$latest" ]] && sql -d postgres -c 'create database before template cc'
+  [[ "$file" == "$first_new" ]] && sql -d postgres -c 'create database before template cc'
   migrate cc "$file" || { echo "✗ migration failed: $file" >&2; exit 1; }
 done
 sql -d cc -f "$here/helpers.sql" >/dev/null
@@ -59,13 +60,13 @@ for file in "$here"/cases/*.sql; do
   echo "✓ $name"
 done
 
-# Upgrade: data written under the previous schema, then the migration, twice.
+# Upgrade: data written under the previous schema, then each migration, twice.
 sql -d before -f "$here/helpers.sql" >/dev/null
 sql -d before -f "$here/upgrade_before.sql" >/dev/null
-for _ in 1 2; do
-  for file in "$repo"/supabase/migrations/*.sql; do
-    [[ "$file" < "$latest" ]] || migrate before "$file"
-  done
+for file in "$repo"/supabase/migrations/*.sql; do
+  [[ "$file" < "$first_new" ]] && continue
+  migrate before "$file"
+  migrate before "$file"
 done
 sql -d before -f "$here/upgrade_after.sql" >/dev/null || { echo "✗ upgrade" >&2; exit 1; }
 echo "✓ upgrade with existing data, applied twice"
