@@ -2303,10 +2303,14 @@ class ScriptParser {
       var line = lines[i].trim();
       // "Enter FAUSTUS, a HORSE-COURSER," / "and MEPHISTOPHILIS."
       while (_isEnterExitLine(line) &&
-          _unfinishedEntranceRe.hasMatch(line) &&
+          !_addressRe.hasMatch(line) &&
+          line.length < maxLength * 2 &&
           i + 1 < lines.length) {
         final next = lines[i + 1].trim();
-        if (_isNoise(next, allowNumberedFurniture: false) ||
+        if (!_goesOn(line, next) ||
+            _isNoise(next, allowNumberedFurniture: false) ||
+            _addressRe.hasMatch(next) ||
+            RegExp(r'[?!]').hasMatch(next) ||
             _isEnterExitLine(next) ||
             RegExp(r'^[(\[]').hasMatch(next) ||
             _actHeaderRe.hasMatch(next) ||
@@ -2349,11 +2353,38 @@ class ScriptParser {
     return result;
   }
 
-  /// An entrance that goes on: it stops at a comma or a small word, or it
-  /// fills the line and has no period.
+  /// An entrance that stops at a comma or a small word goes on below.
   static final _unfinishedEntranceRe = RegExp(
-    r'(?:[,;]|\b(?:and|with|a|an|the|of|in|at|to|from|by|his|her|their)'
-    r'|^.{44,}[^.!?:\])_])$',
+    r'(?:[,;]|\b(?:and|with|a|an|the|of|in|at|to|from|by|his|her|their))$',
+  );
+  static final _fullLineRe = RegExp(r'^.{44,}[^.!?:\])_]$');
+
+  /// Whether the entrance on [line] goes on in [next]. One that fills its line
+  /// and has no period does when a sentence or a list of names goes on there,
+  /// not when a new line of verse starts.
+  static bool _goesOn(String line, String next) {
+    if (_unfinishedEntranceRe.hasMatch(line)) return true;
+    if (!_fullLineRe.hasMatch(line) || next.isEmpty) return false;
+    if (!_upperCaseStartRe.hasMatch(next)) return true;
+    if (_verseStartRe.hasMatch(next)) return false;
+    final words = next.split(' ');
+    final capitals = words.where((w) => _upperCaseStartRe.hasMatch(w)).length;
+    return words.first == words.first.toUpperCase() ||
+        capitals * 10 >= words.length * 3;
+  }
+
+  static final _verseStartRe = RegExp(
+    r'^(?:The|An?|And|But|For|So|Then|That|This|These|Those|There|Here|What'
+    r'|Who|Where|When|Why|How|Is|Are|Was|To|In|On|At|Of|If|As|With|By|From'
+    r'|It|He|She|They|His|Her|O|Oh|Nay|Ay|Yes|No|Not|Good|Now|Come|Go)\b',
+  );
+  static final _upperCaseStartRe = RegExp(r'^\p{Lu}', unicode: true);
+
+  /// Somebody talks to somebody, so it is no direction: "Exit with me, and".
+  static final _addressRe = RegExp(
+    r"\b(?:I(?=['’]| [a-z])"
+    r'|(?:[Mm]e|[Mm]y|[Mm]ine|[Yy]ou|[Yy]ours?|[Ww]e|[Uu]s|[Oo]ur|[Tt]hou'
+    r'|[Tt]hee|[Tt]hy|[Tt]hine)\b)',
   );
 
   static final _cueWithOpenParenRe = RegExp(r'^([^(\[]{2,50}?)\.?\s*\([^)]*$');
@@ -2610,7 +2641,8 @@ class ScriptParser {
       }
 
       // Enter/Exit/Exeunt stage directions (common in Shakespeare texts)
-      if (_isEnterExitLine(cleaned)) {
+      if (_isEnterExitLine(cleaned) &&
+          (currentCharacter.isEmpty || !_addressRe.hasMatch(cleaned))) {
         flushDialogue();
         dialogueParts = [''];
         addStageDirection(cleaned);

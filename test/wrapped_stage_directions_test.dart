@@ -268,6 +268,35 @@ WAGNER. Sir?
       );
     });
 
+    test('leaves the speech below it alone when it has no period', () {
+      const players = 'Enter ROSENCRANTZ and GUILDENSTERN with the Players';
+      for (final speech in [
+        'The king is come unto the castle gate',
+        'How now, my lords? What news',
+        "We'll have to be off; it's nearly time.",
+      ]) {
+        expect(
+          linesOf(
+            'HAMLET. Who comes here?\n$players\n$speech\nHORATIO. Hush.\n'
+            'HAMLET. Ah.\nHORATIO. So.\nHAMLET. Good.',
+          ).take(3),
+          ['HAMLET: Who comes here?', players, 'HAMLET: $speech'],
+        );
+      }
+    });
+
+    test('is none when somebody is told to leave', () {
+      expect(
+        linesOf(
+          'HORATIO. It is late.\nExit then with me and leave the castle, and\n'
+          'let them sleep.\nHAMLET. No.\nHORATIO. Why?\nHAMLET. Hush.\n'
+          'HORATIO. So.',
+        ).first,
+        'HORATIO: It is late. Exit then with me and leave the castle, and let '
+        'them sleep.',
+      );
+    });
+
     test('that stops short does not take the next cue', () {
       expect(
         linesOf(
