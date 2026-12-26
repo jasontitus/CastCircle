@@ -122,6 +122,48 @@ Who set this ancient quarrel new abroach?
     });
   });
 
+  group('a speech between two directions is spoken', () {
+    test('with the name on the line above', () {
+      expect(
+        linesOf('''
+MERRIMAN.
+Shall I lay tea here as usual, Miss?
+
+CECILY.
+[Sternly, in a calm voice.] Yes, as usual. [Merriman begins to clear
+table and lay cloth. A long pause.]
+
+RAINA.
+(_carelessly_). Good-night. (_She goes out._)
+
+MERRIMAN.
+[Bows.] [Exit.]
+'''),
+        [
+          'MERRIMAN: Shall I lay tea here as usual, Miss?',
+          'CECILY: [Sternly, in a calm voice.] Yes, as usual. [Merriman begins '
+              'to clear table and lay cloth. A long pause.]',
+          'RAINA: Good-night.',
+          '[Bows.] [Exit.]',
+        ],
+      );
+    });
+
+    test('when nobody is speaking it stays a direction', () {
+      expect(
+        linesOf('ACT I\n[Night.] A garden. [Music.]\nANNA. Hush.\nBEN. Yes.'),
+        ['[Night.] A garden. [Music.]', 'ANNA: Hush.', 'BEN: Yes.'],
+      );
+    });
+
+    test('a scan that closes the bracket wrongly does not make it speech', () {
+      expect(
+        linesOf('ANNA. Hush.\n[BEN enters.) hi? a]\nBEN. Yes.\nANNA. Ah.'),
+        ['ANNA: Hush.', '[BEN enters.) hi? a]', 'BEN: Yes.', 'ANNA: Ah.'],
+      );
+    });
+  });
+
   test('a direction in parentheses behind a name that wraps', () {
     expect(
       linesOf('''

@@ -1972,7 +1972,8 @@ class ScriptParser {
     final leadMatch = RegExp(r'^\(([^)]+)\)\s*(.+)').firstMatch(dialogue);
     if (leadMatch != null) {
       direction = leadMatch.group(1)!.replaceAll(RegExp(r':$'), '').trim();
-      dialogue = leadMatch.group(2)!;
+      // The period belongs to the name: "RAINA." / "(carelessly). Good-night."
+      dialogue = leadMatch.group(2)!.replaceFirst(RegExp(r'^[.:]\s+'), '');
     }
 
     // 2. Trailing parenthetical: "...dialogue. (Direction)"
@@ -2016,6 +2017,29 @@ class ScriptParser {
       r"^(?:Enter|Exit|Exeunt|Re-enter|Manet|Manent|Thunder|Alarum|Flourish|Sennet|Retreat|Hautboys|Trumpets|Cornets)(?:\s|[.,;:!]|$)",
       caseSensitive: false,
     ).hasMatch(line);
+  }
+
+  static final _letterOrDigitRe = RegExp(r'[\p{L}\p{N}]', unicode: true);
+
+  /// Whether [line], which starts with a bracket, is directions and nothing
+  /// else: "(She sits.)", "[Aside.] [Exit.]". Something is spoken in
+  /// "[Sternly.] Yes, as usual. [He clears the table.]".
+  static bool _isOnlyDirections(String line) {
+    final open = line[0];
+    final close = open == '[' ? ']' : ')';
+    if (!line.endsWith(close)) return false;
+    var depth = 0;
+    final outside = StringBuffer();
+    for (final char in line.split('')) {
+      if (char == open) {
+        depth++;
+      } else if (char == close) {
+        if (depth > 0) depth--;
+      } else if (depth == 0) {
+        outside.write(char);
+      }
+    }
+    return !_letterOrDigitRe.hasMatch(outside.toString());
   }
 
   /// Check if a stage direction text indicates a scene transition.
@@ -2464,7 +2488,7 @@ class ScriptParser {
       }
 
       // Standalone stage direction (parenthesized)
-      if (cleaned.startsWith('(') && cleaned.endsWith(')')) {
+      if (cleaned.startsWith('(') && _isOnlyDirections(cleaned)) {
         flushDialogue();
         // Acting editions (e.g. Jon Jory's) continue a speech after a
         // centered parenthetical with NO repeated cue — keep the speaker so
@@ -2486,7 +2510,7 @@ class ScriptParser {
       }
 
       // Bracketed stage direction: [_Exeunt._] or [Exit.]
-      if (cleaned.startsWith('[') && cleaned.endsWith(']')) {
+      if (cleaned.startsWith('[') && _isOnlyDirections(cleaned)) {
         flushDialogue();
         // A speech often continues after a direction with no repeated cue
         // (Macbeth's "Is this a dagger" after [_Exit Servant._], what Faustus
@@ -2522,7 +2546,9 @@ class ScriptParser {
       }
 
       // Orphan stage direction
-      if (currentCharacter.isEmpty && cleaned.startsWith('(')) {
+      if (currentCharacter.isEmpty &&
+          (cleaned.startsWith('(') ||
+              (cleaned.startsWith('[') && cleaned.endsWith(']')))) {
         addStageDirection(cleaned);
       }
     }
