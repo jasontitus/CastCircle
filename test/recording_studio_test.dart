@@ -630,7 +630,12 @@ void main() {
     final app = await openStudio(t);
     await tapTip(app, 'Record');
     expect(find.text('CastCircle needs the microphone'), findsOneWidget);
-    expect(find.textContaining('Open Settings'), findsOneWidget);
+    expect(
+      find.textContaining(
+        Platform.isMacOS ? 'Open System Settings' : 'Open Settings',
+      ),
+      findsOneWidget,
+    );
     await t.tap(find.text('OK'));
     await app.settle();
     recorder.allowed = true;
