@@ -57,10 +57,10 @@ class KokoroMLXPlugin: NSObject {
             let speed = args["speed"] as? Double ?? 1.0
 
             Task {
-                // Request background time so an IN-FLIGHT synthesis can finish
-                // if the app is backgrounded mid-inference. (New synthesis is
-                // refused while backgrounded — GPU work there is a kill; see
-                // KokoroMLXService.synthesize.) UIApplication is
+                // Request background time so an IN-FLIGHT synthesis can store
+                // its audio, or report that it stopped, if the app is
+                // backgrounded mid-inference. This is CPU time only: GPU work
+                // there is a kill; see KokoroGpuGate. UIApplication is
                 // main-actor-only, so hop for begin/end.
                 var bgTask: UIBackgroundTaskIdentifier = .invalid
                 await MainActor.run {

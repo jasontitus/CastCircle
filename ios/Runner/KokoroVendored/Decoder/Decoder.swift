@@ -70,7 +70,7 @@ class Decoder {
     )
   }
 
-  func callAsFunction(asr: MLXArray, F0Curve: MLXArray, N: MLXArray, s: MLXArray) -> MLXArray {
+  func callAsFunction(asr: MLXArray, F0Curve: MLXArray, N: MLXArray, s: MLXArray, checkpoint: () throws -> Void) throws -> MLXArray {
     let F0CurveSwapped = MLX.swappedAxes(F0Curve.reshaped([F0Curve.shape[0], 1, F0Curve.shape[1]]), 2, 1)
     let F0 = MLX.swappedAxes(F0Conv(F0CurveSwapped, conv: MLX.conv1d), 2, 1)
 
@@ -94,6 +94,9 @@ class Decoder {
       }
     }
 
-    return generator(x, s, F0Curve)
+    MLX.eval(x)
+    try checkpoint()
+
+    return try generator(x, s, F0Curve, checkpoint: checkpoint)
   }
 }

@@ -165,10 +165,11 @@ public final class KokoroTTS {
   ///   - language: Target language for pronunciation
   ///   - text: Input text to synthesize
   ///   - speed: Speech speed multiplier (1.0 = normal, >1.0 = faster, <1.0 = slower)
+  ///   - checkpoint: Called between short stages of GPU work; what it throws ends the synthesis
   /// - Returns: Array of audio samples as Float values
   /// - Throws: `KokoroTTSError.tooManyTokens` if text is too long,
   ///           or `G2PProcessorError` if G2P processing fails
-  public func generateAudio(voice: MLXArray, language: Language, text: String, speed: Float = 1.0) throws -> ([Float], [MToken]?) {
+  public func generateAudio(voice: MLXArray, language: Language, text: String, speed: Float = 1.0, checkpoint: () throws -> Void = {}) throws -> ([Float], [MToken]?) {
     // speed divides straight into predicted durations: 0/NaN would produce
     // inf frame counts and a giant (or crashing) alignment allocation. The
     // value arrives unvalidated from the Dart channel.
@@ -208,22 +209,30 @@ public final class KokoroTTS {
       speed: speed
     )
     
+    // predictDurations has evaluated everything up to here.
+    try checkpoint()
+
     // Step 6: Generate aligned encodings
     let alignedEncoding = durationFeatures.transposed(0, 2, 1).matmul(alignmentTarget)
     
     // Step 7: Predict prosody (F0, pitch)
     let (f0Prediction, nPrediction) = prosodyPredictor.F0NTrain(x: alignedEncoding, s: globalStyle)
+    MLX.eval(f0Prediction, nPrediction)
+    try checkpoint()
     
     // Step 8: Encode text for decoder
     let textEncoding = textEncoder(paddedInputIds, inputLengths: inputLengths, m: textMask)
     let asrFeatures = MLX.matmul(textEncoding, alignmentTarget)
+    MLX.eval(asrFeatures)
+    try checkpoint()
     
     // Step 9: Generate audio
-    let audio = decoder(
+    let audio = try decoder(
       asr: asrFeatures,
       F0Curve: f0Prediction,
       N: nPrediction,
-      s: acousticStyle
+      s: acousticStyle,
+      checkpoint: checkpoint
     )[0]
     
     // Try to predict timestamp of each token if G2P processor returns tokens

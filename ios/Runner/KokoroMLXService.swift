@@ -79,39 +79,47 @@ class KokoroMLXService {
 
     // MARK: - Background state
 
-    /// Set from app lifecycle notifications so work already queued on
-    /// `synthQueue` can re-check before submitting GPU work. `applicationState`
-    /// is main-thread-only, so it can't be read from the synth queue directly.
-    private static let bgLock = NSLock()
-    private static var _isBackgrounded = false
-    static var isBackgrounded: Bool {
-        bgLock.lock(); defer { bgLock.unlock() }
-        return _isBackgrounded
-    }
-    private static func setBackgrounded(_ value: Bool) {
-        bgLock.lock(); _isBackgrounded = value; bgLock.unlock()
-    }
+    /// Told about the app lifecycle, asked by the synth queue before and between
+    /// the stages of GPU work. `applicationState` is main-thread-only, so it
+    /// can't be read from the synth queue directly.
+    private static let gpuGate = KokoroGpuGate()
+
+    /// How long going to the background may wait for the running stage. iOS
+    /// allows about five seconds.
+    private static let backgroundWait: TimeInterval = 2
 
     init() {
         observeAppLifecycle()
         // Seed from the current state in case the service is created while
         // the app is already in the background.
         if Thread.isMainThread {
-            Self.setBackgrounded(UIApplication.shared.applicationState == .background)
+            Self.readAppState()
         } else {
-            DispatchQueue.main.async {
-                Self.setBackgrounded(UIApplication.shared.applicationState == .background)
-            }
+            DispatchQueue.main.async { Self.readAppState() }
+        }
+    }
+
+    private static func readAppState() {
+        if UIApplication.shared.applicationState == .background {
+            gpuGate.enterBackground(waitingAtMost: backgroundWait)
+        } else {
+            gpuGate.leaveBackground()
         }
     }
 
     private func observeAppLifecycle() {
+        // iOS allows GPU work until this callback returns, so wait here (on the
+        // main thread) until the synthesis has stopped at its next checkpoint.
         NotificationCenter.default.addObserver(
             forName: UIApplication.didEnterBackgroundNotification,
-            object: nil, queue: nil) { _ in Self.setBackgrounded(true) }
+            object: nil, queue: nil) { _ in
+                if !Self.gpuGate.enterBackground(waitingAtMost: Self.backgroundWait) {
+                    NSLog("KokoroMLX: synthesis still on the GPU while entering the background")
+                }
+            }
         NotificationCenter.default.addObserver(
             forName: UIApplication.willEnterForegroundNotification,
-            object: nil, queue: nil) { _ in Self.setBackgrounded(false) }
+            object: nil, queue: nil) { _ in Self.gpuGate.leaveBackground() }
     }
 
     // MARK: - Model lifecycle
@@ -241,20 +249,30 @@ class KokoroMLXService {
                     continuation.resume(throwing: KokoroError.cancelled)
                     return
                 }
-                if Self.isBackgrounded {
+                guard Self.gpuGate.begin() else {
                     NSLog("KokoroMLX: app backgrounded before queued synthesis ran — skipping GPU work")
                     continuation.resume(throwing: KokoroError.backgrounded)
                     return
                 }
 
                 do {
-                    let (audioSamples, _) = try ttsEngine.generateAudio(
-                        voice: voiceEmbedding,
-                        language: language,
-                        text: text,
-                        speed: speed
-                    )
-                    Stream.gpu.synchronize()
+                    let audioSamples: [Float]
+                    do {
+                        defer { Self.gpuGate.end() }
+                        (audioSamples, _) = try ttsEngine.generateAudio(
+                            voice: voiceEmbedding,
+                            language: language,
+                            text: text,
+                            speed: speed,
+                            checkpoint: {
+                                guard Self.gpuGate.mayContinue else {
+                                    NSLog("KokoroMLX: app backgrounded during synthesis — stopping GPU work")
+                                    throw KokoroError.backgrounded
+                                }
+                            }
+                        )
+                        Stream.gpu.synchronize()
+                    }
                     guard !audioSamples.isEmpty else {
                         throw KokoroError.emptyAudio
                     }
@@ -563,6 +581,56 @@ final class KokoroRequestGate {
         lock.lock()
         defer { lock.unlock() }
         return !invalidatedGroups.contains(group)
+    }
+}
+
+/// Keeps GPU work out of the background, where iOS rejects it and MLX then ends
+/// the app. Work asks [mayContinue] between its stages; entering the background
+/// waits for the stage that is running.
+final class KokoroGpuGate {
+    private let condition = NSCondition()
+    private var backgrounded = false
+    private var working = false
+
+    /// False while in the background. Otherwise the caller owes an [end].
+    func begin() -> Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        guard !backgrounded else { return false }
+        working = true
+        return true
+    }
+
+    var mayContinue: Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        return !backgrounded
+    }
+
+    func end() {
+        condition.lock()
+        defer { condition.unlock() }
+        working = false
+        condition.broadcast()
+    }
+
+    /// Returns whether the GPU work has stopped.
+    @discardableResult
+    func enterBackground(waitingAtMost limit: TimeInterval) -> Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        backgrounded = true
+        let deadline = Date(timeIntervalSinceNow: limit)
+        while working {
+            guard condition.wait(until: deadline) else { return !working }
+        }
+        return true
+    }
+
+    func leaveBackground() {
+        condition.lock()
+        defer { condition.unlock() }
+        backgrounded = false
     }
 }
 

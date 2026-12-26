@@ -144,7 +144,7 @@ class Generator {
     )
   }
 
-  func callAsFunction(_ x: MLXArray, _ s: MLXArray, _ F0Curve: MLXArray) -> MLXArray {
+  func callAsFunction(_ x: MLXArray, _ s: MLXArray, _ F0Curve: MLXArray, checkpoint: () throws -> Void) throws -> MLXArray {
     var f0New = F0Curve[.newAxis, 0..., 0...].transposed(0, 2, 1)
     f0New = f0Upsample(f0New)
 
@@ -182,6 +182,8 @@ class Generator {
         }
       }
       newX = xs! / numKernels
+      MLX.eval(newX)
+      try checkpoint()
     }
     
     newX = LeakyReLU(negativeSlope: 0.01)(newX)

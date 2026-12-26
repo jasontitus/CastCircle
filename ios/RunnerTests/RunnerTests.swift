@@ -107,6 +107,26 @@ class RunnerTests: XCTestCase {
         }
     }
 
+    func testKokoroGpuGateWaitsForTheRunningStage() {
+        let gate = KokoroGpuGate()
+        XCTAssertTrue(gate.begin())
+        let stopped = expectation(description: "stopped at a checkpoint")
+        DispatchQueue.global().async {
+            while gate.mayContinue { usleep(1_000) }
+            gate.end()
+            stopped.fulfill()
+        }
+        XCTAssertTrue(gate.enterBackground(waitingAtMost: 5))
+        XCTAssertFalse(gate.begin())
+        wait(for: [stopped], timeout: 5)
+
+        gate.leaveBackground()
+        XCTAssertTrue(gate.begin())
+        XCTAssertTrue(gate.mayContinue)
+        // A stage that never ends must not hold the app back.
+        XCTAssertFalse(gate.enterBackground(waitingAtMost: 0.05))
+    }
+
     func testKokoroRequestGateKeepsSiblingsAndCancelsOnlyOlderGroups() {
         let gate = KokoroRequestGate()
 
