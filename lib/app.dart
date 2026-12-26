@@ -9,6 +9,7 @@ import 'package:flutter_riverpod/legacy.dart';
 import 'package:go_router/go_router.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'core/theme/app_theme.dart';
+import 'core/work_pages.dart';
 import 'data/repositories/production_repository.dart'
     show guestAccountNamespace;
 import 'data/services/debug_log_service.dart';
@@ -221,16 +222,6 @@ class CastCircleApp extends ConsumerStatefulWidget {
   ConsumerState<CastCircleApp> createState() => _CastCircleAppState();
 }
 
-/// Pages with work that would be lost if they closed by themselves: a take, a
-/// line being typed, a script being read in.
-const _workPages = {
-  '/rehearsal',
-  '/recording-studio',
-  '/import',
-  '/editor',
-  '/cast-setup',
-};
-
 class _CastCircleAppState extends ConsumerState<CastCircleApp> {
   StreamSubscription<PendingJoin>? _deepLinkSub;
   StreamSubscription<AuthState>? _authSub;
@@ -330,10 +321,7 @@ class _CastCircleAppState extends ConsumerState<CastCircleApp> {
       _sessionEnded = false; // signed out on purpose in the meantime
       return;
     }
-    if (ref.read(deletingAccountProvider) ||
-        _pages.currentConfiguration.matches.any(
-          (page) => _workPages.contains(page.matchedLocation),
-        )) {
+    if (ref.read(deletingAccountProvider) || openWorkPage(_pages) != null) {
       return;
     }
     _sessionEnded = false;
@@ -431,6 +419,11 @@ class _CastCircleAppState extends ConsumerState<CastCircleApp> {
 
     final router = ref.read(_routerProvider);
     if (ref.read(pendingJoinProvider) != null) {
+      // Going there would close the work of a guest whose session arrives late.
+      if (wasPassed && openWorkPage(_pages) != null) {
+        _openJoin();
+        return;
+      }
       // Restored sessions and email-confirmation auth events do not pass
       // through AuthScreen's submit handler, but must honor the same pending
       // deep link instead of falling back to Home.
@@ -467,16 +460,17 @@ class _CastCircleAppState extends ConsumerState<CastCircleApp> {
 
   void _handlePendingJoin(PendingJoin pending) {
     ref.read(pendingJoinProvider.notifier).state = pending;
-    final router = ref.read(_routerProvider);
-    // If already authed, navigate to join. Otherwise auth screen will pick it
-    // up. A join screen that is already open picks the new invite up itself.
-    final pages = router.routerDelegate.currentConfiguration;
-    final joinOpen = pages.isNotEmpty && pages.last.matchedLocation == '/join';
-    if (ref.read(authGatePassedProvider) && !joinOpen) {
-      router.push('/join');
-    }
-    // If not authed, the auth screen will see the pending join and
-    // show a banner, then navigate after sign-in.
+    // If already authed, navigate to join. Otherwise the auth screen will see
+    // the pending join and show a banner, then navigate after sign-in.
+    if (ref.read(authGatePassedProvider)) _openJoin();
+  }
+
+  /// Show the join screen above what is open. One that is already open picks a
+  /// new invite up itself.
+  void _openJoin() {
+    final pages = _pages.currentConfiguration;
+    if (pages.isNotEmpty && pages.last.matchedLocation == '/join') return;
+    ref.read(_routerProvider).push('/join');
   }
 
   @override

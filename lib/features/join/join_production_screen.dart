@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import '../../core/responsive.dart';
+import '../../core/work_pages.dart';
 import '../../data/models/cast_member_model.dart';
 import '../../data/models/production_models.dart';
 import '../../data/services/analytics_service.dart';
@@ -28,6 +29,7 @@ class _JoinProductionScreenState extends ConsumerState<JoinProductionScreen> {
   final _codeController = TextEditingController();
   final _nameController = TextEditingController();
   bool _loading = false;
+  bool _goingBack = false;
   String? _error;
 
   // After lookup
@@ -56,7 +58,7 @@ class _JoinProductionScreenState extends ConsumerState<JoinProductionScreen> {
   /// has to sign in, or is offline, finds it here again afterwards.
   void _checkPendingJoin() {
     final pending = ref.read(pendingJoinProvider);
-    if (pending == null || _loading) return;
+    if (pending == null || _loading || _goingBack) return;
     setState(() {
       _startOver();
       _codeController.text = pending.code;
@@ -98,20 +100,62 @@ class _JoinProductionScreenState extends ConsumerState<JoinProductionScreen> {
   }
 
   /// Go and sign in, keeping the code (typed or from a link) for afterwards.
-  void _signInToJoin() {
-    final code = _codeController.text.trim().toUpperCase();
-    if (!_isCode(code)) {
+  Future<void> _signInToJoin() async {
+    if (!_isCode(_codeController.text.trim().toUpperCase())) {
       setState(() => _error = 'Enter the 6-character code');
       return;
     }
+    if (!await _mayCloseOpenWork() || !mounted) return;
+    _keepInvite();
+    openSignIn(context, ref);
+  }
+
+  /// Have the code, and what is known about its invite, wait for the next time
+  /// this screen opens.
+  void _keepInvite() {
     final name = _nameController.text.trim();
     ref.read(pendingJoinProvider.notifier).state = PendingJoin(
-      code: code,
+      code: _codeController.text.trim().toUpperCase(),
       characterName: _prefilledCharacter,
       actorName: name.isEmpty ? null : name,
       role: _prefilledRole,
     );
-    openSignIn(context, ref);
+  }
+
+  /// A link opens this screen above whatever was open, and going on from here
+  /// closes that. Ask first when it may hold something unsaved.
+  Future<bool> _mayCloseOpenWork() async {
+    final work = openWorkPage(GoRouter.of(context).routerDelegate);
+    if (work == null) return true;
+    final close = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        scrollable: true,
+        title: Text('$work is still open'),
+        content: const Text(
+          'Going on closes it, and anything you have not saved there is '
+          'lost.\n\nIf you go back to finish first, your invite is kept: tap '
+          '"Join Production" on the Home screen when you are ready.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('Close it and go on'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('Go back'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted) return false;
+    if (close == false) {
+      _goingBack = true;
+      _keepInvite();
+      _leave();
+    }
+    return close ?? false;
   }
 
   static bool _isCode(String code) => RegExp(r'^[A-Z0-9]{6}$').hasMatch(code);
@@ -601,6 +645,8 @@ class _JoinProductionScreenState extends ConsumerState<JoinProductionScreen> {
       return;
     }
 
+    if (!await _mayCloseOpenWork() || !mounted) return;
+
     setState(() {
       _loading = true;
       _error = null;
@@ -613,7 +659,8 @@ class _JoinProductionScreenState extends ConsumerState<JoinProductionScreen> {
       // Session lapsed between render (isSignedIn gate) and the tap. Nothing
       // is lost: the code goes back to pending for after sign-in.
       setState(() => _loading = false);
-      _signInToJoin();
+      _keepInvite();
+      openSignIn(context, ref);
       return;
     }
 

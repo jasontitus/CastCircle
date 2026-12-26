@@ -444,6 +444,83 @@ void main() {
     expect(parse('nonsense').toMap(), isNot(contains('role')));
   });
 
+  group('an invite opened over unfinished work', () {
+    Future<ShellApp> openOver(WidgetTester tester, String page) async {
+      final app = await pumpShell(
+        tester,
+        production: testProduction(),
+        script: demoScript(),
+        character: 'HAMLET',
+      );
+      app.router.push(page);
+      await app.settle();
+      app.container.read(pendingJoinProvider.notifier).state = _invite;
+      app.router.push('/join');
+      await app.settle();
+      await app.expectStack('/ > $page > /join');
+      return app;
+    }
+
+    for (final (page, name) in [
+      ('/rehearsal', 'A rehearsal'),
+      ('/import', 'A script import'),
+      ('/editor', 'The script editor'),
+    ]) {
+      testWidgets('joining asks before it closes $page', (tester) async {
+        _Server();
+        await backend.signIn(tester);
+        final app = await openOver(tester, page);
+        await _enter(app, 'Your name', 'Sam');
+        await app.tap(find.text('Join Production').last);
+        expect(find.text('$name is still open'), findsOneWidget);
+        expect(backend.calls, isNot(contains('rpc/claim_cast_invitation')));
+
+        await app.tap(find.text('Go back'));
+        await app.expectStack('/ > $page');
+        expect(_pending(app)?.toMap(), {
+          'code': 'ABC234',
+          'char': 'OPHELIA',
+          'name': 'Sam',
+        });
+        expect(
+          app.container.read(currentProductionProvider)?.id,
+          isNot(_productionId),
+        );
+
+        // The invite is still there, and closing the page is possible too.
+        app.router.push('/join');
+        await app.settle();
+        await app.tap(find.text('Join Production').last);
+        await app.tap(find.text('Close it and go on'));
+        await app.expectStack('/ > /production');
+        expect(_myParts(app), ['OPHELIA']);
+        await app.close();
+        await backend.signOut(tester);
+      });
+    }
+
+    testWidgets('signing in for it asks as well', (tester) async {
+      _Server();
+      final app = await openOver(tester, '/rehearsal');
+      await app.tap(find.text('Create account or sign in'));
+      expect(find.text('A rehearsal is still open'), findsOneWidget);
+      await app.tap(find.text('Go back'));
+      await app.expectStack('/ > /rehearsal');
+      expect(_pending(app)?.code, 'ABC234');
+      await app.close();
+    });
+
+    testWidgets('a session that arrives late leaves it open', (tester) async {
+      _Server();
+      final app = await openOver(tester, '/rehearsal');
+      await backend.signIn(tester);
+      await app.settle();
+      expect(app.stack, '/ > /rehearsal > /join');
+      await app.close();
+      await backend.signOut(tester);
+    });
+  });
+
   group('after a restart', () {
     /// What is on the device now, for the next [pumpShell].
     Map<String, Object> saved(ShellApp app) => {
