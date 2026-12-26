@@ -2133,7 +2133,7 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
     final speed = fastMode
         ? ref.read(fastModeSpeedProvider)
         : ref.read(playbackSpeedProvider);
-    _tts.setCharacterSpeed(voiceCharacter, speed);
+    _tts.setPlaybackSpeed(voiceCharacter, speed);
     // Per-chunk futures, in the map BEFORE any synthesis completes, so
     // playback consumes in-flight work chunk by chunk. speak() handles a
     // chunk future resolving null (failed/cancelled prefetch) by
@@ -2383,7 +2383,7 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
     final voiceCharacter = line.multiCharacters.isNotEmpty
         ? line.multiCharacters.first
         : line.character;
-    _tts.setCharacterSpeed(voiceCharacter, speed);
+    _tts.setPlaybackSpeed(voiceCharacter, speed);
     _dlog.log(
       LogCategory.tts,
       'Fast mode: ${ref.read(fastModeEnabledProvider)}, speed=$speed',

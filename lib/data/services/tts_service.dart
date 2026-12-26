@@ -70,6 +70,9 @@ class TtsService {
   // Per-character speed overrides (from voice config)
   final Map<String, double> _characterSpeeds = {};
 
+  // The speed of the voice itself, from its preset or the voice settings.
+  final Map<String, double> _assignedSpeeds = {};
+
   // System TTS voices (fallback)
   final Map<String, Map<String, String>> _characterSystemVoices = {};
   final Map<String, double> _characterPitches = {}; // gender-based pitch
@@ -469,6 +472,9 @@ class TtsService {
 
     if (speed != null) {
       _characterSpeeds[character] = speed;
+      _assignedSpeeds[character] = speed;
+    } else {
+      _assignedSpeeds.remove(character);
     }
 
     // Also assign a system TTS voice as fallback, filtered by locale and gender
@@ -605,10 +611,11 @@ class TtsService {
     return genderMap[locale]?[letter];
   }
 
-  /// Override the playback speed for a specific character.
-  /// Used by fast mode to temporarily speed up/slow down TTS.
-  void setCharacterSpeed(String character, double speed) {
-    _characterSpeeds[character] = speed;
+  /// Speak [playbackSpeed] times as fast as the voice assigned to [character]
+  /// does: a slow part stays slower than the others in fast mode.
+  void setPlaybackSpeed(String character, double playbackSpeed) {
+    _characterSpeeds[character] =
+        ((_assignedSpeeds[character] ?? 1.0) * playbackSpeed).clamp(0.5, 3.0);
   }
 
   /// Speak text for a character using Kokoro MLX on-device TTS.
