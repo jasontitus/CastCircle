@@ -357,12 +357,17 @@ class RehearsalHarness {
     );
     final router = GoRouter(
       initialLocation: '/hub',
+      observers: [rehearsalCoveredObserver],
       routes: [
         GoRoute(
           path: '/hub',
           builder: (_, _) => const Scaffold(body: Text('HUB')),
         ),
         GoRoute(path: '/rehearsal', builder: (_, _) => const RehearsalScreen()),
+        GoRoute(
+          path: '/ai-models',
+          builder: (_, _) => Scaffold(appBar: AppBar(title: Text('MODELS'))),
+        ),
       ],
     );
     addTearDown(router.dispose);

@@ -84,6 +84,10 @@ class _OpenCapture {
   final int sequence;
 }
 
+/// Tells the rehearsal that another page is on top of it. Belongs to the
+/// router.
+final rehearsalCoveredObserver = RouteObserver<PageRoute<dynamic>>();
+
 class RehearsalScreen extends ConsumerStatefulWidget {
   const RehearsalScreen({super.key});
 
@@ -97,7 +101,7 @@ class RehearsalScreen extends ConsumerStatefulWidget {
 }
 
 class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
-    with WidgetsBindingObserver {
+    with WidgetsBindingObserver, RouteAware {
   late ScrollController _scrollController;
   final AudioPlayer _player = AudioPlayer();
   final TtsService _tts = TtsService.instance;
@@ -825,6 +829,23 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final route = ModalRoute.of(context);
+    if (route is PageRoute) rehearsalCoveredObserver.subscribe(this, route);
+  }
+
+  /// A page opened above this one: AI Models from the notice, or an invite
+  /// link. The scene must not go on behind it, nor the microphone stay open.
+  @override
+  void didPushNext() {
+    // The router tells it while it builds.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _pauseForInterruption('Paused while you were away');
+    });
+  }
+
+  @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) unawaited(_recheckMicrophone());
     // Backgrounding is the most likely moment before a force-quit — checkpoint now.
@@ -876,6 +897,7 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
 
   @override
   void dispose() {
+    rehearsalCoveredObserver.unsubscribe(this);
     MemoryPressureService.instance.rehearsalEnded(this);
     WidgetsBinding.instance.removeObserver(this);
     // Stop listening + debouncing first so nothing reads `ref` during teardown,
@@ -3290,7 +3312,7 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
   }
 
   /// Pause the rehearsal because the OS took the audio away (interruption or
-  /// route loss). Mirrors _togglePause's pause branch, plus tells the actor
+  /// route loss), or another page covers it. Mirrors _togglePause's pause branch, plus tells the actor
   /// why — a rehearsal that just stops with no explanation reads as a hang.
   void _pauseForInterruption(String reason) {
     if (!_isOnTop) return;
