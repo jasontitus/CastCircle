@@ -1,12 +1,16 @@
 package com.tiltastech.castcircle
 
+import android.Manifest
 import android.app.Activity
 import android.content.ContentResolver
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.provider.ContactsContract
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
 import io.flutter.embedding.engine.plugins.FlutterPlugin
 import io.flutter.embedding.engine.plugins.activity.ActivityAware
 import io.flutter.embedding.engine.plugins.activity.ActivityPluginBinding
@@ -22,10 +26,13 @@ import java.util.concurrent.atomic.AtomicBoolean
  * Android implementation of the contact picker channel.
  *
  * Uses Android's system contact picker intent to select a contact
- * and return {name, phone?, email?}.
+ * and return {name, phone?, email?}. The picker itself gives access to the
+ * name only, so it asks for the Contacts permission first. Without it the
+ * name is all there is.
  */
 class ContactPickerPlugin : FlutterPlugin, MethodChannel.MethodCallHandler,
-    ActivityAware, PluginRegistry.ActivityResultListener {
+    ActivityAware, PluginRegistry.ActivityResultListener,
+    PluginRegistry.RequestPermissionsResultListener {
 
     private lateinit var channel: MethodChannel
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -49,6 +56,7 @@ class ContactPickerPlugin : FlutterPlugin, MethodChannel.MethodCallHandler,
     companion object {
         private const val CHANNEL_NAME = "com.tiltastech.castcircle/contacts"
         private const val PICK_CONTACT_REQUEST = 2001
+        private const val CONTACTS_PERMISSION_REQUEST = 2002
     }
 
     override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
@@ -68,7 +76,7 @@ class ContactPickerPlugin : FlutterPlugin, MethodChannel.MethodCallHandler,
 
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         channel.setMethodCallHandler(null)
-        activityBinding?.removeActivityResultListener(this)
+        removeListeners()
         activityBinding = null
         activity = null
         completePendingWithError("PLUGIN_DETACHED", "Contact picker detached")
@@ -81,10 +89,16 @@ class ContactPickerPlugin : FlutterPlugin, MethodChannel.MethodCallHandler,
         activityBinding = binding
         activity = binding.activity
         binding.addActivityResultListener(this)
+        binding.addRequestPermissionsResultListener(this)
+    }
+
+    private fun removeListeners() {
+        activityBinding?.removeActivityResultListener(this)
+        activityBinding?.removeRequestPermissionsResultListener(this)
     }
 
     override fun onDetachedFromActivityForConfigChanges() {
-        activityBinding?.removeActivityResultListener(this)
+        removeListeners()
         activityBinding = null
         activity = null
     }
@@ -94,7 +108,7 @@ class ContactPickerPlugin : FlutterPlugin, MethodChannel.MethodCallHandler,
     }
 
     override fun onDetachedFromActivity() {
-        activityBinding?.removeActivityResultListener(this)
+        removeListeners()
         activityBinding = null
         activity = null
         completePendingWithError("NO_ACTIVITY", "Activity detached during contact pick")
@@ -117,14 +131,49 @@ class ContactPickerPlugin : FlutterPlugin, MethodChannel.MethodCallHandler,
             return
         }
         val request = ContactRequest(result)
+        pendingRequest = request
+        if (ContextCompat.checkSelfPermission(
+                currentActivity,
+                Manifest.permission.READ_CONTACTS,
+            ) == PackageManager.PERMISSION_GRANTED
+        ) {
+            openPicker(currentActivity, request)
+        } else {
+            // After a second "Don't allow" Android answers no by itself.
+            ActivityCompat.requestPermissions(
+                currentActivity,
+                arrayOf(Manifest.permission.READ_CONTACTS),
+                CONTACTS_PERMISSION_REQUEST,
+            )
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ): Boolean {
+        if (requestCode != CONTACTS_PERMISSION_REQUEST) return false
+        val request = pendingRequest ?: return true
+        val currentActivity = activity
+        if (currentActivity == null) {
+            completePendingWithError("NO_ACTIVITY", "Activity not available")
+        } else {
+            // Whatever the answer: the name can be picked without it.
+            openPicker(currentActivity, request)
+        }
+        return true
+    }
+
+    private fun openPicker(currentActivity: Activity, request: ContactRequest) {
         val intent = Intent(Intent.ACTION_PICK, ContactsContract.Contacts.CONTENT_URI)
         try {
             currentActivity.startActivityForResult(intent, PICK_CONTACT_REQUEST)
-            // Publish only after Android accepts the launch. A synchronous
-            // launch failure must not leave the channel permanently busy.
-            pendingRequest = request
         } catch (t: Throwable) {
-            result.error("PICK_FAILED", t.message ?: "Could not open contact picker", null)
+            // A launch failure must not leave the channel permanently busy.
+            completeRequest(request) {
+                it.error("PICK_FAILED", t.message ?: "Could not open contact picker", null)
+            }
         }
     }
 
