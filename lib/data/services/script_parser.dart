@@ -854,8 +854,9 @@ class ScriptParser {
   /// ("SOLDIER 1"): "PART 2", or a page header, "HAMLET 47". A header has
   /// another number on every page, so no such line repeats, and the numbers
   /// do not start with the first pages or the name is that of a character.
-  /// The title of the play is one too where it mostly stands next to a page
-  /// number or the heading of an act.
+  /// The title of the play is one too where it nearly always stands next to a
+  /// page number or the heading of an act. MACBETH heads the pages of his play
+  /// and has cues as well: those stand anywhere.
   static Set<String> _pageHeaders(List<String> sourceLines) {
     final numbered = _nameRe(r'^(\p{Lu}.*?) (\d{1,4})$');
     final part = RegExp(
@@ -896,7 +897,7 @@ class ScriptParser {
       }
     }
     atPageMark.forEach((line, times) {
-      if (count[line]! >= 4 && times * 2 > count[line]!) headers.add(line);
+      if (count[line]! >= 4 && times * 5 > count[line]! * 4) headers.add(line);
     });
     return headers;
   }

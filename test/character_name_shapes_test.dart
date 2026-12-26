@@ -315,6 +315,23 @@ Good day, good sister.
       );
     });
 
+    test('a character whose name heads every page keeps the speeches', () {
+      final text = [
+        for (var page = 1; page <= 40; page++) ...[
+          if (page.isEven) 'MACBETH\n\n$page' else '$page\n\nMACBETH',
+          for (final name in [
+            ['MACBETH', 'BANQUO', 'ROSS'][page % 3],
+            ['BANQUO', 'ROSS', 'MACBETH'][page % 3],
+          ])
+            '$name\nThis is what I say on page $page.',
+        ],
+      ].join('\n\n');
+      expect({
+        for (final c in ScriptParser().parse(text).characters)
+          c.name: c.lineCount,
+      }, {'MACBETH': 26, 'BANQUO': 27, 'ROSS': 27});
+    });
+
     test('a shouted line and a numbered part are no characters', () {
       expect(
         spoken('''
