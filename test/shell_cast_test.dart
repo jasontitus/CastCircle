@@ -575,6 +575,61 @@ void main() {
     });
   });
 
+  group('renaming a character', () {
+    Future<ShellApp> rename(WidgetTester tester, String id) async {
+      await backend.signIn(tester);
+      final app = await pumpShell(
+        tester,
+        production: testProduction(id: id, organizerId: FakeBackend.userId),
+        script: demoScript(),
+      );
+      app.router.push('/characters');
+      await app.settle();
+      await app.tap(
+        find.descendant(
+          of: find.widgetWithText(ListTile, 'BARNARDO'),
+          matching: find.byTooltip('Character options'),
+        ),
+      );
+      await app.tap(find.text('Rename'));
+      await tester.enterText(find.byType(TextField), 'GUARD');
+      await app.tap(find.widgetWithText(FilledButton, 'Rename'));
+      await app.settle();
+      return app;
+    }
+
+    testWidgets('moves an actor this device has not seen yet', (tester) async {
+      roster = [
+        cloudRow(_member('m8', 'BARNARDO', joined: true)),
+        cloudRow(_member('m9', 'FRANCISCO', joined: true)),
+      ];
+      final renamed = <String>[];
+      backend.tables['cast_members'] = (request) {
+        if (request.method == 'PATCH') renamed.add(request.url.query);
+        return [
+          {'id': 'm8'},
+        ];
+      };
+      final app = await rename(tester, 'p-rename');
+      expect(renamed.single, contains('id=eq.m8'));
+      expect(members(app).single.characterName, 'GUARD');
+      await app.close();
+      await backend.signOut(tester);
+    });
+
+    testWidgets('says when the cast could not be read', (tester) async {
+      backend.rpc['fetch_cast_for_join'] = (_) =>
+          FakeBackend.jsonResponse({'message': 'offline'}, 503);
+      final app = await rename(tester, 'p-rename-offline');
+      // After the offer to undo.
+      await tester.pump(const Duration(seconds: 7));
+      await app.settle();
+      expect(find.textContaining('cast could not be checked'), findsOneWidget);
+      await app.close();
+      await backend.signOut(tester);
+    });
+  });
+
   testWidgets('a contact without phone and email keeps what was typed', (
     tester,
   ) async {

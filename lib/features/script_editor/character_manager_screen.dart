@@ -15,6 +15,8 @@ import '../../data/services/voice_config_service.dart';
 import '../../providers/production_providers.dart';
 import '../../providers/script_saver.dart';
 import '../../core/toast.dart';
+import '../cast_manager/cloud_cast.dart';
+import '../cast_manager/share_production.dart';
 import 'script_edit.dart';
 
 const _localeOptions = {
@@ -791,8 +793,29 @@ class _CharacterManagerScreenState
     final supa = SupabaseService.instance;
     final failures = <String>[];
     final moved = <CastMemberModel>[];
+    final production = ref.read(currentProductionProvider);
+    final shared = production != null && !isOnThisDeviceOnly(production);
+    var rosterRead = true;
 
     try {
+      // Whoever joined since this device last showed Cast & Roles has the part
+      // online only.
+      if (shared && supa.isSignedIn) {
+        try {
+          for (final row in await supa.fetchCastMembers(productionId)) {
+            final member = castMemberFromCloud(productionId, row);
+            if (!mounted) return moved;
+            if (member.characterName == oldName) await notifier.save(member);
+          }
+        } catch (e) {
+          rosterRead = false;
+          DebugLogService.instance.logError(
+            LogCategory.network,
+            'Reading the cast before the rename "$oldName" failed',
+            e,
+          );
+        }
+      }
       // This screen never loads the cast itself — without this a rename made
       // before ever opening Cast & Roles would see an empty list and skip the
       // migration entirely.
@@ -846,7 +869,19 @@ class _CharacterManagerScreenState
       return moved;
     }
 
-    if (failures.isEmpty || !mounted) return moved;
+    if (!mounted) return moved;
+    if (failures.isEmpty && !rosterRead) {
+      ScaffoldMessenger.of(context).showAutoToast(
+        SnackBar(
+          content: Text(
+            'Renamed the script lines, but the cast could not be checked. If '
+            'someone plays $oldName, give them $newName in Cast & Roles.',
+          ),
+          duration: const Duration(seconds: 6),
+        ),
+      );
+    }
+    if (failures.isEmpty) return moved;
     ScaffoldMessenger.of(context).showAutoToast(
       SnackBar(
         content: Text(
