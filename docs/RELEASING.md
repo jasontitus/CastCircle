@@ -63,8 +63,12 @@ The link asks for the database password (Supabase dashboard → Project Settings
 Database). `vngpbmqymdaxxnvqptsk` is the live project: the first part of the
 address in `lib/main.dart`. There is no test project, so every command below
 changes what people use now. `supabase db dump` also needs Docker running.
+The CLI (3.x) works on a local database unless told `--remote`.
 
 ### Order for the release after build 168
+
+Done on 2026-12-26 for build 172: steps 1, 2, 5 and 7 (iOS), from the beta
+branch. Not confirmed: steps 3, 4 and 6.
 
 Do all of it from one commit: the newest one on `main`, once its CI run is green.
 
@@ -79,31 +83,38 @@ git rev-parse HEAD       # write it down; compare it with the green CI run
 
    ```bash
    mkdir -p ~/castcircle-backup && chmod 700 ~/castcircle-backup
-   supabase db dump --role-only -f ~/castcircle-backup/roles.sql
-   supabase db dump -f ~/castcircle-backup/schema.sql
-   supabase db dump --data-only --use-copy -f ~/castcircle-backup/data.sql
+   supabase db dump --remote --role-only -f ~/castcircle-backup/roles.sql
+   supabase db dump --remote -f ~/castcircle-backup/schema.sql
+   supabase db dump --remote --data-only --use-copy -f ~/castcircle-backup/data.sql
    ls -l ~/castcircle-backup    # three files, none empty
    ```
 
    The dashboard may also have daily backups (Database → Backups). Neither
    includes the recorded audio files.
-2. **Apply the migrations** `20261222120000_script_sync_and_accounts.sql` and
-   `20261226090000_change_join_code.sql`, in this order (one `db push` does
-   both), before shipping the next app build. Check first what would be applied:
+2. **Apply the migrations**, all four together with one `db push`, before
+   shipping the next app build. Check first what would be applied:
 
    ```bash
-   supabase migration list
-   supabase db push --dry-run
+   supabase migration list --remote
+   supabase db push --dry-run --remote
    ```
 
-   Only the migrations from 20261222120000 on may be listed as missing on the
-   server. If older ones are, or if a command reports an error, stop and find
-   out why before going on. Each migration is applied completely or not at all.
+   Exactly these may be listed as missing on the server:
+
+   - `20261010130000_account_deletion.sql`
+   - `20261222120000_script_sync_and_accounts.sql`
+   - `20261226090000_change_join_code.sql`
+   - `20261227120000_one_account_deletion.sql`
+
+   If others are, or if a command reports an error, stop and find out why
+   before going on. Each one is applied completely or not at all. **Do not stop
+   before the last one**: from the second on, account deletion leaves other
+   people's audio behind without an error until the fourth is applied.
    Otherwise:
 
    ```bash
-   supabase db push
-   supabase migration list      # both columns now match
+   supabase db push --remote
+   supabase migration list --remote      # both columns now match
    ```
 
    **There is no way back, only forward.** The old database allowed one part
@@ -381,3 +392,142 @@ Verify a change end to end:
    "Confirm Your Signup" message should be listed as `delivered`
    (a nonexistent test mailbox will show `bounced`, which still proves
    the pipeline works — avoid repeating it, bounces cost reputation).
+
+---
+
+## Beta feedback
+
+Testers send feedback from inside the app (`/feedback` —
+`lib/features/feedback/feedback_screen.dart`). It is reachable from the home
+screen's feedback button, Settings → Send feedback, a production's menu, the
+About dialog, and — for someone who can't get in at all — the sign-in screen.
+
+**Where it lands.** Supabase `debug_reports`, `label = 'feedback'` (the Debug
+Log screen's raw upload uses the same table with `label = 'full'` or a
+category tag). The message leads `content`; the filtered diagnostic log
+follows it. `user_email` is the reply address if the tester gave one (a
+signed-in tester who clears the field sends none).
+
+Read it in the Supabase SQL editor (service role — the table is not readable
+with the app's key):
+
+```sql
+select created_at, user_email,
+       split_part(split_part(content, 'Kind: ', 2), E'\n', 1)  as kind,
+       split_part(split_part(content, 'App: ', 2), E'\n', 1)   as app,
+       split_part(split_part(content, 'Account: ', 2), E'\n', 1) as account,
+       left(split_part(split_part(content, E'Message:\n', 2),
+                       E'\n--- Diagnostic log', 1), 400)       as message,
+       entry_count, id
+from debug_reports
+where label = 'feedback'
+order by created_at desc
+limit 50;
+```
+
+Nothing notifies you when a report arrives — check the table, or add a
+Supabase database webhook on `debug_reports` inserts.
+
+**Guests** ("Continue without account") can send:
+`supabase/migrations/20261010120000_guest_feedback.sql` was applied to
+production on 2026-10-10. The policy
+lets the anon role INSERT a `feedback` row of at most 120 kB and nothing
+else, capped at 30 an hour and 200 a day across all guests. The cap is a
+flood limit, not a defence: anyone who posts 30 rows an hour (a single
+request can carry them) can keep real guests on the email fallback. If guest feedback stops arriving, look
+for junk rows first:
+
+```sql
+select count(*), min(created_at), max(created_at)
+from debug_reports where user_id is null and created_at > now() - interval '1 day';
+```
+
+**If in-app sending fails** for any reason the form keeps the text, says
+"Not sent", and offers email (mail app, then the share sheet). Each piece of
+feedback carries its own id, so pressing "Try again" after a dropped
+connection cannot store it twice. A rising share of `feedback_sent`
+analytics events with `channel = email`/`share` means the in-app path is
+failing.
+
+## Account deletion
+
+Settings → Account → Delete account
+(`lib/features/settings/delete_account_screen.dart`,
+`lib/data/services/account_deletion_service.dart`,
+`supabase/migrations/20261010130000_account_deletion.sql` and
+`20261227120000_one_account_deletion.sql`).
+
+`delete_my_account()` deletes the account, the productions it organizes and
+all its rows in one transaction, and records every audio file that now has
+to go in `deleted_account_objects`. The app then removes those files through
+the Storage API and calls `complete_account_deletion()`, which drops a name
+from the table only once the file is really gone.
+
+**The table is your to-do list.** If the app never finishes (killed, offline,
+token expired), the rows stay and so do the files. The privacy policy says
+we remove them ourselves, so check now and then:
+
+```sql
+select user_id, count(*) as files, min(created_at) as since
+from deleted_account_objects group by user_id order by since;
+```
+
+To clear them: delete the listed objects from the `recordings` bucket
+(Dashboard → Storage, or the Storage API with the service-role key), then
+`delete from deleted_account_objects d where not exists (select 1 from
+storage.objects o where o.bucket_id = 'recordings' and o.name =
+d.object_name);`. Deleting the `storage.objects` rows with SQL does **not**
+remove the files.
+
+The list only knows what was in storage when the account was deleted. An
+upload already under way at that moment can land afterwards, on nobody's
+list — as can audio left by production deletions before this release
+(`docs/OPEN_DECISIONS.md` 4g). This finds both:
+
+```sql
+select o.name, o.owner_id, o.created_at
+from storage.objects o
+where o.bucket_id = 'recordings'
+  and (not exists (select 1 from public.productions p
+                   where p.id = public.recording_object_production(o.name))
+       or not exists (select 1 from auth.users u
+                      where u.id::text = o.owner_id::text));
+```
+
+Account deletion does not lock uploads out while it runs (a lock there
+could be held in a loop by any account to stall everyone's uploads).
+Instead `delete_my_account()` records the deletion in `deleted_accounts`,
+and `complete_account_deletion()` adds to the list any recording that was
+committed in that instant — the account's own, or one under a production
+deleted with it. Builds 169 and 170 only call it when the first list was
+non-empty; later builds always call it once. The sweep above is the
+backstop for anything that still slips through.
+
+A deletion that the device never saw finish is settled at the next launch
+(`resumeInterruptedAccountDeletion`): it asks the server whether the account
+still exists and, if it is gone, clears the device. It never re-sends the
+delete request.
+
+### Before publishing a beta link
+
+- [x] Guest-feedback migration applied (2026-10-10).
+- [ ] Send one report as a guest and one signed in, and find both with the
+      query above.
+- [ ] Account-deletion migrations applied (2026-12-26). Still to do: with a throwaway account that has
+      at least one recording, delete the account from the app, then confirm
+      the user is gone, `deleted_account_objects` is empty, and the
+      recording is no longer in the `recordings` bucket. **This has only
+      been exercised on a local Postgres — the Storage API half has never
+      run against the real service.**
+- [ ] Fresh install on a real device: sign-in screen → Create account →
+      confirmation email arrives → sign in → walkthrough → model download →
+      demo rehearsal. The confirmation link opens the web editor
+      (`site_url`), not the app; the sign-in screen tells them to come back.
+- [ ] Fresh install → "Continue without account" → demo → rehearse.
+- [ ] Share an invitation from Cast & Roles to a phone without the app and
+      follow it: TestFlight link → install → enter the join code.
+- [ ] `docs/index.html`, `docs/privacy-policy.html` and `docs/support.html`
+      are published — the privacy policy was rewritten on 2026-10-10 to
+      match what the app does (Firebase usage data and crash reports, Apple
+      speech recognition, account deletion). Android invitees still have no
+      install link (`docs/OPEN_DECISIONS.md` 4a).

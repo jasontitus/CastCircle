@@ -834,7 +834,8 @@ class SyncQueue {
           await _drainPersistence();
           _dlog.log(
             LogCategory.network,
-            'SyncQueue: settled line=${job.lineId} → ${job.remoteUrl}',
+            // No URL: its path carries the character name.
+            'SyncQueue: settled line=${job.lineId}',
           );
           continue;
         }

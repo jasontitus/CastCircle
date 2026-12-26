@@ -15,9 +15,7 @@ class RecordingPaths {
 
   static Future<Directory> directory() async {
     final docs = await getApplicationDocumentsDirectory();
-    return Directory(
-      p.join(docs.path, directoryName),
-    ).create(recursive: true);
+    return Directory(p.join(docs.path, directoryName)).create(recursive: true);
   }
 
   /// [stored] if it still exists, else the same file name inside

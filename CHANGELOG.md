@@ -9,11 +9,83 @@ are described in detail; older history is condensed from commit notes.
 
 ---
 
-## Unreleased
+## 0.1.1+172 — 2026-12-26 (TestFlight)
+
+**Server side:** `20261010130000`, `20261222120000`, `20261226090000` and
+`20261227120000` were applied to production on 2026-12-26, and the web editor was
+deployed.
+
+`main` (the review of build 168) and the beta branch (builds 169 to 171) are
+one again. Where both had built the same thing:
+- **Account deletion** is the beta branch's: the account and its data go in one
+  transaction, the audio afterwards. Main's version removed the audio first, so
+  a failure in between left a live account without its recordings. Migration
+  `20261227120000` drops its functions and restores the storage rule that the
+  kept version needs.
+- Deleting an account on a device that someone else also uses keeps the other
+  person's takes and changes in a production they shared.
+- **Quiet speakers**: main's level detector on Android, the beta branch's on
+  iPhone. Not yet run together on a device.
+- **Rehearsal recording** is main's rewrite; it replaces the fix of build 171
+  for lines that are left early.
+- Signing out while a deletion is unconfirmed first asks the server what
+  happened. If the session ends while the app checks this at launch, the
+  sign-in page says that the deletion could not be confirmed, not that
+  everything is still here.
+- **Invitations** have one wording: where to get the app, the join code, then
+  the link. They also say when somebody is invited as an understudy.
 
 Fixes from the full review of build 168. What was done for each finding is in
 [docs/reviews/2026-12-22-build-168/STATUS.md](docs/reviews/2026-12-22-build-168/STATUS.md).
-Apply migration `20261222120000` before shipping; see `docs/RELEASING.md`.
+
+### Security
+- **Removing somebody who has joined changes the join code** in the same step,
+  in the app and in the web editor, so the old code no longer lets them back
+  in. The app can keep the old code if you choose so, and "Change code" gives a
+  new one at any time. People who are in the cast are not affected.
+- Asking for a part at the very moment of being removed no longer keeps
+  somebody in the cast.
+- Withdrawing an invitation says that the person still knows the join code, and
+  that "Change code" shuts them out.
+- Apps and web pages can no longer write productions and recordings directly.
+  Everything goes through functions that check who is asking, and a new
+  function is closed to everyone until it is opened on purpose.
+- A sign-in that outlives its deleted account is refused.
+- Two people can no longer overwrite each other's script: a save says which
+  version it started from, and is refused when that is not the newest.
+- Deleting a production really removes its audio. Before, the server could keep
+  the files while the app believed they were gone. Audio left behind earlier is
+  still there (`docs/OPEN_DECISIONS.md` 4g).
+- Web editor: signing out leaves no email and password in the form.
+
+### Script import
+Many speeches went to the wrong character, or were missing, without a message.
+Among the sample scripts, single fixes took Candida from 299 to 667 speeches and
+Tartuffe from 605 to 675.
+- **More names are found**: with a title (MRS. BENNET, REV. COLE, Lady
+  Bracknell), a number, hyphen, apostrophe or accent (SOLDIER 1, MAN #2,
+  O'BRIEN, JOSÉ), initials, in italics, without a vowel (FLYNN, LYNCH), and
+  STAGE MANAGER, NARRATOR, PROLOGUE and EPILOGUE when they have lines.
+- A name is also found when a direction stands behind it ("MORELL (amused). Ah"),
+  when it stands alone on its line, or when a line break cuts it off.
+- Similar names stay apart: LADY MONTAGUE and MONTAGUE, SECOND MAN and SECOND
+  WOMAN, MARIO and MARIA.
+- A speech goes on after an entrance, a direction, a scene shift or a page break
+  with the act printed on top, and ends with the act. No line of it is dropped,
+  also not short ones or those in Cyrillic or Greek.
+- A direction that wraps stays in one piece, and a speech before a wrapped scene
+  shift is no longer there twice.
+- ACT ONE, FIRST ACT and SCENE ONE are headings, and a spoken prologue is kept.
+- Scanned scripts: page headers and handwritten notes are told apart from the
+  names of the speakers. Tried with made-up pages only, not with a scan on a
+  device.
+- Scanned scripts: confirming the last marked line no longer closes the review
+  and loses the corrections.
+- Scripts with tabs after the names no longer come out empty, and long runs of
+  spaces no longer keep the import busy for many seconds.
+
+A script that is already imported stays as it is. Importing it again brings the
+better result; see the next section for what happens to its recordings.
 
 ### Scripts and recordings are kept
 - Load scripts and recordings completely, whatever the server's row limit, and
@@ -21,7 +93,11 @@ Apply migration `20261222120000` before shipping; see `docs/RELEASING.md`.
 - Save edits even when the editor is left at once, and keep sending them until
   the cast has them. Ask before replacing a newer version from another device,
   and before removing lines that someone has recorded.
-- Keep line identities on re-import, so recordings stay attached.
+- Keep line identities on re-import, so recordings stay attached, also when only
+  the name of the character was read differently. Not every line can be matched;
+  the app asks before a recorded one is removed.
+- Importing the right script after a wrong one keeps the cast's recordings.
+- A line that resembles a deleted one no longer gets its recording.
 - iPhone: closing, jumping or pausing on your own line no longer leaves the
   recorder open, which lost later takes or filed them under another line.
 - "Save your performance" keeps existing takes unless you choose to replace
@@ -47,6 +123,15 @@ Apply migration `20261222120000` before shipping; see `docs/RELEASING.md`.
   deletions no longer wait for a long first sync.
 - A take that was replaced by a newer one from another device is labelled so and
   no longer counts as "not shared yet".
+- Takes that castmates recorded while the app was in the background or offline
+  arrive when you come back, and a request that is never answered no longer
+  stops syncing until a restart.
+- Sharing a production also sends the lines, voice settings and dialect from
+  before it was shared.
+- Castmates also get changed scenes, stage directions and line types, and a
+  script the director cut to less than half.
+- Opening a production again from Home looks for changes made elsewhere, and the
+  menu of its card fetches a script that is only online.
 - Script text no longer ends up in the support log when saving fails.
 
 ### Rehearsal
@@ -77,10 +162,17 @@ Apply migration `20261222120000` before shipping; see `docs/RELEASING.md`.
 - A take that could not be written is reported instead of silently missing, and
   large leftover files on iPhone are removed.
 
+- A wrong short word no longer counts as right: "He is" passed for "I am".
+- The rehearsal pauses while another page is open above it. Before, it went on
+  recording and speaking behind that page.
+- The voice download gives up on a silent connection after 30 seconds and can be
+  tried again.
+
 ### Productions, cast and accounts
 - Invites survive signing in, signing up and confirming the email.
-- An invite link opens once and leaves open work alone. On iPhone, a link that
-  starts the app is no longer lost.
+- An invite link opens once and leaves open work alone: joining asks before it
+  closes a rehearsal, an import or the editor. On iPhone, a link that starts the
+  app is no longer lost.
 - When the server ends a session, for example after a password reset, the app
   says so and asks you to sign in. A rehearsal, recording or edit that is open
   stays open until you leave it, and nothing on the device is lost.
@@ -101,7 +193,11 @@ Apply migration `20261222120000` before shipping; see `docs/RELEASING.md`.
 - Deleting a production is fast, also with thousands of recordings.
 - The server checks more strictly what an app or web page may write, and two
   productions that are saved at the same moment cannot affect each other.
-- Deleting your account always removes your own recordings.
+- Deleting your account removes your own recordings too. Files the app cannot
+  remove right away stay on a list on the server.
+- Renaming or merging a character moves every actor with it, also those this
+  device has not seen yet and when you leave the screen at once.
+- Picking a contact keeps the phone number or email already typed.
 - One line editor on phone and tablet, with Undo for deleting, splitting,
   merging and renaming. Import can be cancelled and is not discarded by
   accident.
@@ -112,6 +208,12 @@ Apply migration `20261222120000` before shipping; see `docs/RELEASING.md`.
 - Finished lines are saved while you type the next one, and the page recognises
   its own save when the answer was lost.
 - "Edit line" always changes the line it was opened for.
+- Split keeps every word of the line. Merge joins only lines of the same
+  character that you can see, and keeps the direction of the second one.
+- Edits given up with "Load from Cloud" are no longer saved afterwards.
+- The import finds far more names and keeps whole speeches, much like the app.
+  It says so when it had to leave out a large part of a file.
+- On a phone, the last buttons of a page are no longer behind the toolbar.
 - Renaming or merging a character also changes the part in the cast.
 - Importing a script again keeps scene names and notes, also with new acts, and
   a long, very different script no longer freezes the page.
@@ -119,6 +221,10 @@ Apply migration `20261222120000` before shipping; see `docs/RELEASING.md`.
 - The page loads one fixed version of its outside script and refuses any other.
 
 ### Project
+- `scripts/check.sh` also passes on a Mac. Three app tests are skipped there and
+  run in CI on Linux.
+- The Supabase commands in `docs/RELEASING.md` name the live project
+  (`--remote`); version 3 of the tool uses a local database otherwise.
 - CI compiles iOS and Android and runs the Flutter, Python, database and web
   editor tests. The native iOS and macOS tests and the tests that need a device
   still have to be run by hand.
@@ -135,6 +241,162 @@ Apply migration `20261222120000` before shipping; see `docs/RELEASING.md`.
 - The privacy policy, support page and store texts say what is really processed
   on the device, what the cast can see, and what the phone's own speech services
   may receive.
+
+### Not verified
+- The merged rehearsal and quiet-speaker code has been installed on a phone but
+  not tried in a rehearsal.
+- Account deletion has not been run against the real storage service, and the
+  web editor has not been tried since it was deployed.
+- Password reset emails open the reset form only once its address is allowed in
+  the Supabase dashboard (`docs/RELEASING.md`, step 4).
+- CI has not run on this build's commit. The same checks passed on the Mac.
+- Android has not been built or shipped from it.
+
+## 0.1.1+171 — 2026-10-11 (TestFlight)
+
+Found from a field session on build 170 (log and takes pulled from the phone;
+the take replayed through Apple's recognizer on a Mac):
+- **A long speech said in full ended at a 5% match and waited out the
+  timeout.** Apple's recognizer can start its text over inside a session,
+  with no final result and no error: after "believe none of us" its next
+  partial held one word. The line was scored against whatever the recognizer
+  currently showed. The transcript is now kept in segments (`LineTranscript`)
+  and a fresh start no longer discards what was heard; a revision or a
+  retracted guess is still honoured. Tests drive the real channel path with
+  the words of the take. Not yet run on a device.
+- **"Ha, ha! Are you honest?" timed out at 60% on every attempt.** The
+  recognizer does not write laughter down: replayed, the take comes back as
+  "Are you honest", 3 of the line's 5 words. Laughter and hesitation sounds
+  ("ha", "hm", "um"…) are no longer words a line is scored on. (An earlier
+  guess, that it wrote "haha" as one word, was wrong; joining and splitting
+  words to the script's own stays, for "can not"/"cannot".)
+- The nunnery fix is also tested against the recognizer's own 140 results
+  for the take (`test/fixtures/nunnery_recognizer_results.json`). They
+  showed a second thing: the recognizer rewriting its opening words while
+  losing one ("Go thou ways" → "Goth ways"), which is a revision and is now
+  treated as one.
+- The log now records, as counts only, when the recognizer ends a session or
+  starts its text over mid-line, and how many results and words each line
+  got (to tell a recognizer that went quiet from a line that was misheard:
+  the open "Are you fair?" question).
+
+Recording:
+- **"Couldn't record your line — check microphone access" one line after
+  Restart Scene.** Restart Scene, Back and Pause left the line without
+  ending its recording, and the recorder refuses to start while one is
+  active (also in the build 170 log). The recording now ends with whatever
+  leaves the line, in one place (`LineCapture`); a start that is refused
+  clears a leftover recording and tries once more; and a line left while the
+  recorder is starting no longer leaves a recording running. Not yet run on
+  a device.
+
+Generated voice:
+- **A semicolon got a pause of a second or more.** A line is spoken as
+  several clips, a semicolon was treated as a place to cut, and every clip
+  has ~0.3 s of quiet before the voice and ~0.7 s after. A semicolon no
+  longer cuts a line, and where a line does have to be cut the quiet at the
+  join is trimmed to the pause the voice itself makes there (~0.4 s at a
+  comma or semicolon, ~0.65 s at a full stop). Measured on two clips
+  generated on the phone: 1.05 s at the join before, 0.38 s after. Not yet
+  heard on a device.
+
+Demo script (audited word for word against Gutenberg #1524, compared with
+Folger and MIT: no wrong, missing or misattributed words):
+- Ophelia's "longed long to re-deliver" was spoken "ray deliver": the
+  pronunciation dictionary has "re" only as the musical note. The demo now
+  uses Folger's spelling, "redeliver".
+- Gutenberg's direction markup no longer shows: `[_Exit._]` is `[Exit.]`, and
+  directions inside a speech (`[_To Ophelia._]`, `[_Aside._]`) are
+  parenthesised, which the importer treats as directions.
+- `BARNARDO` cue was missing its full stop.
+- These are made by `scripts/make-demo-script.py`; a test fails if the
+  bundled file is not what the script generates.
+- Someone who already loaded the demo keeps the old text until they load it
+  again.
+
+## 0.1.1+170 — 2026-10-10 (TestFlight)
+
+Found from a field session on build 169 (log, recorded takes and generated
+voice clips pulled from the phone):
+- **Cut off mid-speech.** The mic level was compared with a fixed value; a
+  quiet speaker talks at that level, so 2.5 s after a long line passed the
+  match threshold the app decided they had stopped (the take ends mid-word).
+  "Quiet" is now judged against the speaker's own level once the recognizer
+  has heard them (`SpeakerLevel`); a normally loud speaker is unaffected.
+  Test built from the real take's levels. Not yet run on a device.
+- **Share did nothing.** iOS refuses the share sheet without an anchor
+  rectangle; Debug Log → Share, the two "Edit on the Web" shares and two
+  export fallbacks passed none (or an empty one). All share calls now pass
+  one, and a test fails if a new call doesn't.
+- **Debug Log → Send to developer** printed a raw database error when not
+  signed in. It now sends as guest feedback (needs the guest-feedback
+  migration) and, when refused, says to use Share.
+
+Committed after build 170 was cut (not in it):
+- The unapplied account-deletion migration no longer takes a table lock on
+  storage (it could be held in a loop to stall all uploads). A recording
+  uploaded in the instant an account is deleted is instead picked up by
+  `complete_account_deletion()`, which the app now always calls once.
+
+## 0.1.1+169 — 2026-10-10 (TestFlight)
+
+**Server side:** `20261010120000_guest_feedback.sql` was applied to
+production on 2026-10-10, after this build shipped.
+`20261010130000_account_deletion.sql` was NOT applied until 2026-12-26; before
+that, Delete
+Account answers "The server couldn't delete your account. Nothing was
+deleted."
+
+### Beta feedback
+- New **Send feedback** screen: what happened, an optional reply address,
+  and an optional diagnostic log, sent to the developer with the app and OS
+  version. Reachable from the home screen, Settings, a production's menu,
+  the About dialog, and the sign-in screen.
+- A report that can't be sent says so, keeps the text, and offers email
+  instead. Each report carries its own id, so retrying after a dropped
+  connection cannot store it twice; leaving the screen is held while a send
+  is in flight.
+- Guests can send feedback once the `guest_feedback` migration is applied
+  (30 an hour / 200 a day across all guests, 120 kB each, insert-only).
+- The attached diagnostic log no longer carries recording URLs (which held
+  the character name), file names with apostrophes or commas, quoted titles
+  and character names, or script text from JSON errors.
+
+### Account deletion
+- **Settings → Account → Delete Account.** Names every production that goes
+  with the account, including ones that exist only on this device, and
+  takes a typed confirmation. The server deletes the account and its
+  productions in one transaction, then the app removes the audio files and
+  this device's copies. See `docs/RELEASING.md` § Account deletion.
+- Fixed: after signing out and continuing as a guest, new productions were
+  saved under the signed-out account and vanished at the next launch.
+- Deleting a production now also removes its saved settings, imported PDF
+  and voice cache from the device.
+
+### Invitations and first run
+- Every invitation now says where to get the app (the TestFlight link) and
+  gives the join code before the `castcircle://` link, which many mail and
+  chat apps don't make tappable.
+- Sign-in: a failed sign-in points first-time users at "Create an account"
+  and anyone who forgot their password at "Trouble signing in?"; signing up
+  with an address that already has an account says so instead of showing
+  "Confirm your email" for a message that is never sent.
+- The About dialog shows the real version and build (it said 0.1.0).
+- Analytics events no longer include the character name.
+
+### Validation
+- Three independent adversarial reviews (SQL/RLS, the deletion flow, and
+  feedback/invitations/public pages) ran against the first draft and
+  rejected its account-deletion design (it removed audio before deleting
+  the account) and its guest rate cap (one multi-row request bypassed it).
+  Both were rewritten, and a fourth review of the rewrite found no blocker
+  in the migrations and one client defect, also fixed (the app could clear
+  local data without the server's word that the account was gone). Both
+  migrations were re-run against a local Postgres 14 built from every
+  migration in the repo, including the reviewers' attack cases. 837 tests
+  pass.
+- Not verified: nothing here has run on a device, and account deletion's
+  Storage API half has never run against the real service.
 
 ## 0.1.1+167 — 2026-09-07
 

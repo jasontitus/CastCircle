@@ -174,9 +174,12 @@ PFFTZ (aside). Three.
 NNCRTK. Garbage OCR text.
 BY MR. COLE
 ''');
-      expect({for (final c in script.characters) c.name}, {
-        'ANNA', 'FLYNN', 'MR. LYNCH', 'SMYTH', 'MRS. BYRD', 'PFFTZ', //
-      });
+      expect(
+        {for (final c in script.characters) c.name},
+        {
+          'ANNA', 'FLYNN', 'MR. LYNCH', 'SMYTH', 'MRS. BYRD', 'PFFTZ', //
+        },
+      );
     });
 
     test('a frequent name without a vowel in small letters is real', () {

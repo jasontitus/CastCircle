@@ -171,7 +171,6 @@ class SupabaseService {
 
   // ── Auth ──────────────────────────────────────────────
 
-
   User? get currentUser => _initialized ? _client.auth.currentUser : null;
   bool get isSignedIn => _initialized && _client.auth.currentUser != null;
 
@@ -212,69 +211,6 @@ class SupabaseService {
       await auth.resetPasswordForEmail(email, redirectTo: passwordResetUrl);
     } finally {
       auth.dispose();
-    }
-  }
-
-  /// Productions that deleting this account would delete for the whole cast.
-  /// Throws [ServerTooOldException] when the server cannot delete accounts.
-  Future<List<AccountDeletionImpact>> fetchAccountDeletionImpact() async {
-    final result = await _accountRpc('account_deletion_impact');
-    if (result is! List) {
-      throw StateError('The account service returned an invalid response.');
-    }
-    return [
-      for (final row in result.cast<Map>())
-        AccountDeletionImpact(
-          productionId: row['production_id'] as String,
-          title: row['title'] as String? ?? 'Untitled',
-          castCount: (row['cast_count'] as num?)?.toInt() ?? 0,
-        ),
-    ];
-  }
-
-  /// Permanently delete the signed-in account, its recordings and memberships,
-  /// and every production it organizes. The caller signs out locally after it
-  /// returns.
-  ///
-  /// Every step can be repeated: if this throws part-way, calling it again
-  /// continues where it stopped. Throws [ServerTooOldException] before
-  /// anything is deleted when the server cannot delete accounts.
-  Future<void> deleteAccount() async {
-    if (!isSignedIn) throw StateError('Not signed in');
-    Object? lastError;
-    for (var attempt = 0; attempt < 3; attempt++) {
-      final files = await _accountRpc('prepare_account_deletion');
-      if (files is! List) {
-        throw StateError('The account service returned an invalid response.');
-      }
-      for (final file in files.cast<Map>()) {
-        try {
-          await _removeClaimedObject(file);
-        } catch (error) {
-          // One stubborn file must not keep the others in Storage. The server
-          // refuses the last step while any is left.
-          lastError = error;
-        }
-      }
-      if (await _accountRpc('delete_account') == true) {
-        _dlog.log(LogCategory.network, 'Account deleted');
-        return;
-      }
-    }
-    _dlog.logError(
-      LogCategory.network,
-      'Account deletion is not finished; some recordings remain',
-      lastError,
-    );
-    throw const AccountDeletionIncompleteException();
-  }
-
-  Future<dynamic> _accountRpc(String function) async {
-    try {
-      return await _client.rpc(function);
-    } catch (error) {
-      if (_isMissingFunction(error)) throw ServerTooOldException(function);
-      rethrow;
     }
   }
 
@@ -827,13 +763,16 @@ class SupabaseService {
   static String? _objectPathFromUrl(String url) {
     final path = _objectUrl.firstMatch(url)?.group(1);
     if (path == null) return null;
-    return path.split('/').map((segment) {
-      try {
-        return Uri.decodeComponent(segment);
-      } on ArgumentError {
-        return segment; // a literal '%', never encoded
-      }
-    }).join('/');
+    return path
+        .split('/')
+        .map((segment) {
+          try {
+            return Uri.decodeComponent(segment);
+          } on ArgumentError {
+            return segment; // a literal '%', never encoded
+          }
+        })
+        .join('/');
   }
 
   @visibleForTesting
@@ -1179,11 +1118,16 @@ class SupabaseService {
     final extended = baseRevision != null || removeRecorded.isNotEmpty;
     if (extended && !_missingFunctions.contains('replace_script v2')) {
       try {
-        return await _scriptRpc('replace_script', {
-          ...basic,
-          'p_base_revision': baseRevision,
-          'p_remove_recorded': removeRecorded,
-        }, lines.length, scenes.length);
+        return await _scriptRpc(
+          'replace_script',
+          {
+            ...basic,
+            'p_base_revision': baseRevision,
+            'p_remove_recorded': removeRecorded,
+          },
+          lines.length,
+          scenes.length,
+        );
       } on PostgrestException catch (error) {
         if (!_isMissingFunction(error)) rethrow;
         _noteMissingFunction('replace_script v2');
@@ -1216,15 +1160,20 @@ class SupabaseService {
       throw const ServerTooOldException(function);
     }
     try {
-      return await _scriptRpc(function, {
-        'p_production_id': productionId,
-        'p_base_revision': baseRevision,
-        'p_upserts': upserts,
-        'p_deleted_ids': deletedIds,
-        'p_scenes': scenes,
-        'p_line_count': lineCount,
-        'p_remove_recorded': removeRecorded,
-      }, lineCount, scenes.length);
+      return await _scriptRpc(
+        function,
+        {
+          'p_production_id': productionId,
+          'p_base_revision': baseRevision,
+          'p_upserts': upserts,
+          'p_deleted_ids': deletedIds,
+          'p_scenes': scenes,
+          'p_line_count': lineCount,
+          'p_remove_recorded': removeRecorded,
+        },
+        lineCount,
+        scenes.length,
+      );
     } on PostgrestException catch (error) {
       if (!_isMissingFunction(error)) rethrow;
       _noteMissingFunction(function);
@@ -1364,32 +1313,6 @@ class SupabaseService {
   Future<void> unsubscribe(RealtimeChannel channel) {
     return _client.removeChannel(channel);
   }
-}
-
-/// One production that disappears for its whole cast with the account.
-class AccountDeletionImpact {
-  const AccountDeletionImpact({
-    required this.productionId,
-    required this.title,
-    required this.castCount,
-  });
-
-  final String productionId;
-  final String title;
-
-  /// Other people who have joined it.
-  final int castCount;
-}
-
-/// The account still exists because some of its files could not be deleted.
-/// Trying again continues where it stopped.
-class AccountDeletionIncompleteException implements Exception {
-  const AccountDeletionIncompleteException();
-
-  @override
-  String toString() =>
-      'Your account could not be fully deleted yet. Check your connection and '
-      'try again.';
 }
 
 /// The cloud has a newer take of this line by the same person, so this one was

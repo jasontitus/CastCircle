@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
+import '../../core/share_origin.dart';
 import '../../core/responsive.dart';
 
 import 'package:path/path.dart' as p;
@@ -1013,6 +1014,7 @@ class _ProductionHubScreenState extends ConsumerState<ProductionHubScreen> {
             await context.push('/ai-models');
             if (mounted) _checkModels();
           }),
+          _drawerPage(Icons.feedback_outlined, 'Send Feedback', '/feedback'),
           _drawerPage(Icons.settings, 'Settings', '/settings'),
         ],
       ),
@@ -1278,13 +1280,10 @@ class _ProductionHubScreenState extends ConsumerState<ProductionHubScreen> {
 
       if (!context.mounted) return;
 
-      final box = context.findRenderObject() as RenderBox?;
       await Share.shareXFiles(
         [XFile(filePath, mimeType: 'text/plain')],
         text: 'CastCircle export: ${production.title}',
-        sharePositionOrigin: box != null
-            ? box.localToGlobal(Offset.zero) & box.size
-            : Rect.zero,
+        sharePositionOrigin: shareOriginOf(context),
       );
     } catch (e, stack) {
       DebugLogService.instance.logError(

@@ -157,7 +157,9 @@ void main() {
   }
 
   Future<void> signOut(WidgetRef ref) async {
-    await teardownAccountState(ref);
+    await teardownAccountState(
+      ProviderScope.containerOf(ref.context, listen: false),
+    );
     server.userId = null;
     await setAccountIdentity(ref, null);
   }

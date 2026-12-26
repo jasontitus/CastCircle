@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:castcircle/app.dart';
 import 'package:castcircle/data/models/script_models.dart';
 import 'package:castcircle/data/models/script_sync_models.dart';
@@ -111,6 +113,7 @@ void main() {
     await backend.signOut(tester);
   });
 
+  // The Mac app does not ask.
   testWidgets('"Later" on the voice download is remembered', (tester) async {
     final app = await pumpShell(
       tester,
@@ -131,7 +134,7 @@ void main() {
     // Still offered, without being in the way.
     expect(find.textContaining('voices aren\'t downloaded'), findsOneWidget);
     await app.close();
-  });
+  }, skip: Platform.isMacOS);
 
   testWidgets('an error on the sign-in stream does not break the app', (
     tester,

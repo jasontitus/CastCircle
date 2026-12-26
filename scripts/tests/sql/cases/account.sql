@@ -19,32 +19,34 @@ insert into recordings(production_id, line_id, user_id, audio_url, object_name)
   values (t.p1(), t.line(t.p1(), 4)::text, t.b(), 'u', t.object(t.p1(), 1, 'ann1'));
 insert into cast_members_duplicate_archive select cm.*, cm.id, now() from cast_members cm where user_id = t.a();
 
-select t.sign_in(t.d());
-select t.eq('impact counts people, not parts or yourself', (select jsonb_agg(p - 'production_id') from jsonb_array_elements(account_deletion_impact()) p),
-  '[{"title":"Hamlet","cast_count":2},{"title":"Macbeth","cast_count":1}]'::jsonb);
-select t.sign_in(t.b());
-select t.eq('nothing organized', account_deletion_impact(), '[]'::jsonb);
-select t.sign_in(t.a());
-select t.eq('own production only', account_deletion_impact(),
-  '[{"production_id":"33333333-3333-4333-8333-333333333333","title":"Ann''s play","cast_count":1}]'::jsonb);
-
 select t.admin();
+-- A stale queue row must not become a claim on a castmate's current take.
 insert into recording_object_cleanup(production_id, requested_by, object_name) values (t.p1(), t.a(), t.object(t.p1(), 6, 'raj'));
 select t.sign_in(t.a());
-select t.eq('refuses before preparation', delete_account(), false);
-select prepare_account_deletion() as files \gset
-select t.eq('her files and those in her production', jsonb_array_length(:'files'::jsonb), 4);
-select t.eq('refuses while files remain', delete_account(), false);
--- The app dies after the first file; everything can be repeated.
-select t.eq('first file', t.clean(json_build_array(:'files'::json->0)), 1);
+select delete_my_account() as answer \gset
+select t.eq('deleted', :'answer'::json->>'deleted', 'true');
+select t.eq('her files, and everybody''s in her production', (select array_agg(substring(name from '[^/]+$') order by name)
+  from json_array_elements_text(:'answer'::json->'objects') name), array['ann1.m4a', 'never-saved.m4a', 'ann2.m4a', 'raj-in-anns.m4a']);
+select t.eq('repeat after a lost reply', delete_my_account()::jsonb, :'answer'::jsonb);
 select t.fails('no new uploads', $$select t.upload(t.object(t.p1(), 1, 'late'))$$, '42501');
-select t.eq('the rest is handed out again', jsonb_array_length(prepare_account_deletion()), 3);
-select t.eq('refuses again', delete_account(), false);
-select t.eq('all files removed', t.clean(prepare_account_deletion()::json), 3);
-select t.eq('nothing left to do', prepare_account_deletion(), '[]'::jsonb);
-select t.eq('deleted', delete_account(), true);
-select t.eq('repeat after a lost reply', delete_account(), true);
-select t.eq('prepare after deletion', prepare_account_deletion(), '[]'::jsonb);
+select t.eq('a castmate''s take elsewhere is out of reach', t.storage_remove(t.object(t.p1(), 6, 'raj')), 0);
+-- The app dies after the first file; everything can be repeated.
+select t.eq('a castmate''s file in her production', t.storage_remove(t.object('33333333-3333-4333-8333-333333333333', 1, 'raj-in-anns')), 1);
+select t.eq('the rest is still listed', json_array_length(complete_account_deletion()->'remaining'), 3);
+select t.eq('own files', t.storage_remove(t.object(t.p1(), 1, 'ann1')) + t.storage_remove(t.object(t.p2(), 1, 'ann2'))
+  + t.storage_remove(t.object(t.p1(), 2, 'never-saved')), 3);
+-- Uploads that were committed in the instant the account went.
+select t.admin();
+insert into storage.objects(bucket_id, name, owner_id) values
+  ('recordings', t.object(t.p1(), 5, 'straggler'), t.a()::text),
+  ('recordings', t.object('33333333-3333-4333-8333-333333333333', 2, 'raj-straggler'), t.b()::text),
+  ('recordings', t.object(t.p1(), 5, 'not-hers'), t.b()::text);
+select t.sign_in(t.a());
+select t.eq('stragglers are listed', json_array_length(complete_account_deletion()->'remaining'), 2);
+select t.eq('stragglers go', t.storage_remove(t.object(t.p1(), 5, 'straggler'))
+  + t.storage_remove(t.object('33333333-3333-4333-8333-333333333333', 2, 'raj-straggler')), 2);
+select t.eq('not somebody else''s', t.storage_remove(t.object(t.p1(), 5, 'not-hers')), 0);
+select t.eq('nothing left', complete_account_deletion()->>'remaining', '[]');
 -- A deleted account's sign-in works until it expires. It gets one answer.
 select t.fails('after deletion: ' || call, 'select ' || call, 'P0001', 'This account no longer exists') from unnest(array[
   $$create_production(null, 'x', 'ABCDEF')$$, $$create_production(null, 'x', 'NOBODY')$$, $$create_production(t.p1(), 'Hamlet', 'ABCDEF')$$,
@@ -72,21 +74,19 @@ select t.eq('other takes stay', (select array_agg(substring(object_name from '[^
   array['raj.m4a', 'ann1.m4a']);
 select t.eq('other accounts stay', (select count(*) from auth.users), 3::bigint);
 
--- The last step waits for the file, and then for its acknowledgement.
+-- A file whose take was never saved, from someone who has left the cast.
 select t.sign_in(t.x());
 select join_production(t.p1()::text, 'ABCDEF', '', 'Sam');
 select t.upload(t.object(t.p1(), 2, 'sam'));
 delete from cast_members where user_id = t.x();
-select t.eq('a file nobody listed', delete_account(), false);
-select prepare_account_deletion()->0->>'id' as job \gset
-select t.storage_remove(t.object(t.p1(), 2, 'sam'));
-select t.eq('not acknowledged', delete_account(), false);
-select t.eq('acknowledged', complete_recording_cleanup(:'job'), true);
-select t.eq('gone', delete_account(), true);
+select t.eq('listed', json_array_length(delete_my_account()->'objects'), 1);
+select t.eq('removed', t.storage_remove(t.object(t.p1(), 2, 'sam')), 1);
+select t.eq('gone', complete_account_deletion()->>'remaining', '[]');
 select t.admin();
+select t.eq('no file is left on a list', (select count(*) from deleted_account_objects), 0::bigint);
 
 -- A new table that points at auth.users without a cascade would make account
--- deletion fail. Handle it in prepare_account_deletion, then list it here.
+-- deletion fail. Handle it in delete_my_account, then list it here.
 select t.eq('foreign keys to auth.users without a cascade',
   (select array_agg(conrelid::regclass::text || '.' || a.attname order by conrelid::regclass::text) from pg_constraint c
    join pg_attribute a on a.attrelid = c.conrelid and a.attnum = c.conkey[1]

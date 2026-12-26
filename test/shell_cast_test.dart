@@ -4,7 +4,8 @@ import 'package:castcircle/data/models/cast_member_model.dart';
 import 'package:castcircle/data/models/production_models.dart';
 import 'package:castcircle/data/services/demo_production_service.dart';
 import 'package:castcircle/features/cast_manager/cast_manager_screen.dart';
-import 'package:castcircle/features/cast_manager/invite_text.dart';
+import 'package:castcircle/core/constants.dart';
+import 'package:castcircle/core/invite_text.dart';
 import 'package:castcircle/features/cast_manager/share_production.dart';
 import 'package:castcircle/main.dart' show databaseProvider;
 import 'package:castcircle/data/services/voice_config_service.dart';
@@ -655,18 +656,18 @@ void main() {
 
   group('inviting', () {
     test('the message works for someone without the app', () {
-      final text = inviteText(
+      final text = InviteText.forCharacter(
         productionTitle: 'Hamlet',
         joinCode: 'ABC234',
         characterName: 'OPHELIA',
         actorName: 'Sam',
       );
       expect(text, contains('play OPHELIA in "Hamlet"'));
-      expect(text, contains(getTheAppUrl));
-      expect(text, contains('enter ABC234'));
+      expect(text, contains(AppConstants.iosBetaUrl));
+      expect(text, contains('enter join code ABC234'));
       expect(text, contains('castcircle://'));
       expect(
-        text.indexOf(getTheAppUrl),
+        text.indexOf(AppConstants.iosBetaUrl),
         lessThan(text.indexOf('castcircle://')),
       );
     });
@@ -695,7 +696,7 @@ void main() {
       await backend.signIn(tester);
       final app = await open(tester);
       await app.tap(find.byTooltip('Share code'));
-      expect(sharedTexts.single, contains(getTheAppUrl));
+      expect(sharedTexts.single, contains(AppConstants.iosBetaUrl));
       expect(sharedTexts.single, contains('ABC234'));
       await app.close();
       await backend.signOut(tester);

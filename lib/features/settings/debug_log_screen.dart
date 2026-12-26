@@ -5,10 +5,15 @@ import '../../main.dart' show firebaseAvailable;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:share_plus/share_plus.dart';
+import 'package:supabase_flutter/supabase_flutter.dart' show PostgrestException;
+import 'package:uuid/uuid.dart';
+
+import '../../core/app_version.dart';
+import '../../core/share_origin.dart';
+import '../../data/services/feedback_service.dart';
 
 import '../../data/services/debug_log_service.dart';
 import '../../data/services/supabase_service.dart';
-import '../../core/share_origin.dart';
 import '../../core/toast.dart';
 
 class DebugLogScreen extends StatefulWidget {
@@ -49,6 +54,75 @@ class _DebugLogScreenState extends State<DebugLogScreen> {
     super.dispose();
   }
 
+  /// Upload the log shown on screen to the developer.
+  ///
+  /// Signed in, it goes up as this account's raw log. Not signed in, the
+  /// server only accepts it in the shape of guest feedback (and only once
+  /// the guest-feedback migration is applied) — so that is how it is sent,
+  /// and a refusal says what to do instead rather than printing a database
+  /// error.
+  Future<void> _sendToDeveloper() async {
+    final entries = _log.entriesForCategory(_filter);
+    final text = entries.map((e) => e.toLine()).join('\n');
+    final label = _filter != null ? _filter!.tag : 'full';
+    final messenger = ScaffoldMessenger.of(context);
+    final supa = SupabaseService.instance;
+    try {
+      if (!supa.isInitialized) throw Exception('Supabase not initialized');
+      final user = supa.currentUser;
+      if (user != null) {
+        await supa.client.from('debug_reports').insert({
+          'user_id': user.id,
+          'user_email': user.email ?? 'unknown',
+          'label': label,
+          'content': text,
+          'entry_count': entries.length,
+        });
+      } else {
+        final version = await AppVersion.load();
+        await FeedbackService.instance.submit(
+          FeedbackDraft(
+            id: const Uuid().v4(),
+            kind: FeedbackKind.problem,
+            message: 'Debug log sent from the Debug Log screen ($label).',
+          ),
+          FeedbackEnvironment.current(version.tag),
+        );
+      }
+      // Do NOT clear the log here — uploading and wiping in one tap is
+      // surprising and destroys the local copy the user may still need. Use
+      // the explicit "Clear log" (trash) action to clear.
+      if (mounted) setState(() {});
+      messenger.showAutoToast(
+        SnackBar(content: Text('Sent $label log (${entries.length} entries)')),
+      );
+    } on FeedbackSendException catch (e) {
+      messenger.showAutoToast(
+        SnackBar(
+          content: Text(
+            '${e.userMessage} Use the share button to send the log another '
+            'way.',
+          ),
+          duration: const Duration(seconds: 8),
+        ),
+      );
+    } catch (e) {
+      _log.logError(
+        LogCategory.network,
+        'Debug log upload failed type=${e.runtimeType}',
+      );
+      messenger.showAutoToast(
+        SnackBar(
+          content: Text(
+            "Couldn't send the log (${e is PostgrestException ? 'server said ${e.code}' : 'no connection'}). "
+            'Use the share button to send it another way.',
+          ),
+          duration: const Duration(seconds: 8),
+        ),
+      );
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final entries = _log.entriesForCategory(_filter);
@@ -62,43 +136,7 @@ class _DebugLogScreenState extends State<DebugLogScreen> {
           IconButton(
             icon: const Icon(Icons.cloud_upload),
             tooltip: 'Send to developer',
-            onPressed: () async {
-              final entries = _log.entriesForCategory(_filter);
-              final text = entries.map((e) => e.toLine()).join('\n');
-              final label = _filter != null ? _filter!.tag : 'full';
-              try {
-                final supa = SupabaseService.instance;
-                if (!supa.isInitialized)
-                  throw Exception('Supabase not initialized');
-                final email = supa.currentUser?.email ?? 'unknown';
-                await supa.client.from('debug_reports').insert({
-                  'user_id': supa.currentUser?.id,
-                  'user_email': email,
-                  'label': label,
-                  'content': text,
-                  'entry_count': entries.length,
-                });
-                // Do NOT clear the log here — uploading and wiping in one tap
-                // is surprising and destroys the local copy the user may still
-                // need. Use the explicit "Clear log" (trash) action to clear.
-                if (mounted) {
-                  setState(() {});
-                  ScaffoldMessenger.of(context).showAutoToast(
-                    SnackBar(
-                      content: Text(
-                        'Sent $label log (${entries.length} entries)',
-                      ),
-                    ),
-                  );
-                }
-              } catch (e) {
-                if (mounted) {
-                  ScaffoldMessenger.of(
-                    context,
-                  ).showAutoToast(SnackBar(content: Text('Send failed: $e')));
-                }
-              }
-            },
+            onPressed: _sendToDeveloper,
           ),
           IconButton(
             icon: const Icon(Icons.share),
@@ -112,7 +150,7 @@ class _DebugLogScreenState extends State<DebugLogScreen> {
               Share.share(
                 text,
                 subject: 'CastCircle $label',
-                sharePositionOrigin: shareOrigin(context),
+                sharePositionOrigin: shareOriginOf(context),
               );
             },
           ),

@@ -1,9 +1,10 @@
 import 'dart:async';
 import 'dart:io';
 
-import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'line_transcript.dart';
+import 'speaker_level.dart';
 import 'stt_channel.dart';
 import 'debug_log_service.dart';
 import 'voice_level_detector.dart';
@@ -93,13 +94,22 @@ class SttService {
   // ── Carried transcript (mcpzim-style) ─────────────────
   //
   // Apple's recognizer auto-finalizes after ~0.6s of intra-utterance
-  // silence. Without carrying, each restarted session begins from
-  // scratch and a dramatic pause mid-line wipes the transcript (and
-  // the match score with it). We fold finalized text into a carried
-  // prefix and emit the merged transcript so the line accumulates
-  // seamlessly across pauses.
-  String _carriedTranscript = '';
-  String _lastPartial = '';
+  // silence, and can also start its text over inside a session. Without
+  // carrying, a dramatic pause mid-line wipes the transcript (and the
+  // match score with it). [LineTranscript] keeps what was heard and
+  // emits the merged transcript so the line accumulates across both.
+  final LineTranscript _transcript = LineTranscript();
+  int _loggedRestarts = 0;
+  int _resultCount = 0;
+
+  /// Recognizer results received for the line being listened to, and the
+  /// words heard so far. For the log: a line that fails with one result is a
+  /// recognizer that stopped talking, not a line that was misheard.
+  int get resultCount => _resultCount;
+  int get heardWordCount {
+    final text = _transcript.text.trim();
+    return text.isEmpty ? 0 : text.split(_wsRe).length;
+  }
 
   /// Recognition sessions in a row that failed, or were over at once, without
   /// hearing a word.
@@ -117,16 +127,35 @@ class SttService {
 
   // ── Input level / endpointing ──────────────────────────
   //
-  // The native tap reports mic energy ~12×/s. The detector smooths it and
-  // tells speech from quiet; here we track how long it has been quiet for
-  // end-of-utterance detection.
-  final _voice = VoiceLevelDetector();
+  // The native tap reports mic energy ~12×/s, smoothed for the UI and to tell
+  // speech from quiet; here we track how long it has been quiet for
+  // end-of-utterance detection. Two detectors, because the two microphones
+  // differ: iPhone levels are boosted, so quiet is judged against a fixed level
+  // until the recognizer has heard this actor and then against their own peak
+  // ([SpeakerLevel]). Android's are not, so there the bar follows the room
+  // ([VoiceLevelDetector]).
+  final SpeakerLevel _level = SpeakerLevel();
+  final VoiceLevelDetector _voice = VoiceLevelDetector();
+  bool _adaptive = false;
+  bool _heardVoice = false;
+
+  /// Start judging a new line. [adaptive] on Android.
+  void _startLevels({required bool adaptive}) {
+    _adaptive = adaptive;
+    _heardVoice = false;
+    _level.reset();
+    _voice.startLine(adaptive: adaptive);
+  }
+
   bool _recordOnlyCapture = false;
 
   DateTime? _silenceStart;
 
   /// Whether the microphone hears someone speaking right now.
-  bool get hearsVoice => _voice.hearsVoice;
+  bool get hearsVoice => _adaptive ? _voice.hearsVoice : !_level.isQuiet;
+
+  /// Whether someone has spoken since the line started.
+  bool get _hasHeardVoice => _adaptive ? _voice.heardVoice : _heardVoice;
 
   /// Called with the smoothed input level (0..1) on every level event.
   void Function(double level)? onLevel;
@@ -159,29 +188,20 @@ class SttService {
 
   void _handleLevel(double level) {
     _voice.add(level);
-    onLevel?.call(_voice.level);
+    onLevel?.call(_level.add(level));
+    if (hearsVoice) _heardVoice = true;
 
     if (!_isListening) return;
 
-    if (_voice.hearsVoice) {
+    if (hearsVoice) {
       _silenceStart = null;
       onSilence?.call(Duration.zero);
-    } else if (_voice.heardVoice) {
+    } else if (_hasHeardVoice) {
       _silenceStart ??= DateTime.now();
       onSilence?.call(DateTime.now().difference(_silenceStart!));
     } else {
       _silenceStart = null;
     }
-  }
-
-  /// Merge two transcript fragments with whitespace-aware joining.
-  @visibleForTesting
-  static String mergeTranscripts(String carried, String partial) {
-    final a = carried.trim();
-    final b = partial.trim();
-    if (a.isEmpty) return b;
-    if (b.isEmpty) return a;
-    return '$a $b';
   }
 
   /// Start listening for speech. Calls [onResult] with recognized words
@@ -219,11 +239,12 @@ class SttService {
     _onResult = onResult;
     _onDone = onDone;
     _vocabHints = vocabularyHints;
-    _carriedTranscript = '';
-    _lastPartial = '';
+    _transcript.reset();
+    _loggedRestarts = 0;
+    _resultCount = 0;
     _failures = 0;
     _silenceStart = null;
-    _voice.startLine(adaptive: false);
+    _startLevels(adaptive: false);
     _sttChannel.onLevel = _handleLevel;
 
     await _startAppleSession();
@@ -237,34 +258,51 @@ class SttService {
     _currentLevelSessionId = nativeSessionId;
     final startedAt = Stopwatch()..start();
     var failed = false;
+    var heardWords = false; // in this session
     final ok = await _sttChannel.listen(
       sessionId: nativeSessionId,
       onDevice: true,
       contextualStrings: _vocabHints,
       onResult: (text, isFinal) {
         if (gen != _sessionGen) return;
-        _lastPartial = text;
-        _onResult?.call(mergeTranscripts(_carriedTranscript, text));
+        _resultCount++;
+        final merged = _transcript.update(text);
+        if (_transcript.restartsInSession > _loggedRestarts) {
+          // Counts only — the words are the actor's script.
+          _loggedRestarts = _transcript.restartsInSession;
+          DebugLogService.instance.log(
+            LogCategory.stt,
+            'recognizer started its text over mid-session '
+            '(final=$isFinal): kept ${_transcript.closedWordCount} words',
+          );
+        }
+        if (text.trim().isNotEmpty) {
+          heardWords = true;
+          _level.speechRecognized();
+        }
+        _onResult?.call(merged);
       },
       onError: () {
-        if (startedAt.elapsed < _quickFailure || _voice.heardVoice) {
+        if (startedAt.elapsed < _quickFailure || _hasHeardVoice) {
           failed = true;
         }
       },
       onDone: () {
         if (gen != _sessionGen) return;
         final useless = failed || startedAt.elapsed < _quickFailure;
-        _failures = useless && _lastPartial.isEmpty ? _failures + 1 : 0;
+        _failures = useless && !heardWords ? _failures + 1 : 0;
         final limit = failed ? _maxFailures : _maxQuickEnds;
         if (_continuous && _isListening && _failures < limit) {
           // The recognizer auto-finalized (intra-utterance pause).
           // Carry the finalized text forward and restart so the
           // transcript keeps accumulating.
-          _carriedTranscript = mergeTranscripts(
-            _carriedTranscript,
-            _lastPartial,
+          _transcript.endSession();
+          _loggedRestarts = _transcript.restartsInSession;
+          DebugLogService.instance.log(
+            LogCategory.stt,
+            'recognizer session ended mid-line: carrying '
+            '${_transcript.closedWordCount} words into the next',
           );
-          _lastPartial = '';
           // Auto-restart after brief pause. Guard on the session generation:
           // if a NEW listen() started during the 200ms (next actor line),
           // this stale restart would tear down and recreate its native
@@ -308,10 +346,10 @@ class SttService {
     _onResult = null;
     _onDone = null;
     _vocabHints = null;
-    _carriedTranscript = '';
-    _lastPartial = '';
+    _transcript.reset();
+    _loggedRestarts = 0;
     _silenceStart = null;
-    _voice.startLine(adaptive: false);
+    _startLevels(adaptive: false);
     onSilence = null;
     onLevel = null;
     _sttChannel.onLevel = null;
@@ -353,13 +391,18 @@ class SttService {
     // Hyphens become spaces BEFORE normalizing: _normalize deletes them,
     // gluing "good-humoured" into one token the recognizer (which emits
     // "good humoured") could never produce.
-    final exp = _normalize(
-      _dialogueOnly(expected).replaceAll('-', ' '),
-    ).split(_wsRe).where((w) => w.isNotEmpty).toList();
+    final exp = _scoredWords(
+      _normalize(
+        _dialogueOnly(expected).replaceAll('-', ' '),
+      ).split(_wsRe).where((w) => w.isNotEmpty).toList(),
+    );
     if (exp.isEmpty) return true;
-    final spo = _normalize(
-      spoken.replaceAll('-', ' '),
-    ).split(_wsRe).where((w) => w.isNotEmpty).toList();
+    final spo = _asWritten(
+      exp,
+      _normalize(
+        spoken.replaceAll('-', ' '),
+      ).split(_wsRe).where((w) => w.isNotEmpty).toList(),
+    );
     if (spo.isEmpty) return false;
     // Anchor: the transcript must actually END at the line's ending — one
     // of the line's last two words must be among the last two heard words.
@@ -386,6 +429,65 @@ class SttService {
     return hits >= (tail.length <= 2 ? 1 : 2);
   }
 
+  /// [spoken] with its word boundaries put where the script has them.
+  ///
+  /// The recognizer decides for itself whether a sound is one word or two
+  /// ("cannot" as "can not", "today" as "to day"), and compared word for
+  /// word each such difference costs the line a word or two. Only joins and
+  /// splits that produce the script's own words are made; everything else is
+  /// left as heard.
+  static List<String> _asWritten(List<String> expected, List<String> spoken) {
+    if (spoken.length < 2 && expected.length < 2) return spoken;
+    final words = expected.toSet();
+    final pairs = <String, int>{};
+    for (var i = 0; i + 1 < expected.length; i++) {
+      pairs.putIfAbsent(expected[i] + expected[i + 1], () => i);
+    }
+    final out = <String>[];
+    for (var i = 0; i < spoken.length; i++) {
+      final word = spoken[i];
+      if (words.contains(word)) {
+        out.add(word);
+        continue;
+      }
+      final pair = pairs[word];
+      if (pair != null) {
+        out
+          ..add(expected[pair])
+          ..add(expected[pair + 1]);
+        continue;
+      }
+      if (i + 1 < spoken.length &&
+          !words.contains(spoken[i + 1]) &&
+          words.contains(word + spoken[i + 1])) {
+        out.add(word + spoken[i + 1]);
+        i++;
+        continue;
+      }
+      out.add(word);
+    }
+    return out;
+  }
+
+  /// Laughter and hesitation, as a script spells them. The recognizer does
+  /// not write these down: for "Ha, ha! Are you honest?" it returned "Are you
+  /// honest" (the take replayed through SFSpeechRecognizer, 2026-10-10), so
+  /// the line scored 3 of 5 — under the threshold on every attempt, and a
+  /// line said perfectly waited out the timeout (field, builds 169 and 170).
+  static const _unwrittenSounds = {
+    'ha', 'hah', 'haha', 'heh', 'hee', 'hm', 'hmm', 'mm', 'mhm', 'uh', 'um', //
+    'er', 'erm',
+  };
+
+  /// The words of a line an actor can be held to: everything but
+  /// [_unwrittenSounds], unless the line is nothing else.
+  static List<String> _scoredWords(List<String> expected) {
+    final words = expected
+        .where((word) => !_unwrittenSounds.contains(word))
+        .toList();
+    return words.isEmpty ? expected : words;
+  }
+
   static double matchScore(String expected, String spoken) {
     // Stage directions in parentheses/brackets aren't spoken by the actor, so
     // don't count them as expected words (otherwise "(crossing)" would make
@@ -394,8 +496,11 @@ class SttService {
     final normalizedExpected = _normalize(dialogueExpected);
     if (normalizedExpected.isEmpty) return 1.0;
 
-    final expectedWords = normalizedExpected.split(_wsRe);
-    final spokenWords = _normalize(spoken.replaceAll('-', ' ')).split(_wsRe);
+    final expectedWords = _scoredWords(normalizedExpected.split(_wsRe));
+    final spokenWords = _asWritten(
+      expectedWords,
+      _normalize(spoken.replaceAll('-', ' ')).split(_wsRe),
+    );
 
     if (spokenWords.isEmpty ||
         (spokenWords.length == 1 && spokenWords[0].isEmpty)) {
@@ -479,12 +584,12 @@ class SttService {
     _onResult = null;
     _onDone = null;
     _vocabHints = null;
-    _carriedTranscript = '';
-    _lastPartial = '';
+    _transcript.reset();
+    _loggedRestarts = 0;
     _isListening = true;
     _silenceStart = null;
     // Android's microphone is not boosted for us; see [VoiceLevelDetector].
-    _voice.startLine(adaptive: true);
+    _startLevels(adaptive: true);
     _sttChannel.onLevel = _handleLevel;
 
     final ok = await startRecording(path);
@@ -533,12 +638,12 @@ class SttService {
       _onResult = null;
       _onDone = null;
       _vocabHints = null;
-      _carriedTranscript = '';
-      _lastPartial = '';
+      _transcript.reset();
+      _loggedRestarts = 0;
       _isListening = false;
       _currentLevelSessionId = null;
       _silenceStart = null;
-      _voice.startLine(adaptive: false);
+      _startLevels(adaptive: false);
       onSilence = null;
       onLevel = null;
       _sttChannel.onLevel = null;

@@ -5,6 +5,7 @@ import 'package:go_router/go_router.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:uuid/uuid.dart';
 
+import '../../core/invite_text.dart';
 import '../../core/responsive.dart';
 import '../../core/theme/app_theme.dart';
 import '../../data/models/cast_member_model.dart';
@@ -488,7 +489,7 @@ class _BulkCastSetupScreenState extends ConsumerState<BulkCastSetupScreen> {
                 itemBuilder: (context, index) {
                   final charName = actors[index].characterName;
                   final actorName = actors[index].displayName;
-                  final text = inviteText(
+                  final text = InviteText.forCharacter(
                     productionTitle: title,
                     joinCode: joinCode,
                     characterName: charName,

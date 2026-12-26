@@ -1579,14 +1579,25 @@ Future<void> restoreCloudProductions(WidgetRef ref) async {
   final supa = SupabaseService.instance;
   if (!supa.isInitialized || !supa.isSignedIn) return;
   try {
+    // Whose productions these are. The fetch takes a while; if the user
+    // signs out (or is replaced) before it returns, saving the rows would
+    // put this account's productions into whoever is active by then.
     final userId = supa.currentUser?.id;
+    final namespace = ref.read(activeAccountNamespaceProvider);
     final container = ProviderScope.containerOf(ref.context, listen: false);
     final knownCodes = {
       for (final p in ref.read(productionsProvider)) p.id: p.joinCode,
     };
     final rows = await supa.fetchMyProductions();
-    // Another account's list by now, and none of its business.
-    if (rows.isEmpty || supa.currentUser?.id != userId) return;
+    if (rows.isEmpty) return;
+    if (supa.currentUser?.id != userId ||
+        container.read(activeAccountNamespaceProvider) != namespace) {
+      DebugLogService.instance.log(
+        LogCategory.network,
+        'Cloud production restore dropped: the account changed meanwhile',
+      );
+      return;
+    }
 
     final localIds = ref.read(productionsProvider).map((p) => p.id).toSet();
     final missing = rows
@@ -1950,7 +1961,11 @@ Future<ParsedScript?> loadPersistedScript(
 /// Wipe every in-memory account-scoped provider and pause background sync
 /// before sign-out. Persisted artifacts (Drift rows, queue jobs, upload
 /// checkpoints) are account-namespaced and intentionally survive.
-Future<void> teardownAccountState(WidgetRef ref) async {
+///
+/// Takes the [ProviderContainer] rather than a WidgetRef so it can finish
+/// after the screen that started it is gone (account deletion runs it once
+/// the server has answered, by which time the route may have changed).
+Future<void> teardownAccountState(ProviderContainer ref) async {
   final productions = ref.read(productionsProvider.notifier);
   final currentProduction = ref.read(currentProductionProvider.notifier);
   final currentScript = ref.read(currentScriptProvider.notifier);

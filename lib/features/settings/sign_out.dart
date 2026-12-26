@@ -6,6 +6,7 @@ import '../../data/services/supabase_service.dart';
 import '../../main.dart';
 import '../../providers/production_providers.dart';
 import '../auth/auth_screen.dart';
+import 'account_deletion_flow.dart' show accountDeletionMarkerKey;
 
 /// What went wrong while signing out. This device is signed out either way.
 enum SignOutProblem { serverUnreachable, localCleanup }
@@ -33,12 +34,17 @@ Future<SignOutProblem?> _signOut(WidgetRef ref) async {
   // Start account teardown while the WidgetRef is definitely alive. The
   // coordinator captures all providers synchronously before its first await;
   // awaiting its completion below therefore cannot touch a disposed ref.
-  final accountTeardown = teardownAccountState(ref);
+  final accountTeardown = teardownAccountState(
+    ProviderScope.containerOf(ref.context, listen: false),
+  );
 
   // Clear persisted skip-auth flag. Awaited: fire-and-forget raced the
   // navigation, and an app kill before the flush meant next launch still
   // read auth_skipped=true and skipped straight past sign-in.
   await preferences.remove('auth_skipped');
+  // Nothing more can be learned about a pending deletion once the session is
+  // gone; settleAccountDeletionBeforeSignOut asked while it could be.
+  await preferences.remove(accountDeletionMarkerKey);
 
   // Sign out of Supabase if there's an active session.
   if (SupabaseService.instance.isInitialized &&

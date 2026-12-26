@@ -38,6 +38,7 @@ create table storage.objects(
   bucket_id text,
   name text,
   owner_id text,
+  created_at timestamptz not null default now(),
   unique (bucket_id, name)
 );
 alter table storage.objects enable row level security;

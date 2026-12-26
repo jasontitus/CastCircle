@@ -1,11 +1,9 @@
 import 'dart:convert';
 
-import 'package:castcircle/app.dart';
 import 'package:castcircle/data/services/deep_link_service.dart';
 import 'package:castcircle/data/services/supabase_service.dart';
 import 'package:castcircle/providers/production_providers.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 
@@ -648,8 +646,7 @@ void main() {
       final prefs = await receiveAndClose(tester);
       final app = await pumpShell(tester, prefs: prefs);
       expect(_pending(app)?.code, 'ABC234');
-      final ref = tester.element(find.byType(CastCircleApp)) as WidgetRef;
-      await tester.runAsync(() => teardownAccountState(ref));
+      await tester.runAsync(() => teardownAccountState(app.container));
       await app.settle();
       expect('${saved(app)}', isNot(contains('ABC234')));
       await app.close();

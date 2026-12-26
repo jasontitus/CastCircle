@@ -74,8 +74,9 @@ class ProductionRepository {
       );
 
   /// Remove a production from this device. With [forEveryone] false the user
-  /// only left it: what other accounts on this device have in it stays.
-  Future<void> deleteProduction(String id, {bool forEveryone = true}) async {
+  /// only left it: what other accounts on this device have in it stays, and
+  /// this returns false because the production is still here for them.
+  Future<bool> deleteProduction(String id, {bool forEveryone = true}) async {
     final recordings = forEveryone
         ? await _db.getRecordingsForProduction(id)
         : await _db.getRecordingsOf(id, accountNamespace);
@@ -123,6 +124,23 @@ class ProductionRepository {
         );
       }
     }
+    return gone;
+  }
+
+  /// Remove what this account still has in productions that belong to other
+  /// accounts on this device: its takes, and its unsent changes. Returns the
+  /// files of those takes that could not be deleted.
+  Future<List<String>> forgetAccount() async {
+    final kept = <String>[];
+    for (final stored in await _db.forgetAccount(accountNamespace)) {
+      final path = await _resolveRecordingPath(stored);
+      try {
+        await _deleteRecordingFile(path);
+      } catch (_) {
+        kept.add(path);
+      }
+    }
+    return kept;
   }
 
   Future<models.Production?> getProduction(String id) async {

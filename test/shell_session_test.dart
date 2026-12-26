@@ -1,11 +1,16 @@
 import 'dart:async';
 
 import 'package:castcircle/app.dart';
+import 'package:castcircle/data/services/account_deletion_service.dart';
 import 'package:castcircle/data/services/deep_link_service.dart';
+import 'package:castcircle/data/services/supabase_service.dart';
+import 'package:castcircle/features/settings/account_deletion_flow.dart';
 import 'package:castcircle/features/settings/delete_account_screen.dart';
 import 'package:castcircle/providers/production_providers.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:supabase_flutter/supabase_flutter.dart';
 
 import 'support/shell_harness.dart';
 
@@ -149,6 +154,57 @@ void main() {
     await app.close();
   });
 
+  testWidgets('a session that ends while an earlier deletion is being checked '
+      'does not promise that everything is still here', (tester) async {
+    await backend.signIn(tester);
+    final account = Completer<Object?>();
+    backend.onAuth = (path, _) => path == 'user' ? account.future : null;
+    final app = await pumpShell(
+      tester,
+      prefs: {accountDeletionMarkerKey: FakeBackend.userId},
+      settle: false,
+    );
+    await app.settle();
+    expect(backend.calls, contains('auth/user'));
+    await backend.signOut(tester);
+    await app.expectStack('/auth');
+    await app.settle();
+    expect(find.textContaining('confirm that your account'), findsOneWidget);
+    expect(find.textContaining('still here'), findsNothing);
+    account.complete(http.Response('{}', 500));
+    await app.settle();
+    await app.expectStack('/auth');
+    await app.close();
+  });
+
+  testWidgets('a deletion that went through unseen is finished at the next '
+      'launch', (tester) async {
+    await backend.signIn(tester);
+    backend.onAuth = (path, _) => path == 'user'
+        ? http.Response(
+            '{"code":"user_not_found","message":"User not found"}',
+            403,
+            headers: {
+              'content-type': 'application/json',
+              'x-supabase-api-version': '2024-01-01',
+            },
+          )
+        : null;
+    backend.rpc['complete_account_deletion'] = (_) => {'remaining': []};
+    final app = await pumpShell(
+      tester,
+      prefs: {accountDeletionMarkerKey: FakeBackend.userId},
+      settle: false,
+    );
+    await app.settle(20);
+    await app.expectStack('/auth');
+    expect(find.text('Your account was deleted.'), findsOneWidget);
+    expect(find.textContaining('still here'), findsNothing);
+    expect(SupabaseService.instance.isSignedIn, isFalse);
+    expect(backend.calls, isNot(contains('rpc/delete_my_account')));
+    await app.close();
+  });
+
   testWidgets('Delete account is only held open while it is deleting', (
     tester,
   ) async {
@@ -159,25 +215,30 @@ void main() {
     await app.settle(10);
     await app.expectStack('/auth');
     expect(_signedOut, findsOneWidget);
+    expect(find.textContaining('still here'), findsOneWidget);
     await app.close();
 
-    final answer = Completer<void>();
+    final answer = Completer<Object?>();
+    backend.rpc['delete_my_account'] = (_) => answer.future;
     app = await open(tester);
     app.router.routerDelegate.navigatorKey.currentState!.push(
       MaterialPageRoute<void>(
         builder: (_) => DeleteAccountScreen(
-          loadImpact: () async => const [],
-          deleteAccount: () => answer.future,
+          service: AccountDeletionService.forClient(Supabase.instance.client),
         ),
       ),
     );
     await app.settle();
+    await tester.enterText(
+      find.byKey(const Key('delete-account-confirm')),
+      DeleteAccountScreen.confirmationWord,
+    );
+    await app.settle();
     await app.tap(find.text('Delete my account'));
-    await app.tap(find.text('Delete for good'));
     await backend.signOut(tester);
     await app.settle(20);
-    expect(find.text('Deleting your account…'), findsOneWidget);
-    answer.completeError(StateError('no route'));
+    expect(find.text('Deleting…'), findsOneWidget);
+    answer.completeError(http.ClientException('no route'));
     await app.settle(12);
     await app.expectStack('/auth');
     expect(find.textContaining('confirm that your account'), findsOneWidget);

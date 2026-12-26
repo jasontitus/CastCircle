@@ -72,8 +72,7 @@ class KokoroOnnxService {
   /// side. macOS service tests await this to know a queued request is no
   /// longer merely pending.
   final _generationStarted = StreamController<void>.broadcast(sync: true);
-  Future<void> get nextGenerationStarted =>
-      _generationStarted.stream.first;
+  Future<void> get nextGenerationStarted => _generationStarted.stream.first;
 
   /// Native flag shared with the isolate's generate callback: any request
   /// whose seq is below this value aborts. Process-wide memory — the only
@@ -226,43 +225,41 @@ class KokoroOnnxService {
       if (!ready.isCompleted) ready.complete(false);
     });
 
-    fromIsolate.listen(
-      (msg) {
-        if (epoch != _epoch) {
-          // Stopped before it could be told to end.
-          if (msg is SendPort) msg.send(_dispose);
-          return;
-        }
-        if (msg is SendPort) {
-          _toIsolate = msg;
-        } else if (msg is Map) {
-          if (msg['ready'] == true && !ready.isCompleted) {
-            ready.complete(true);
-          } else if (msg.containsKey('initError')) {
-            _dlog.logError(LogCategory.tts, 'KokoroOnnx: ${msg['initError']}');
-            if (!ready.isCompleted) ready.complete(false);
-          } else if (msg.containsKey('seq')) {
-            final req = _inFlight;
-            _inFlight = null;
-            if (req != null && req.seq == msg['seq']) {
-              if (msg.containsKey('error')) {
-                _dlog.logError(
-                  LogCategory.tts,
-                  'KokoroOnnx synth failed: ${msg['error']}',
-                );
-                req.completer.complete(null);
-              } else if (msg['aborted'] == true) {
-                req.completer.complete(null);
-              } else {
-                _restarts = 0;
-                req.completer.complete(msg['path'] as String?);
-              }
+    fromIsolate.listen((msg) {
+      if (epoch != _epoch) {
+        // Stopped before it could be told to end.
+        if (msg is SendPort) msg.send(_dispose);
+        return;
+      }
+      if (msg is SendPort) {
+        _toIsolate = msg;
+      } else if (msg is Map) {
+        if (msg['ready'] == true && !ready.isCompleted) {
+          ready.complete(true);
+        } else if (msg.containsKey('initError')) {
+          _dlog.logError(LogCategory.tts, 'KokoroOnnx: ${msg['initError']}');
+          if (!ready.isCompleted) ready.complete(false);
+        } else if (msg.containsKey('seq')) {
+          final req = _inFlight;
+          _inFlight = null;
+          if (req != null && req.seq == msg['seq']) {
+            if (msg.containsKey('error')) {
+              _dlog.logError(
+                LogCategory.tts,
+                'KokoroOnnx synth failed: ${msg['error']}',
+              );
+              req.completer.complete(null);
+            } else if (msg['aborted'] == true) {
+              req.completer.complete(null);
+            } else {
+              _restarts = 0;
+              req.completer.complete(msg['path'] as String?);
             }
-            _pump();
           }
+          _pump();
         }
-      },
-    );
+      }
+    });
 
     try {
       await spawn(

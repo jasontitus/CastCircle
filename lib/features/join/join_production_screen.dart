@@ -17,7 +17,7 @@ import '../../providers/script_saver.dart';
 import '../../core/toast.dart';
 import '../auth/auth_screen.dart';
 import '../cast_manager/cloud_cast.dart';
-import '../cast_manager/invite_text.dart';
+import '../../core/invite_text.dart';
 import '../production_hub/cloud_script.dart';
 
 class JoinProductionScreen extends ConsumerStatefulWidget {

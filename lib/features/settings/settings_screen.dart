@@ -5,11 +5,11 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/legacy.dart';
-import 'package:package_info_plus/package_info_plus.dart';
 import 'package:go_router/go_router.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../../core/app_version.dart';
 import '../../core/constants.dart';
 import '../../core/responsive.dart';
 import '../../core/share_origin.dart';
@@ -19,6 +19,7 @@ import '../../data/services/supabase_service.dart';
 import '../../data/services/tts_service.dart';
 import '../../main.dart' show sharedPreferencesProvider;
 import '../auth/auth_screen.dart';
+import 'account_deletion_flow.dart';
 import '../rehearsal/rehearsal_settings.dart';
 import 'sign_out.dart';
 
@@ -156,21 +157,6 @@ final understudyFallbackProvider = _persistedRehearsalSetting(
 /// Rehearsal script font size (adjustable via +/- in rehearsal top bar).
 final rehearsalFontSizeProvider = _persistedRehearsalSetting('fontSize', 18.0);
 
-// Memoized: the version can't change while the app runs, and a fresh
-// PackageInfo future per rebuild made the FutureBuilder flicker through its
-// loading state on every settings rebuild.
-Future<String>? _versionFuture;
-
-/// The installed version, for Settings and the About box.
-Future<String> appVersionLabel() => _versionFuture ??= () async {
-  try {
-    final info = await PackageInfo.fromPlatform();
-    return 'Version ${info.version} (${info.buildNumber})';
-  } catch (_) {
-    return 'Version unavailable';
-  }
-}();
-
 class SettingsScreen extends ConsumerWidget {
   const SettingsScreen({super.key});
 
@@ -207,6 +193,25 @@ class SettingsScreen extends ConsumerWidget {
         maxWidth: 640,
         child: ListView(
           children: [
+            // First, above the sliders: someone who opened Settings because
+            // something went wrong shouldn't have to scroll to say so.
+            _sectionHeader(context, 'Help & Feedback'),
+            ListTile(
+              leading: const Icon(Icons.feedback_outlined),
+              title: const Text('Send feedback'),
+              subtitle: const Text(
+                'Report a problem or suggest an idea — this is a beta',
+              ),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => context.push('/feedback'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.help_outline),
+              title: const Text('How it works'),
+              subtitle: const Text('Replay the introduction'),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => context.push('/welcome'),
+            ),
             _sectionHeader(context, 'Rehearsal'),
             ListTile(
               title: const Text('Jump back'),
@@ -330,7 +335,7 @@ class SettingsScreen extends ConsumerWidget {
                 Share.share(
                   text,
                   subject: 'CastCircle Web Editor',
-                  sharePositionOrigin: shareOrigin(context),
+                  sharePositionOrigin: shareOriginOf(context),
                 );
               },
             ),
@@ -356,6 +361,7 @@ class SettingsScreen extends ConsumerWidget {
                 onTap: () => _confirmSignOut(context, ref),
               ),
               ListTile(
+                key: const Key('settings-delete-account'),
                 leading: const Icon(Icons.delete_forever_outlined),
                 title: const Text('Delete account'),
                 subtitle: const Text('See what goes first, then decide'),
@@ -364,11 +370,13 @@ class SettingsScreen extends ConsumerWidget {
               ),
             ],
             _sectionHeader(context, 'About'),
-            FutureBuilder<String>(
-              future: appVersionLabel(),
+            FutureBuilder<AppVersion>(
+              future: AppVersion.load(),
               builder: (context, snap) => ListTile(
                 title: const Text('CastCircle'),
-                subtitle: Text(snap.data ?? 'Version unavailable'),
+                subtitle: Text(
+                  'Beta · Version ${snap.data?.display ?? 'unavailable'}',
+                ),
                 leading: const Icon(Icons.theater_comedy),
               ),
             ),
@@ -481,6 +489,23 @@ class SettingsScreen extends ConsumerWidget {
       ),
     );
     if (confirmed != true || !context.mounted) return;
+
+    // Signing out ends the only session that can ask the server what became
+    // of a deletion the app never saw finish.
+    final container = ProviderScope.containerOf(context, listen: false);
+    final router = GoRouter.of(context);
+    final messenger = ScaffoldMessenger.of(context);
+    if (await settleAccountDeletionBeforeSignOut(container)) {
+      messenger.showAutoToast(
+        const SnackBar(
+          content: Text('Your account was deleted.'),
+          duration: Duration(seconds: 6),
+        ),
+      );
+      router.go('/auth');
+      return;
+    }
+    if (!context.mounted) return;
 
     final problem = await signOutOfAccount(ref);
     if (!context.mounted) return;

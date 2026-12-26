@@ -386,59 +386,6 @@ void main() {
     });
   });
 
-  group('account deletion', () {
-    test('lists the productions that go with it', () async {
-      rest.functions['account_deletion_impact'] = (_) => [
-        {'production_id': _production, 'title': 'Hamlet', 'cast_count': 7},
-      ];
-      final impact = await rest.service.fetchAccountDeletionImpact();
-      expect(impact.single.title, 'Hamlet');
-      expect(impact.single.castCount, 7);
-    });
-
-    test('removes files first and repeats until the server agrees', () async {
-      await rest.signIn();
-      final files = [
-        {'id': 'c1', 'object_name': '$_production/a.m4a'},
-        {'id': 'c2', 'object_name': '$_production/b.m4a'},
-      ];
-      rest.functions['prepare_account_deletion'] = (_) => [...files];
-      var refused = 0;
-      rest.functions['complete_recording_cleanup'] = (params) {
-        if (params['p_cleanup_id'] == 'c1' && refused++ == 0) return false;
-        files.removeWhere((file) => file['id'] == params['p_cleanup_id']);
-        return true;
-      };
-      rest.functions['delete_account'] = (_) => files.isEmpty;
-
-      await rest.service.deleteAccount();
-      expect(files, isEmpty);
-      expect(
-        rest.calls.where((call) => call.$1 == 'delete_account'),
-        hasLength(2),
-      );
-    });
-
-    test('says so when files remain', () async {
-      await rest.signIn();
-      rest.functions['prepare_account_deletion'] = (_) => [];
-      rest.functions['delete_account'] = (_) => false;
-      await expectLater(
-        rest.service.deleteAccount(),
-        throwsA(isA<AccountDeletionIncompleteException>()),
-      );
-    });
-
-    test('touches nothing on a server that cannot do it', () async {
-      await rest.signIn();
-      await expectLater(
-        rest.service.deleteAccount(),
-        throwsA(isA<ServerTooOldException>()),
-      );
-      expect(rest.calls.map((call) => call.$1), ['prepare_account_deletion']);
-    });
-  });
-
   group('deleting a production', () {
     Future<bool> deleteWithReply(Object? reply) async {
       await rest.signIn();

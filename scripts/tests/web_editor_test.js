@@ -1926,7 +1926,7 @@ test('line breaks typed or pasted into a line keep the words apart', async () =>
       [type]: new Blob([type === 'text/plain' ? 'To be, or not to be,\nthat is' : '<p>To be, or not to be,</p><p>that is</p>'], { type }),
     })]), type);
     await page.dblclick(`.line-text[data-line-index="${i + 1}"]`);
-    await page.keyboard.press('Control+v');
+    await page.keyboard.press('ControlOrMeta+v'); // Cmd on a Mac
     await page.keyboard.press('Enter');
     assert.equal(await lineText(page, i + 1), 'To be, or not to be, that is');
   }
@@ -1935,7 +1935,8 @@ test('line breaks typed or pasted into a line keep the words apart', async () =>
   await page.fill('#edit-text', 'One\nTwo');
   await page.click('#btn-edit-save');
   await page.dblclick('.line-text[data-line-index="4"]');
-  await page.keyboard.press('End');
+  // End only scrolls on a Mac.
+  await page.keyboard.press(process.platform === 'darwin' ? 'Meta+ArrowDown' : 'End');
   await page.keyboard.type(' three');
   await page.keyboard.press('Enter');
   assert.equal(await page.evaluate(() => scriptLines[4].text), 'One\nTwo three');

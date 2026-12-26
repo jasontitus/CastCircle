@@ -13,6 +13,9 @@ const _paddle = MethodChannel('com.lineguide/paddle_ocr');
 const _mlKit = MethodChannel('google_mlkit_text_recognizer');
 const _paths = MethodChannel('plugins.flutter.io/path_provider');
 
+/// On a Mac the import falls back to Vision, not to ML Kit.
+final _noMlKit = Platform.isMacOS;
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   final messenger =
@@ -81,7 +84,7 @@ void main() {
     );
     expect(pages, [1, 2]);
     expect(mlKitPages, lessThanOrEqualTo(2));
-  });
+  }, skip: _noMlKit);
 
   test(
     'cancelling while the text layer is read does not go on to OCR',
@@ -116,5 +119,5 @@ void main() {
       throwsA(isA<NoTextInPdfException>()),
     );
     expect(mlKitPages, 5);
-  });
+  }, skip: _noMlKit);
 }

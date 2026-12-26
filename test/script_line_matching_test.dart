@@ -236,10 +236,7 @@ void main() {
 
   test('repeating a word does not make lines alike', () {
     expect(
-      ids(
-        [('A', 'No and then he left us')],
-        [('A', 'No no no no and then')],
-      ),
+      ids([('A', 'No and then he left us')], [('A', 'No no no no and then')]),
       ['n0'],
     );
   });

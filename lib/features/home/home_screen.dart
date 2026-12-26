@@ -1,17 +1,21 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
+import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:uuid/uuid.dart';
 
+import '../../core/app_version.dart';
 import '../../core/responsive.dart';
 import '../../core/share_origin.dart';
 import '../../data/services/analytics_service.dart';
 import '../../data/services/debug_log_service.dart';
+import '../../data/services/local_account_purge.dart';
 import '../../data/services/recording_sync_service.dart';
 import '../../data/models/production_models.dart';
 import '../../data/models/script_models.dart';
@@ -21,7 +25,6 @@ import '../../features/cast_manager/share_production.dart';
 import '../../features/onboarding/model_setup_screen.dart';
 import '../../features/onboarding/welcome_screen.dart';
 import '../../features/production_hub/cloud_script.dart';
-import '../../features/settings/settings_screen.dart' show appVersionLabel;
 import '../../main.dart' show rootScaffoldMessengerKey;
 import '../../providers/production_providers.dart';
 import '../../providers/script_saver.dart';
@@ -98,6 +101,13 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       appBar: AppBar(
         title: const Text('CastCircle'),
         actions: [
+          // First in the row, and the only one that isn't navigation chrome:
+          // during the beta, telling us what broke is a primary action.
+          IconButton(
+            icon: const Icon(Icons.feedback_outlined),
+            tooltip: 'Send feedback',
+            onPressed: () => context.push('/feedback'),
+          ),
           IconButton(
             icon: const Icon(Icons.settings),
             tooltip: 'Settings',
@@ -545,7 +555,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
           text,
           subject: 'CastCircle: Edit $prodTitle',
           // The list item's own context is not a box.
-          sharePositionOrigin: shareOrigin(this.context),
+          sharePositionOrigin: shareOriginOf(this.context),
         );
     }
   }
@@ -690,9 +700,20 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       );
     }
     try {
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.remove('script_backup_${production.id}');
-      await prefs.remove('rehearsal_character_${production.id}');
+      // Everything the production keeps outside the database: its settings
+      // (script_backup_<id> is a full copy of the script), the imported
+      // PDF, and the cloned-voice cache. Shared with account deletion.
+      Directory? documents;
+      try {
+        documents = await getApplicationDocumentsDirectory();
+      } catch (_) {
+        documents = null;
+      }
+      await removeProductionLocalExtras(
+        production.id,
+        preferences: await SharedPreferences.getInstance(),
+        documents: documents,
+      );
     } catch (error, stack) {
       DebugLogService.instance.logError(
         LogCategory.error,
@@ -823,7 +844,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     } catch (error, stack) {
       dlog.logError(
         LogCategory.error,
-        '_submitProduction: local persistence failed for "$title"',
+        '_submitProduction: local persistence failed',
         error,
         stack,
       );
@@ -896,12 +917,14 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   }
 
   Future<void> _showAbout() async {
-    final version = await appVersionLabel();
+    // The real build, not a literal: this is the number a tester reads out
+    // when reporting a problem.
+    final version = await AppVersion.load();
     if (!mounted) return;
     showAboutDialog(
       context: context,
       applicationName: 'CastCircle',
-      applicationVersion: version,
+      applicationVersion: 'Beta ${version.display}',
       children: [
         const Text(
           'Help actors learn their lines by rehearsing with '
@@ -919,6 +942,17 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
             },
             icon: const Icon(Icons.help_outline),
             label: const Text('How it works'),
+          ),
+        ),
+        Align(
+          alignment: Alignment.centerLeft,
+          child: TextButton.icon(
+            onPressed: () {
+              Navigator.of(context).pop();
+              context.push('/feedback');
+            },
+            icon: const Icon(Icons.feedback_outlined),
+            label: const Text('Send feedback'),
           ),
         ),
       ],

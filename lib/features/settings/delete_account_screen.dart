@@ -5,31 +5,61 @@ import 'package:go_router/go_router.dart';
 
 import '../../core/responsive.dart';
 import '../../core/toast.dart';
-import '../../data/models/production_models.dart';
-import '../../data/models/script_sync_models.dart';
-import '../../data/services/debug_log_service.dart';
-import '../../data/services/demo_production_service.dart';
+import '../../data/services/account_deletion_service.dart';
+import '../../data/services/analytics_service.dart';
 import '../../data/services/supabase_service.dart';
+import '../../main.dart';
 import '../../providers/production_providers.dart';
-import '../auth/auth_screen.dart'
-    show deletionUnconfirmedProvider, supportEmail;
-import '../cast_manager/share_production.dart';
-import 'sign_out.dart';
+import '../auth/auth_screen.dart' show deletionUnconfirmedProvider;
+import 'account_deletion_flow.dart';
 
 /// A deletion is running, so the app must not leave the account by itself.
 final deletingAccountProvider = StateProvider<bool>((ref) => false);
 
-/// Settings > Account > Delete account. Shows what goes, asks twice, deletes.
+/// Clears the device once the server has deleted the account. Returns false
+/// when some local data could not be removed.
+typedef AccountFinalizer =
+    Future<bool> Function(
+      ProviderContainer container, {
+      required String userId,
+    });
+
+/// Confirms and performs account deletion.
+///
+/// Until the server confirms, the account is intact and the user stays
+/// signed in with the reason on screen. Once it does, this screen clears the
+/// device and goes to sign-in itself — everything it needs is captured
+/// before the request is sent, so the cleanup still runs if the route has
+/// changed underneath it by then.
 class DeleteAccountScreen extends ConsumerStatefulWidget {
   const DeleteAccountScreen({
     super.key,
-    @visibleForTesting this.loadImpact,
-    @visibleForTesting this.deleteAccount,
+    this.service,
+    this.email,
+    this.localProductions,
+    this.finalize,
   });
 
-  /// Stand in for the server calls in tests.
-  final Future<List<AccountDeletionImpact>> Function()? loadImpact;
-  final Future<void> Function()? deleteAccount;
+  /// Test hook: replaces the Supabase-backed service.
+  @visibleForTesting
+  final AccountDeletionService? service;
+
+  /// Test hook: replaces the signed-in account's address.
+  @visibleForTesting
+  final String? email;
+
+  /// Test hook: this account's productions on this device that were never
+  /// uploaded. Defaults to reading the local database.
+  @visibleForTesting
+  final Future<List<OwnedProduction>> Function(Set<String> onServer)?
+  localProductions;
+
+  /// Test hook: replaces [finalizeDeletedAccount].
+  @visibleForTesting
+  final AccountFinalizer? finalize;
+
+  /// What the user types to arm the button.
+  static const confirmationWord = 'DELETE';
 
   @override
   ConsumerState<DeleteAccountScreen> createState() =>
@@ -37,264 +67,488 @@ class DeleteAccountScreen extends ConsumerStatefulWidget {
 }
 
 class _DeleteAccountScreenState extends ConsumerState<DeleteAccountScreen> {
-  /// Null until the server has said what would be deleted.
-  List<AccountDeletionImpact>? _impact;
-  String? _error;
+  final _confirmController = TextEditingController();
+  late final AccountDeletionService _service =
+      widget.service ?? AccountDeletionService.instance;
+  late final String? _email =
+      widget.email ?? SupabaseService.instance.currentUser?.email;
+
+  /// Productions the server says this account organizes. Null while loading
+  /// and after a failed load.
+  List<OwnedProduction>? _owned;
+
+  /// This account's productions that exist only on this device.
+  List<OwnedProduction> _localOnly = const [];
+  AccountDeletionException? _loadFailure;
+  AccountDeletionException? _deleteFailure;
+  bool _listChanged = false;
   bool _deleting = false;
 
   @override
   void initState() {
     super.initState();
-    _loadImpact();
+    _confirmController.addListener(_onConfirmChanged);
+    _loadOwned();
   }
 
-  Future<void> _loadImpact() async {
-    if (_error != null) setState(() => _error = null);
+  @override
+  void dispose() {
+    _confirmController.removeListener(_onConfirmChanged);
+    _confirmController.dispose();
+    super.dispose();
+  }
+
+  void _onConfirmChanged() => setState(() {});
+
+  bool get _confirmed =>
+      _confirmController.text.trim().toUpperCase() ==
+      DeleteAccountScreen.confirmationWord;
+
+  /// Deleting is offered only once the user has been shown what goes with
+  /// the account — including the productions their cast would lose.
+  bool get _canDelete => _owned != null && _confirmed && !_deleting;
+
+  /// What would be lost that the server can't list: productions made on this
+  /// device (as a guest, or still waiting to upload) and never synced. The
+  /// device's copy is the only one.
+  Future<List<OwnedProduction>> _readLocalOnly(Set<String> onServer) async {
+    final hook = widget.localProductions;
+    if (hook != null) return hook(onServer);
+    final userId = _service.userId;
+    final local = await ref
+        .read(productionRepositoryProvider)
+        .getAllProductions();
+    return [
+      for (final production in local)
+        if (!onServer.contains(production.id) &&
+            (production.organizerId == 'local' ||
+                production.organizerId == userId))
+          OwnedProduction(id: production.id, title: production.title),
+    ];
+  }
+
+  /// Fetch both lists. Throws [AccountDeletionException].
+  Future<(List<OwnedProduction>, List<OwnedProduction>)> _fetchLists() async {
+    final owned = await _service.ownedProductions();
+    List<OwnedProduction> localOnly;
     try {
-      final load =
-          widget.loadImpact ??
-          SupabaseService.instance.fetchAccountDeletionImpact;
-      final impact = await load();
-      if (mounted) setState(() => _impact = impact);
-    } catch (error, stack) {
-      _log('Loading what account deletion removes failed', error, stack);
-      if (!mounted) return;
-      setState(
-        () => _error = _notSupported(error)
-            ? _notSupportedMessage
-            : 'Couldn\'t check what would be deleted. Check your connection '
-                  'and try again. If it keeps failing, email $supportEmail '
-                  'and we\'ll delete your account for you.',
+      localOnly = await _readLocalOnly({for (final p in owned) p.id});
+    } catch (e) {
+      throw AccountDeletionException(
+        AccountDeletionFailure.unconfirmed,
+        'local list ${e.runtimeType}',
       );
+    }
+    return (owned, localOnly);
+  }
+
+  Future<void> _loadOwned() async {
+    setState(() {
+      _owned = null;
+      _loadFailure = null;
+    });
+    try {
+      final (owned, localOnly) = await _fetchLists();
+      if (!mounted) return;
+      setState(() {
+        _owned = owned;
+        _localOnly = localOnly;
+      });
+    } on AccountDeletionException catch (e) {
+      if (!mounted) return;
+      setState(() => _loadFailure = e);
     }
   }
 
-  static void _log(String message, Object error, StackTrace stack) =>
-      DebugLogService.instance.logError(
-        LogCategory.error,
-        message,
-        error,
-        stack,
-      );
+  static Set<String> _ids(List<OwnedProduction> list) => {
+    for (final production in list) production.id,
+  };
 
-  /// The server has not been given this feature yet.
-  static bool _notSupported(Object error) => error is ServerTooOldException;
-
-  static const _notSupportedMessage =
-      'You can\'t delete your account in the app yet. Email $supportEmail '
-      'from the address you signed up with and we\'ll delete it for you.';
-
-  /// Productions nobody else has a copy of. They belong to this account on
-  /// this device, so they could not be opened again after it is gone.
-  List<Production> get _onThisDeviceOnly => [
-    for (final production in ref.read(productionsProvider))
-      if (isOnThisDeviceOnly(production) &&
-          !DemoProductionService.isDemo(production))
-        production,
-  ];
-
-  Future<void> _confirmAndDelete() async {
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('Delete your account for good?'),
-        content: const Text(
-          'Everything listed here is deleted straight away. Nobody can bring '
-          'it back.',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('Keep my account'),
-          ),
-          FilledButton(
-            style: FilledButton.styleFrom(
-              backgroundColor: Theme.of(context).colorScheme.error,
-              foregroundColor: Theme.of(context).colorScheme.onError,
-            ),
-            onPressed: () => Navigator.pop(context, true),
-            child: const Text('Delete for good'),
-          ),
-        ],
-      ),
-    );
-    if (confirmed != true || !mounted) return;
-
-    ref.read(deletionUnconfirmedProvider.notifier).state = false;
+  Future<void> _delete() async {
+    if (!_canDelete) return;
+    // Held by the notifiers, not `ref`: this screen may be gone by the end.
     final running = ref.read(deletingAccountProvider.notifier);
+    ref.read(deletionUnconfirmedProvider.notifier).state = false;
     running.state = true;
     try {
-      await _delete();
+      await _deleteAccount();
     } finally {
       if (running.mounted) running.state = false;
     }
   }
 
-  Future<void> _delete() async {
-    setState(() {
-      _deleting = true;
-      _error = null;
-    });
-    try {
-      final delete =
-          widget.deleteAccount ?? SupabaseService.instance.deleteAccount;
-      await delete();
-    } catch (error, stack) {
-      _log('Account deletion failed', error, stack);
-      if (!mounted) return;
-      ref.read(deletionUnconfirmedProvider.notifier).state = !_notSupported(
-        error,
-      );
+  Future<void> _deleteAccount() async {
+    final userId = _service.userId;
+    if (userId == null) {
       setState(() {
-        _deleting = false;
-        _error = _notSupported(error)
-            ? _notSupportedMessage
-            : 'We couldn\'t confirm that your account was deleted. Check your '
-                  'connection and try again. If it keeps failing, email '
-                  '$supportEmail and we\'ll delete it for you.';
+        _deleteFailure = const AccountDeletionException(
+          AccountDeletionFailure.notSignedIn,
+        );
       });
       return;
     }
-    // Back is held while deleting, so this State outlives the request.
-    if (!mounted) return;
-    final productions = ref.read(productionsProvider.notifier);
-    final account = ref.read(activeAccountNamespaceProvider);
-    for (final production in [...ref.read(productionsProvider)]) {
-      try {
-        await productions.remove(
-          production.id,
-          forEveryone:
-              production.organizerId == account ||
-              isOnThisDeviceOnly(production),
-        );
-      } catch (error, stack) {
-        _log('Removing a deleted account\'s production failed', error, stack);
+    FocusScope.of(context).unfocus();
+
+    // Everything the cleanup needs, taken now: once the server has deleted
+    // the account the cleanup must run even if this screen is gone.
+    final container = ProviderScope.containerOf(context, listen: false);
+    final router = GoRouter.of(context);
+    final messenger = ScaffoldMessenger.of(context);
+    final preferences = ref.read(sharedPreferencesProvider);
+    final finalize = widget.finalize ?? finalizeDeletedAccount;
+    final unconfirmed = ref.read(deletionUnconfirmedProvider.notifier);
+
+    setState(() {
+      _deleting = true;
+      _deleteFailure = null;
+      _listChanged = false;
+    });
+
+    // The list on screen is what the user agreed to. If it has changed (a
+    // production created on another device, an upload that just finished),
+    // show the new one and ask again rather than delete something unnamed.
+    try {
+      final (owned, localOnly) = await _fetchLists();
+      final changed =
+          !_sameIds(_ids(owned), _ids(_owned!)) ||
+          !_sameIds(_ids(localOnly), _ids(_localOnly));
+      if (changed) {
+        if (!mounted) return;
+        setState(() {
+          _owned = owned;
+          _localOnly = localOnly;
+          _listChanged = true;
+          _deleting = false;
+        });
+        return;
       }
+    } on AccountDeletionException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _deleting = false;
+        _deleteFailure = e;
+      });
+      return;
     }
-    if (!mounted) return;
-    // The account is gone, so a server refusing to close its session is not
-    // worth reporting.
-    await signOutOfAccount(ref);
-    if (!mounted) return;
-    ScaffoldMessenger.of(context).showAutoToast(
-      const SnackBar(content: Text('Your account has been deleted.')),
+
+    await preferences.setString(accountDeletionMarkerKey, userId);
+    final AccountDeletionResult result;
+    try {
+      result = await _service.deleteAccount();
+    } on AccountDeletionException catch (e) {
+      // "Unconfirmed" keeps the marker: the request may have landed, and the
+      // next launch will find out. Anything else means the account exists.
+      if (e.failure != AccountDeletionFailure.unconfirmed) {
+        await preferences.remove(accountDeletionMarkerKey);
+      } else if (unconfirmed.mounted) {
+        // Should the session end too, the sign-in screen must not claim that
+        // everything is still here.
+        unconfirmed.state = true;
+      }
+      if (!mounted) return;
+      setState(() {
+        _deleting = false;
+        _deleteFailure = e;
+      });
+      return;
+    }
+
+    // The account is gone. From here on nothing depends on this widget.
+    AnalyticsService.instance.logAccountDeleted();
+    final deviceCleared = await finalize(container, userId: userId);
+    messenger.showAutoToast(
+      SnackBar(
+        content: Text(_doneMessage(result, deviceCleared)),
+        duration: const Duration(seconds: 8),
+      ),
     );
-    context.go('/auth');
+    router.go('/auth');
+  }
+
+  static bool _sameIds(Set<String> a, Set<String> b) =>
+      a.length == b.length && a.containsAll(b);
+
+  static String _doneMessage(AccountDeletionResult result, bool deviceCleared) {
+    if (result.recordingsPending > 0) {
+      return 'Your account was deleted. Some recordings are still being '
+          'removed from our servers.';
+    }
+    if (!deviceCleared) {
+      return 'Your account was deleted, but some files on this device '
+          "couldn't be removed. Deleting the app removes them.";
+    }
+    return 'Your account was deleted.';
   }
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final impact = _impact;
-    final deviceOnly = _onThisDeviceOnly;
+    final scheme = theme.colorScheme;
+
     return PopScope(
+      // The request finishes either way; staying put means the user sees
+      // how it ended.
       canPop: !_deleting,
       child: Scaffold(
-        appBar: AppBar(
-          leading: IconButton(
-            icon: const Icon(Icons.arrow_back),
-            tooltip: 'Back',
-            onPressed: _deleting
-                ? null
-                : () => context.canPop() ? context.pop() : context.go('/'),
-          ),
-          title: const Text('Delete account'),
-        ),
-        body: _deleting
-            ? const Center(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    CircularProgressIndicator(),
-                    SizedBox(height: 16),
-                    Text('Deleting your account…'),
+        appBar: AppBar(title: const Text('Delete account')),
+        body: SafeArea(
+          child: ContentConstraint(
+            maxWidth: 640,
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Text(
+                    _email == null
+                        ? 'This permanently deletes your CastCircle account.'
+                        : 'This permanently deletes the CastCircle account '
+                              'for $_email.',
+                    style: theme.textTheme.bodyLarge?.copyWith(height: 1.4),
+                  ),
+                  const SizedBox(height: 20),
+                  Text('What gets deleted', style: theme.textTheme.titleSmall),
+                  const SizedBox(height: 8),
+                  _bullet(theme, 'Your sign-in and profile.'),
+                  _bullet(
+                    theme,
+                    'Every production you organize — for the whole cast, '
+                    'including the recordings your cast made for it.',
+                  ),
+                  _buildOwned(theme),
+                  if (_localOnly.isNotEmpty) _buildLocalOnly(theme),
+                  _bullet(
+                    theme,
+                    'Your recordings and your place in productions other '
+                    'people organize.',
+                  ),
+                  _bullet(
+                    theme,
+                    'Feedback and diagnostic logs you sent from this account.',
+                  ),
+                  _bullet(
+                    theme,
+                    'The copies of your productions on this device. Other '
+                    'devices keep theirs until the app is removed there.',
+                  ),
+                  const SizedBox(height: 12),
+                  Text(
+                    'This can’t be undone.',
+                    style: theme.textTheme.bodyMedium?.copyWith(
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                  const SizedBox(height: 20),
+                  TextField(
+                    key: const Key('delete-account-confirm'),
+                    controller: _confirmController,
+                    enabled: !_deleting,
+                    autocorrect: false,
+                    enableSuggestions: false,
+                    textCapitalization: TextCapitalization.characters,
+                    decoration: const InputDecoration(
+                      labelText:
+                          'Type ${DeleteAccountScreen.confirmationWord} '
+                          'to confirm',
+                      border: OutlineInputBorder(),
+                    ),
+                  ),
+                  if (_listChanged) ...[
+                    const SizedBox(height: 16),
+                    Text(
+                      'Your productions changed since this screen opened. '
+                      'Check the list above, then press delete again.',
+                      key: const Key('delete-account-list-changed'),
+                      style: theme.textTheme.bodyMedium?.copyWith(
+                        color: scheme.error,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
                   ],
-                ),
-              )
-            : ContentConstraint(
-                maxWidth: 560,
-                child: ListView(
-                  padding: const EdgeInsets.all(24),
-                  children: [
-                    if (impact != null) ...[
-                      Text(
-                        'This deletes your account, your recordings and your '
-                        'place in every cast.',
-                        style: theme.textTheme.bodyLarge,
-                      ),
-                      if (impact.isNotEmpty) ...[
-                        const SizedBox(height: 24),
-                        Text(
-                          'Deleted for everyone',
-                          style: theme.textTheme.titleMedium,
-                        ),
-                        const Text(
-                          'You run these productions. Their scripts and '
-                          'recordings go for the whole cast.',
-                        ),
-                        for (final production in impact)
-                          ListTile(
-                            contentPadding: EdgeInsets.zero,
-                            leading: const Icon(Icons.theater_comedy),
-                            title: Text(production.title),
-                            subtitle: Text(switch (production.castCount) {
-                              0 => 'Nobody else has joined',
-                              1 => '1 other person will lose it',
-                              final count => '$count other people will lose it',
-                            }),
-                          ),
-                      ],
-                      if (deviceOnly.isNotEmpty) ...[
-                        const SizedBox(height: 24),
-                        Text(
-                          'Deleted from this device',
-                          style: theme.textTheme.titleMedium,
-                        ),
-                        const Text(
-                          'These were never shared, so there is no other copy.',
-                        ),
-                        for (final production in deviceOnly)
-                          ListTile(
-                            contentPadding: EdgeInsets.zero,
-                            leading: const Icon(Icons.phone_android),
-                            title: Text(production.title),
-                          ),
-                      ],
-                      const SizedBox(height: 24),
-                    ] else if (_error == null)
-                      const Padding(
-                        padding: EdgeInsets.all(32),
-                        child: Center(child: CircularProgressIndicator()),
-                      ),
-                    if (_error != null)
-                      Padding(
-                        padding: const EdgeInsets.only(bottom: 24),
-                        child: Semantics(
-                          liveRegion: true,
-                          child: SelectableText(
-                            _error!,
-                            style: TextStyle(color: theme.colorScheme.error),
-                          ),
-                        ),
-                      ),
-                    if (impact != null)
-                      FilledButton(
-                        style: FilledButton.styleFrom(
-                          backgroundColor: theme.colorScheme.error,
-                          foregroundColor: theme.colorScheme.onError,
-                          minimumSize: const Size.fromHeight(48),
-                        ),
-                        onPressed: _confirmAndDelete,
-                        child: const Text('Delete my account'),
-                      )
-                    else if (_error != null && _error != _notSupportedMessage)
-                      OutlinedButton(
-                        onPressed: _loadImpact,
-                        child: const Text('Try again'),
-                      ),
+                  if (_deleteFailure != null) ...[
+                    const SizedBox(height: 16),
+                    _buildFailure(theme, _deleteFailure!),
                   ],
-                ),
+                  const SizedBox(height: 20),
+                  FilledButton.icon(
+                    key: const Key('delete-account-submit'),
+                    onPressed: _canDelete ? _delete : null,
+                    style: FilledButton.styleFrom(
+                      backgroundColor: scheme.error,
+                      foregroundColor: scheme.onError,
+                    ),
+                    icon: _deleting
+                        ? const SizedBox(
+                            width: 18,
+                            height: 18,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.delete_forever),
+                    label: Text(_deleting ? 'Deleting…' : 'Delete my account'),
+                  ),
+                  if (_deleting) ...[
+                    const SizedBox(height: 8),
+                    Text(
+                      'Deleting your account and removing your recordings. '
+                      'Keep the app open.',
+                      textAlign: TextAlign.center,
+                      style: theme.textTheme.bodySmall,
+                    ),
+                  ],
+                ],
               ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// The productions that go with the account, named — or the reason they
+  /// can't be shown, which blocks deletion until it can.
+  Widget _buildOwned(ThemeData theme) {
+    final muted = theme.colorScheme.onSurface.withValues(alpha: 0.65);
+    const indent = EdgeInsets.only(left: 22, bottom: 8);
+
+    if (_loadFailure != null) {
+      return Padding(
+        padding: indent,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              "Couldn't check which productions you organize, so deleting "
+              'is unavailable for now. ${_loadFailure!.userMessage}',
+              key: const Key('delete-account-load-failed'),
+              style: theme.textTheme.bodyMedium?.copyWith(
+                color: theme.colorScheme.error,
+              ),
+            ),
+            TextButton(onPressed: _loadOwned, child: const Text('Try again')),
+          ],
+        ),
+      );
+    }
+    final owned = _owned;
+    if (owned == null) {
+      return Padding(
+        padding: indent,
+        child: Text(
+          'Checking which productions you organize…',
+          style: theme.textTheme.bodyMedium?.copyWith(color: muted),
+        ),
+      );
+    }
+    if (owned.isEmpty) {
+      return Padding(
+        padding: indent,
+        child: Text(
+          _localOnly.isEmpty
+              ? 'You don’t organize any productions.'
+              : 'You don’t organize any productions on our servers.',
+          style: theme.textTheme.bodyMedium?.copyWith(color: muted),
+        ),
+      );
+    }
+    return Padding(
+      padding: indent,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            owned.length == 1
+                ? 'You organize 1 production:'
+                : 'You organize ${owned.length} productions:',
+            style: theme.textTheme.bodyMedium,
+          ),
+          for (final production in owned)
+            Text(
+              '“${production.title.isEmpty ? 'Untitled' : production.title}”',
+              style: theme.textTheme.bodyMedium?.copyWith(
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  /// Productions that exist only here: this device's copy is the only one,
+  /// so "the copies on this device" would undersell what is lost.
+  Widget _buildLocalOnly(ThemeData theme) {
+    return Padding(
+      padding: const EdgeInsets.only(left: 22, bottom: 8),
+      child: Column(
+        key: const Key('delete-account-local-only'),
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            _localOnly.length == 1
+                ? 'This one was never uploaded — this device has the only '
+                      'copy, and it will be deleted:'
+                : 'These were never uploaded — this device has the only '
+                      'copies, and they will be deleted:',
+            style: theme.textTheme.bodyMedium,
+          ),
+          for (final production in _localOnly)
+            Text(
+              '“${production.title.isEmpty ? 'Untitled' : production.title}”',
+              style: theme.textTheme.bodyMedium?.copyWith(
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _bullet(ThemeData theme, String text) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const SizedBox(width: 22, child: Text('•')),
+          Expanded(child: Text(text, style: theme.textTheme.bodyMedium)),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildFailure(ThemeData theme, AccountDeletionException failure) {
+    final onError = theme.colorScheme.onErrorContainer;
+    return Card(
+      margin: EdgeInsets.zero,
+      color: theme.colorScheme.errorContainer,
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              failure.failure == AccountDeletionFailure.unconfirmed
+                  ? 'Couldn’t confirm'
+                  : 'Account not deleted',
+              style: theme.textTheme.titleSmall?.copyWith(
+                color: onError,
+                fontWeight: FontWeight.bold,
+              ),
+            ),
+            const SizedBox(height: 4),
+            Text(
+              failure.userMessage,
+              style: theme.textTheme.bodyMedium?.copyWith(color: onError),
+            ),
+            const SizedBox(height: 8),
+            OutlinedButton.icon(
+              key: const Key('delete-account-feedback'),
+              onPressed: () => context.push('/feedback'),
+              style: OutlinedButton.styleFrom(foregroundColor: onError),
+              icon: const Icon(Icons.feedback_outlined),
+              label: const Text('Tell us it failed'),
+            ),
+          ],
+        ),
       ),
     );
   }

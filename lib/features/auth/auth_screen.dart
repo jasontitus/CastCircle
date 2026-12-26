@@ -5,7 +5,7 @@ import 'package:flutter_riverpod/legacy.dart';
 import 'package:go_router/go_router.dart';
 
 import 'package:supabase_flutter/supabase_flutter.dart'
-    show AuthException, AuthRetryableFetchException, OtpType;
+    show AuthException, AuthRetryableFetchException, OtpType, User;
 
 import '../../app.dart';
 import '../../data/services/debug_log_service.dart';
@@ -14,12 +14,34 @@ import '../../data/services/supabase_service.dart';
 import '../../main.dart';
 import '../../providers/production_providers.dart';
 import '../../core/toast.dart';
-import '../cast_manager/invite_text.dart';
+import '../../core/invite_text.dart';
 
 /// Auth state provider — tracks whether user is signed in.
 final authStateProvider = StateProvider<bool>((ref) {
   return SupabaseService.instance.isSignedIn;
 });
+
+/// Whether a real account is signed in. [authStateProvider] is also true
+/// for a guest ("Continue without account"), so anything only an account
+/// can do — deleting it, for one — keys on this instead.
+final hasAccountProvider = Provider<bool>((ref) {
+  ref.watch(authStateProvider);
+  return SupabaseService.instance.currentUser != null;
+});
+
+/// True when a sign-up "succeeded" for an address that already has an account.
+///
+/// With email confirmation on, Supabase will not say an address is taken (that
+/// would let anyone probe for accounts). It answers with a placeholder user
+/// that has no session and an EMPTY identity list, and sends no email. Taken at
+/// face value that reads as "check your inbox" for a message that never comes.
+/// A genuinely new sign-up carries one identity; a null list is an older server
+/// shape we can't judge, so it is treated as new.
+@visibleForTesting
+bool signUpHitExistingAccount(User? user) {
+  final identities = user?.identities;
+  return identities != null && identities.isEmpty;
+}
 
 /// The server ended the session, so the sign-in screen has to say why it is
 /// there. True until the next sign-in or choice to go on without an account.
@@ -403,6 +425,13 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
                       context,
                     ).textTheme.bodySmall?.copyWith(color: Colors.grey[400]),
                   ),
+                  const SizedBox(height: 16),
+                  // The one place a tester who can't get in can tell us —
+                  // every other feedback entry point is behind this screen.
+                  TextButton(
+                    onPressed: () => context.push('/feedback'),
+                    child: const Text('Trouble signing in? Tell us'),
+                  ),
                 ],
               ),
             ),
@@ -467,9 +496,7 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
           email,
           password,
         );
-        // The server hides that an address already has an account: it answers
-        // with a user that has no identities, and sends no email.
-        if (res.session == null && (res.user?.identities?.isEmpty ?? false)) {
+        if (res.session == null && signUpHitExistingAccount(res.user)) {
           if (mounted) {
             setState(() {
               _chosenSignUp = false;

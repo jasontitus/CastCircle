@@ -1,7 +1,7 @@
 name: castcircle
 description: "CastCircle - Help actors learn their lines"
 publish_to: 'none'
-version: 0.1.1+168
+version: 0.1.1+172
 
 environment:
   sdk: ^3.11.0
@@ -29,6 +29,9 @@ dependencies:
   path_provider: ^2.1.5
   path: ^1.9.1
   share_plus: ^10.1.4
+  # Direct dep (already transitive via supabase_flutter): opens the mail app
+  # as the fallback when in-app feedback can't be sent.
+  url_launcher: ^6.3.2
 
   # Audio
   just_audio: ^0.10.0

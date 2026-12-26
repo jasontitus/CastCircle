@@ -113,10 +113,46 @@ class DebugLogService {
     r'\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b',
     caseSensitive: false,
   );
-  static final _localPath = RegExp(
-    r'''(?:file://)?(?:/Users/|/private/var/|/var/mobile/|/data/user/)[^\n"',;)\]}]+''',
+  // A path may contain spaces, commas, apostrophes and brackets ("Jane's
+  // Hamlet, cut v2.pdf"), so stopping at punctuation leaked the file name —
+  // and running to the end of the line threw away the reason that followed
+  // it ("… kokoro.onnx failed: Protobuf parsing failed"). So, in order:
+  //   1. a quoted path runs to its closing quote (one followed by the end
+  //      of the value, not an apostrophe inside the name);
+  //   2. an unquoted path runs to the first file extension that ends a
+  //      word, or, with no extension, to the next space.
+  static const _pathRoot =
+      r'(?:file://)?(?:/Users/|/private/var/|/var/mobile/|/var/folders/'
+      r'|/data/user/|/data/data/|/storage/emulated/)';
+  static final _quotedLocalPath = RegExp(
+    '''(['"])$_pathRoot[^\\n]*?\\1(?=\\s*(?:\\(OS Error|[,;)\\]}]|\$|\\n))''',
     caseSensitive: false,
   );
+  static final _localPath = RegExp(
+    '''$_pathRoot(?:[^\\n]*?\\.[A-Za-z0-9]{2,5}(?=['"]?(?:[\\s):,;\\]}]|\$))'''
+    '''|[^\\s'",;)\\]}]*)''',
+    caseSensitive: false,
+  );
+  // A recordings object path is <production>/<character>/<line>/<take>: the
+  // character name is in it — unencoded, spaces and all — whether or not the
+  // URL has a query string. Everything after the bucket prefix goes.
+  static final _recordingObjectUrl = RegExp(
+    r'''\b([a-z][a-z0-9+.-]*://[^\s/]+/storage/v1/object/)[^\n]*''',
+    caseSensitive: false,
+  );
+  // A quoted value in a message is nearly always something the user typed —
+  // a title, a character, a file name. Kept: lower-case identifiers (table,
+  // column and constraint names, which make a database error readable), and
+  // the two places a quoted string is the SERVER's or the SYSTEM's words —
+  // a JSON error's message/hint, and the description after an Apple error
+  // code (Code=1110 "No speech detected").
+  // Stands in for a removed path until the key=value rule has run: that
+  // rule reads a value up to the first space, and "[PATH REDACTED]" has one.
+  static const _pathPlaceholder = '\u0000PATH\u0000';
+  static final _quotedValue = RegExp(
+    r'''((?:\bCode=\S+\s+)|(?:"(?:message|msg|error|error_description|hint)"\s*:\s*))?"([^"\n]*)"''',
+  );
+  static final _identifierOnly = RegExp(r'^[a-z0-9_.]*$');
 
   /// SQLite errors end with the values of the statement, for example the
   /// lines of the script being saved.
@@ -314,6 +350,17 @@ class DebugLogService {
           'Cloud operation [METADATA REDACTED]',
         )
         .replaceAllMapped(
+          _recordingObjectUrl,
+          (match) => '${match.group(1)}$_pathPlaceholder',
+        )
+        .replaceAllMapped(
+          _quotedLocalPath,
+          (match) => '${match.group(1)}$_pathPlaceholder${match.group(1)}',
+        )
+        // Before the key=value rule: that one stops a quoted value at the
+        // first apostrophe, which a file name may contain.
+        .replaceAll(_localPath, _pathPlaceholder)
+        .replaceAllMapped(
           _uriWithQuery,
           (match) => '${match.group(1)}?[REDACTED]',
         )
@@ -326,7 +373,15 @@ class DebugLogService {
           (match) => '${match.group(1)}=[REDACTED]',
         )
         .replaceAll(_email, '[EMAIL REDACTED]')
-        .replaceAll(_localPath, '[PATH REDACTED]');
+        .replaceAll(_pathPlaceholder, '[PATH REDACTED]')
+        .replaceAllMapped(
+          _quotedValue,
+          (match) =>
+              match.group(1) != null ||
+                  _identifierOnly.hasMatch(match.group(2)!)
+              ? match.group(0)!
+              : '"[REDACTED]"',
+        );
   }
 
   /// Append a single entry to the on-disk log immediately. Before [init] sets

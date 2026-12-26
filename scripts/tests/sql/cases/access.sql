@@ -6,18 +6,18 @@ create function t.callable(who text) returns text[] language sql security define
   where n.nspname = 'public' and p.prorettype <> 'trigger'::regtype
     and has_function_privilege(who, p.oid, 'execute') $$;
 select t.eq('anon', t.callable('anon'),
-  array['generate_join_code', 'is_production_member', 'is_production_organizer', 'recording_object_production']);
+  array['generate_join_code', 'guest_feedback_under_limit', 'is_production_member', 'is_production_organizer', 'recording_object_production']);
 select t.eq('authenticated', t.callable('authenticated'), array[
-  'account_deletion_impact', 'change_join_code', 'claim_cast_invitation', 'claim_recording_cleanup', 'complete_recording_cleanup',
-  'create_cast_invitation', 'create_production', 'delete_account', 'delete_production', 'delete_recording_metadata',
-  'fetch_cast_for_join', 'generate_join_code', 'is_production_member', 'is_production_organizer', 'is_recording_cleanup_request',
-  'join_production', 'lookup_production_by_join_code', 'prepare_account_deletion', 'queue_recording_cleanup',
+  'change_join_code', 'claim_cast_invitation', 'claim_recording_cleanup', 'complete_account_deletion', 'complete_recording_cleanup',
+  'create_cast_invitation', 'create_production', 'delete_my_account', 'delete_production', 'delete_recording_metadata',
+  'fetch_cast_for_join', 'generate_join_code', 'is_deleted_account_object', 'is_production_member', 'is_production_organizer', 'is_recording_cleanup_request',
+  'join_production', 'lookup_production_by_join_code', 'queue_recording_cleanup',
   'recording_object_production', 'remove_cast_member', 'replace_script', 'save_recording_metadata', 'save_script_changes']);
 select t.eq('one signature each, or PostgREST calls it ambiguous',
   (select array_agg(proname::text) from (select proname from pg_proc where pronamespace = 'public'::regnamespace group by 1 having count(*) > 1) x), null);
 select t.eq('every definer function pins its search_path',
   (select array_agg(proname::text) from pg_proc where pronamespace = 'public'::regnamespace and prosecdef
-     and proname <> 'handle_new_user' and not coalesce(proconfig::text, '') like '%search_path=public%'), null);
+     and proname <> 'handle_new_user' and not exists (select 1 from unnest(proconfig) c where c in ('search_path=public', 'search_path=""'))), null);
 
 -- Something to find: a take with its audio, in a production Raj is also in.
 select t.sign_in(t.a());
@@ -29,7 +29,7 @@ select t.eq('a castmate sees the take and its audio', (select count(*) from reco
 select t.sign_out();
 select t.fails('anon: ' || call, 'select ' || call, '42501') from unnest(array[
   $$replace_script(t.p1(), '[]', '[]')$$, $$save_script_changes(t.p1(), null, '[]', '{}', '[]', 0)$$,
-  $$account_deletion_impact()$$, $$prepare_account_deletion()$$, $$delete_account()$$, $$delete_production(t.p1())$$,
+  $$delete_my_account()$$, $$complete_account_deletion()$$, $$delete_production(t.p1())$$,
   $$join_production(t.p1()::text, 'ABCDEF')$$, $$claim_cast_invitation('cccccccc-0000-4000-8000-000000000002', 'ABCDEF')$$,
   $$create_cast_invitation(null, t.p1(), 'X', '', null, 'actor')$$, $$create_production(null, 'x', 'x')$$]) call;
 select t.eq('anon reads nothing', (select count(*) from productions) + (select count(*) from script_lines)
@@ -73,8 +73,7 @@ select t.not_organizer();
 select t.eq('a stranger reads nothing', (select count(*) from productions) + (select count(*) from script_lines)
   + (select count(*) from script_scenes) + (select count(*) from cast_members) + (select count(*) from recordings)
   + (select count(*) from storage.objects), 0::bigint);
-select t.eq('a stranger has nothing to delete', prepare_account_deletion(), '[]'::jsonb);
-select t.eq('a stranger deletes only their own account', delete_account(), true);
+select t.eq('a stranger deletes only their own account', delete_my_account()::jsonb, '{"deleted": true, "objects": []}'::jsonb);
 select t.admin();
 select t.eq('script untouched', t.script(t.p1()), :'before');
 select t.eq('productions untouched', (select count(*) from productions where locale = 'en-US'), 2::bigint);
@@ -118,6 +117,4 @@ select t.sign_in(t.a());
 select t.eq('still not theirs to acknowledge', complete_recording_cleanup(:'job'), false);
 select t.sign_in(t.b());
 select t.eq('but Raj''s', complete_recording_cleanup(:'job'), true);
--- Only deleting the account forgets the attempts.
-select prepare_account_deletion();
 select t.fails('still too many', $$select lookup_production_by_join_code('ABCDEF')$$, 'P0001', 'Too many join-code attempts%');

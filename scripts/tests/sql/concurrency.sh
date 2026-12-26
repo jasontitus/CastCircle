@@ -104,4 +104,13 @@ done
 hold 't.d()' "select replace_script(t.p1(), t.lines(t.p1(), 6), '[]')" 1
 as 't.d()' "select t.eq('delete', delete_production(t.p1())->>'deleted', 'true')"
 finish 'script save before delete'
+
+# Deleting an account while a script of its production is being saved: the save
+# holds the lines and still has to write the production row.
+hold 't.d()' "select t.admin(); select lock_production_script(t.p2(), true);
+  update script_lines set line_text = 'saving' where production_id = t.p2();
+  select pg_sleep(1); update productions set script_revision = gen_random_uuid() where id = t.p2()" 0
+as 't.d()' "select t.eq('delete', delete_my_account()->>'deleted', 'true')"
+finish 'script save before account deletion'
+sql -d race -c "select t.eq('production gone', (select count(*) from productions where id = t.p2()), 0::bigint)" >/dev/null
 echo "✓ concurrency"

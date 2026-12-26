@@ -868,6 +868,25 @@ class AppDatabase extends _$AppDatabase {
     },
   );
 
+  /// Drop what a deleted [account] still has here, in whichever production:
+  /// its takes, whose stored paths are returned, and its outbox rows, which
+  /// nobody else could ever send.
+  Future<List<String>> forgetAccount(String account) => transaction(() async {
+    final takes = await (select(
+      recordings,
+    )..where((r) => r.owner.equals(account))).get();
+    await (delete(recordings)..where((r) => r.owner.equals(account))).go();
+    await customUpdate(
+      'DELETE FROM script_push_outbox WHERE account = ?',
+      variables: [Variable.withString(account)],
+    );
+    await customUpdate(
+      'DELETE FROM recording_delete_outbox WHERE user_id = ?',
+      variables: [Variable.withString(account)],
+    );
+    return [for (final take in takes) take.localPath];
+  });
+
   /// Move guest and unclaimed legacy productions into [userId]'s namespace after sign-in.
   /// Claims rows the user organizes, rows they joined as cast, and rows
   /// created signed-out (organizer_id='local'), which cannot match any user

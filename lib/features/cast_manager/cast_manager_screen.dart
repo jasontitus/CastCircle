@@ -8,7 +8,9 @@ import 'package:share_plus/share_plus.dart';
 import 'package:supabase_flutter/supabase_flutter.dart' show PostgrestException;
 import 'package:uuid/uuid.dart';
 
+import '../../core/invite_text.dart';
 import '../../core/responsive.dart';
+import '../../core/share_origin.dart';
 import '../../core/theme/app_theme.dart';
 import '../../data/database/app_database.dart' show PendingCastInvitationRow;
 import '../../data/models/cast_member_model.dart';
@@ -1796,7 +1798,7 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
     final joinCode = production?.joinCode;
     if (production == null || joinCode == null) return;
     _shareWithOrigin(
-      inviteText(
+      InviteText.forCharacter(
         productionTitle: production.title,
         joinCode: joinCode,
         characterName: characterName,
@@ -1809,21 +1811,17 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
 
   /// Share text with a position origin (required for iOS share sheet).
   void _shareWithOrigin(String text, String subject) {
-    final box = context.findRenderObject() as RenderBox?;
-    final origin = box != null
-        ? Rect.fromCenter(
-            center: box.localToGlobal(box.size.center(Offset.zero)),
-            width: 100,
-            height: 50,
-          )
-        : null;
-    Share.share(text, subject: subject, sharePositionOrigin: origin);
+    Share.share(
+      text,
+      subject: subject,
+      sharePositionOrigin: shareOriginOf(context),
+    );
   }
 
   void _shareJoinCode(String code) {
     final production = ref.read(currentProductionProvider);
     _shareWithOrigin(
-      inviteText(
+      InviteText.forProduction(
         productionTitle: production?.title ?? 'a production',
         joinCode: code,
       ),
@@ -1836,7 +1834,7 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
     final joinCode = production?.joinCode;
     if (production == null || joinCode == null) return;
     _shareWithOrigin(
-      inviteText(
+      InviteText.forCharacter(
         productionTitle: production.title,
         joinCode: joinCode,
         characterName: member.characterName,
@@ -1856,6 +1854,8 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
         !isOnThisDeviceOnly(production!) &&
         !ref.read(productionCloudCreationProvider).containsKey(production.id)) {
       buffer.writeln('Join Code: ${production.joinCode}');
+      // Whoever this is forwarded to may not have the app yet.
+      buffer.writeln(InviteText.installStep);
     }
     buffer.writeln('=' * 30);
     buffer.writeln();

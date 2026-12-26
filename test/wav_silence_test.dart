@@ -169,4 +169,133 @@ void main() {
     final result = await File(out).readAsBytes();
     expect(result.length, 44 + 200 + (10 * 24000 * 2 ~/ 1000));
   });
+  group('trimQuiet', () {
+    /// A clip shaped like the voice's: quiet, a tone, quiet (milliseconds).
+    Uint8List clip({int before = 310, int voice = 1000, int after = 720}) {
+      const rate = 24000;
+      final bytes = wav(sampleRate: rate, frames: 0).sublist(0, 44);
+      final frames = <int>[];
+      void run(int ms, int Function(int i) sample) {
+        for (var i = 0; i < rate * ms ~/ 1000; i++) {
+          frames.add(sample(i));
+        }
+      }
+
+      run(before, (i) => i.isEven ? 3 : -3); // room tone, not digital zero
+      run(voice, (i) => (i % 48 < 24) ? 9000 : -9000);
+      run(after, (i) => i.isEven ? 3 : -3);
+      final data = ByteData(frames.length * 2);
+      for (var i = 0; i < frames.length; i++) {
+        data.setInt16(i * 2, frames[i], Endian.little);
+      }
+      final out = Uint8List.fromList([...bytes, ...data.buffer.asUint8List()]);
+      final view = ByteData.sublistView(out);
+      view.setUint32(4, out.length - 8, Endian.little);
+      view.setUint32(40, frames.length * 2, Endian.little);
+      return out;
+    }
+
+    /// (quiet before the voice, voice, quiet after) in milliseconds.
+    (int, int, int) shape(Uint8List bytes) {
+      final d = ByteData.sublistView(bytes, 44);
+      final n = d.lengthInBytes ~/ 2;
+      var first = 0;
+      while (first < n && d.getInt16(first * 2, Endian.little).abs() < 1000) {
+        first++;
+      }
+      var last = n - 1;
+      while (last > 0 && d.getInt16(last * 2, Endian.little).abs() < 1000) {
+        last--;
+      }
+      return (first ~/ 24, (last - first + 1) ~/ 24, (n - 1 - last) ~/ 24);
+    }
+
+    test('cuts the quiet at both ends to what was asked, and keeps every '
+        'sample of the voice', () async {
+      final src = await write('in.wav', clip());
+      final out = await WavSilence.trimQuiet(
+        src,
+        '${dir.path}/out.wav',
+        lead: const Duration(milliseconds: 60),
+        trail: const Duration(milliseconds: 320),
+      );
+
+      expect(out, '${dir.path}/out.wav');
+      final bytes = await File(out).readAsBytes();
+      final (before, voice, after) = shape(bytes);
+      expect(before, closeTo(60, 10));
+      expect(voice, closeTo(1000, 1));
+      expect(after, closeTo(320, 10));
+      final info = parse(bytes);
+      expect(info.riffSize, bytes.length - 8);
+      expect(info.dataSize, bytes.length - 44);
+      expect(info.dataSize.isEven, isTrue);
+    });
+
+    test('a side that is not named is left alone', () async {
+      final src = await write('in.wav', clip());
+      final leadOnly = await File(
+        await WavSilence.trimQuiet(
+          src,
+          '${dir.path}/a.wav',
+          lead: const Duration(milliseconds: 60),
+        ),
+      ).readAsBytes();
+      expect(shape(leadOnly).$3, closeTo(720, 1));
+      final trailOnly = await File(
+        await WavSilence.trimQuiet(
+          src,
+          '${dir.path}/b.wav',
+          trail: const Duration(milliseconds: 320),
+        ),
+      ).readAsBytes();
+      expect(shape(trailOnly).$1, closeTo(310, 1));
+    });
+
+    test(
+      'never adds quiet: a clip already tighter than asked is untouched',
+      () async {
+        final src = await write('in.wav', clip(before: 20, after: 100));
+        final out = await WavSilence.trimQuiet(
+          src,
+          '${dir.path}/out.wav',
+          lead: const Duration(milliseconds: 60),
+          trail: const Duration(milliseconds: 320),
+        );
+        expect(out, src);
+      },
+    );
+
+    test('leaves the file alone when there is no voice in it, when it is '
+        'not 16-bit, and when it is not a WAV', () async {
+      const lead = Duration(milliseconds: 60);
+      final silent = await write('s.wav', clip(voice: 0));
+      expect(
+        await WavSilence.trimQuiet(silent, '${dir.path}/o.wav', lead: lead),
+        silent,
+      );
+      final eightBit = await write('e.wav', wav(bits: 8, frames: 24000));
+      expect(
+        await WavSilence.trimQuiet(eightBit, '${dir.path}/o.wav', lead: lead),
+        eightBit,
+      );
+      final junk = await write('j.wav', Uint8List.fromList(List.filled(99, 7)));
+      expect(
+        await WavSilence.trimQuiet(junk, '${dir.path}/o.wav', lead: lead),
+        junk,
+      );
+      expect(File('${dir.path}/o.wav').existsSync(), isFalse);
+    });
+
+    test('the pause at a join follows how the first clip ends', () {
+      expect(WavSilence.pauseAfter('prove unkind.').inMilliseconds, 650);
+      expect(WavSilence.pauseAfter('more rich; ').inMilliseconds, 380);
+      expect(WavSilence.pauseAfter('seiz’d of,').inMilliseconds, 380);
+      expect(WavSilence.pauseAfter('and then the').inMilliseconds, 120);
+      expect(
+        WavSilence.pauseAfter('more rich;'),
+        lessThan(WavSilence.pauseAfter('unkind.')),
+      );
+    });
+  });
 }

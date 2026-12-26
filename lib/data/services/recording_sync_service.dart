@@ -102,8 +102,7 @@ class RecordingSyncService {
   }
 
   bool isProductionRunCurrent(String productionId, int runToken) =>
-      runToken == _productionGeneration &&
-      productionId == _activeProductionId;
+      runToken == _productionGeneration && productionId == _activeProductionId;
 
   /// Cache dir for downloaded recordings: Documents/recording_cache/
   String? _cacheDir;

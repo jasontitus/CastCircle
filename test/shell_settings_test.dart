@@ -43,11 +43,11 @@ void main() {
       tester,
     ) async {
       final app = await open(tester);
-      expect(find.text('Version 9.8.7 (654)'), findsOneWidget);
+      expect(find.text('Beta · Version 9.8.7 (654)'), findsOneWidget);
       app.router.pop();
       await app.settle();
       await app.tap(find.byTooltip('About CastCircle'));
-      expect(find.text('Version 9.8.7 (654)'), findsOneWidget);
+      expect(find.text('Beta 9.8.7 (654)'), findsOneWidget);
       await app.close();
     });
 
@@ -140,11 +140,10 @@ void main() {
     });
   });
 
+  // The rules of deleting are in the account_deletion and delete_account_screen
+  // tests. Here: the whole app, with the real client.
   group('delete account', () {
-    Future<ShellApp> openWith(
-      WidgetTester tester, {
-      required Future<void> Function() delete,
-    }) async {
+    Future<ShellApp> openSignedIn(WidgetTester tester) async {
       await backend.signIn(tester);
       final app = await open(tester);
       final productions = app.container.read(productionsProvider.notifier);
@@ -156,73 +155,55 @@ void main() {
           organizerId: FakeBackend.userId,
         ),
       );
-      app.router.routerDelegate.navigatorKey.currentState!.push(
-        MaterialPageRoute<void>(
-          builder: (_) => DeleteAccountScreen(
-            loadImpact: () async => const [
-              AccountDeletionImpact(
-                productionId: 'p2',
-                title: 'Hamlet',
-                castCount: 4,
-              ),
-            ],
-            deleteAccount: delete,
-          ),
-        ),
-      );
+      backend.tables['productions'] = (_) => [
+        {'id': 'p2', 'title': 'Hamlet'},
+      ];
+      await _tap(app, find.text('Delete account'));
+      await app.expectStack('/ > /settings > /delete-account');
       await app.settle();
       return app;
     }
 
-    testWidgets('is reached from Settings and copes with an older server', (
+    Future<void> confirm(ShellApp app) async {
+      await app.tester.enterText(
+        find.byKey(const Key('delete-account-confirm')),
+        DeleteAccountScreen.confirmationWord,
+      );
+      await app.settle();
+      await app.tap(find.text('Delete my account'));
+    }
+
+    testWidgets('lists what goes, asks first, then clears this device', (
       tester,
     ) async {
-      await backend.signIn(tester);
-      final app = await open(tester);
-      await _tap(app, find.text('Delete account'));
-      await app.expectStack('/ > /settings > /delete-account');
-      expect(find.textContaining('jason@tiltastech.com'), findsOneWidget);
-      expect(find.text('Delete my account'), findsNothing);
-      expect(SupabaseService.instance.isSignedIn, isTrue);
-      await app.close();
-      await backend.signOut(tester);
-    });
-
-    testWidgets('lists what goes, asks twice, then signs out', (tester) async {
-      var deletions = 0;
-      final finish = Completer<void>();
-      final app = await openWith(
-        tester,
-        delete: () {
-          deletions++;
-          return finish.future;
-        },
-      );
+      final app = await openSignedIn(tester);
+      final answer = Completer<Object?>();
+      backend.rpc['delete_my_account'] = (_) => answer.future;
+      backend.rpc['complete_account_deletion'] = (_) => {'remaining': []};
+      int requests() =>
+          backend.calls.where((c) => c == 'rpc/delete_my_account').length;
       final pdf = File('$documentsPath/scripts/p2.pdf');
       final export = File('$documentsPath/exports/hamlet.txt');
       for (final file in [pdf, export]) {
         file.createSync(recursive: true);
       }
-      expect(find.text('Hamlet'), findsOneWidget);
-      expect(find.text('4 other people will lose it'), findsOneWidget);
-      expect(find.text('Only Here'), findsOneWidget);
+      expect(find.text('“Hamlet”'), findsOneWidget);
+      expect(find.text('“Only Here”'), findsOneWidget);
 
       await app.tap(find.text('Delete my account'));
-      expect(deletions, 0);
-      await app.tap(find.text('Keep my account'));
-      expect(deletions, 0);
+      expect(requests(), 0, reason: 'nothing was typed to confirm');
 
-      await app.tap(find.text('Delete my account'));
-      await app.tap(find.text('Delete for good'));
-      expect(deletions, 1);
-      expect(find.text('Deleting your account…'), findsOneWidget);
+      await confirm(app);
+      expect(requests(), 1);
+      expect(find.text('Deleting…'), findsOneWidget);
       await tester.binding.handlePopRoute();
       await app.settle();
-      expect(find.text('Deleting your account…'), findsOneWidget);
+      expect(find.text('Deleting…'), findsOneWidget);
 
-      finish.complete();
-      await app.settle();
+      answer.complete({'deleted': true, 'objects': <String>[]});
+      await app.settle(20);
       await app.expectStack('/auth');
+      expect(find.textContaining('still here'), findsNothing);
       expect(SupabaseService.instance.isSignedIn, isFalse);
       expect(app.container.read(authGatePassedProvider), isFalse);
       final left = await tester.runAsync(
@@ -236,18 +217,14 @@ void main() {
       await app.close();
     });
 
-    testWidgets('a failure says so plainly and keeps everything', (
+    testWidgets('a server that cannot do it says so and keeps everything', (
       tester,
     ) async {
-      final app = await openWith(
-        tester,
-        delete: () async => throw http.ClientException('no route'),
-      );
-      await app.tap(find.text('Delete my account'));
-      await app.tap(find.text('Delete for good'));
-      expect(find.textContaining('jason@tiltastech.com'), findsOneWidget);
-      expect(find.textContaining('no route'), findsNothing);
-      expect(find.text('Delete my account'), findsOneWidget);
+      final app = await openSignedIn(tester);
+      await confirm(app);
+      await app.settle();
+      expect(find.textContaining('Nothing was deleted'), findsOneWidget);
+      expect(find.text('Tell us it failed'), findsOneWidget);
       expect(SupabaseService.instance.isSignedIn, isTrue);
       expect(app.container.read(productionsProvider), hasLength(2));
       await app.close();

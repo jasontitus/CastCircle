@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:castcircle/data/services/tts_service.dart';
@@ -9,6 +11,44 @@ List<String> splitTextForKokoro(String text) =>
 
 void main() {
   group('TTS text chunking (splitTextForKokoro)', () {
+    test('a semicolon is not a place to stop: the clause after it stays in '
+        'the same clip', () {
+      // Ophelia, Hamlet 3.1. A clip boundary is heard as a pause of a second
+      // or more; this used to be cut after "more rich;".
+      const text =
+          'My honour’d lord, you know right well you did, And with them '
+          'words of so sweet breath compos’d As made the things more rich; '
+          'their perfume lost, Take these again; for to the noble mind Rich '
+          'gifts wax poor when givers prove unkind. There, my lord.';
+      final chunks = splitTextForKokoro(text);
+      expect(chunks.join(' '), text);
+      for (final chunk in chunks) {
+        expect(chunk, isNot(endsWith(';')), reason: chunk);
+        expect(chunk.length, lessThanOrEqualTo(300));
+      }
+      expect(chunks.first, endsWith('unkind.'));
+    });
+
+    test('no line of the bundled demo is cut at a semicolon unless its '
+        'sentence is too long for one clip', () {
+      final demo = File('assets/demo/hamlet_demo.txt').readAsStringSync();
+      var speeches = 0;
+      for (final speech in demo.split(RegExp(r'\n\s*\n'))) {
+        final text = speech.replaceAll(RegExp(r'\s+'), ' ').trim();
+        if (!text.contains(';')) continue;
+        speeches++;
+        final chunks = splitTextForKokoro(text);
+        final sentences = text.split(RegExp(r'(?<=[.!?])\s+'));
+        for (final chunk in chunks.take(chunks.length - 1)) {
+          if (!chunk.endsWith(';')) continue;
+          // Only a sentence too long for one clip may be cut inside.
+          final sentence = sentences.firstWhere((s) => s.contains(chunk));
+          expect(sentence.length, greaterThan(300), reason: chunk);
+        }
+      }
+      expect(speeches, greaterThan(10), reason: 'the demo has semicolons');
+    });
+
     test('short text returns single chunk', () {
       const text = 'Hello, world!';
       final chunks = splitTextForKokoro(text);

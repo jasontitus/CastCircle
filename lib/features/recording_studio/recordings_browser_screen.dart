@@ -732,11 +732,7 @@ class _RecordingsBrowserScreenState
     // below, because the row has to leave the list in this same frame.
     final cancelled = productionId == null
         ? Future<void>.value()
-        : _cancelUpload(
-            queue,
-            productionId,
-            recording.scriptLineId,
-          );
+        : _cancelUpload(queue, productionId, recording.scriptLineId);
 
     // Provider state FIRST — remove() drops the row from state
     // synchronously before its own await, which is what lets the

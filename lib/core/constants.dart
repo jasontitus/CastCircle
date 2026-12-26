@@ -3,6 +3,14 @@ class AppConstants {
 
   static const String appName = 'CastCircle';
 
+  /// Where feedback goes when it can't be sent from inside the app. Matches
+  /// the contact address on docs/support.html.
+  static const String feedbackEmail = 'jason@tiltastech.com';
+
+  /// Public TestFlight link for the iPhone/iPad beta. Goes in every
+  /// invitation: the join link itself only works once the app is installed.
+  static const String iosBetaUrl = 'https://testflight.apple.com/join/Er9SWauJ';
+
   // Default rehearsal settings
   static const int defaultJumpBackLines = 3;
   static const double defaultPlaybackSpeed = 1.0;
