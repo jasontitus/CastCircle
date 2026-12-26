@@ -78,6 +78,10 @@ class RecordingSyncService {
 
   final RecordingCloud _cloud;
 
+  /// A request can stay without an answer or an error, for instance when the
+  /// phone changed networks. The next sync waits for the one that is running.
+  static const _requestLimit = Duration(minutes: 2);
+
   /// Tells "nobody has recorded anything" from "this account may not look".
   final Future<bool> Function(String productionId) _productionVisible;
   final _dlog = DebugLogService.instance;
@@ -315,7 +319,9 @@ class RecordingSyncService {
     // Fetch all cloud recording metadata for this production
     List<Map<String, dynamic>> cloudRecordings;
     try {
-      cloudRecordings = await _cloud.fetchRecordings(productionId);
+      cloudRecordings = await _cloud
+          .fetchRecordings(productionId)
+          .timeout(_requestLimit);
       final deleted = await pendingCloudDeletes?.call() ?? const <String>{};
       cloudRecordings = [
         for (final row in cloudRecordings)
@@ -488,7 +494,13 @@ class RecordingSyncService {
 
     int downloaded = 0;
     int downloadFailures = 0;
+    var noAnswer = false;
     await _runPooled(toDownload, (entry) async {
+      // The others would most likely wait as long. The next sync goes on here.
+      if (noAnswer) {
+        downloadFailures++;
+        return;
+      }
       final lineId = entry.key;
       final cloud = entry.value;
       final cloudUserId = cloud['user_id'] as String?;
@@ -499,7 +511,9 @@ class RecordingSyncService {
         final audioUrl = cloud['audio_url'] as String? ?? '';
         final characterName = _characterFor(lineId, audioUrl, productionId);
 
-        final bytes = await _cloud.downloadRecordingByUrl(audioUrl);
+        final bytes = await _cloud
+            .downloadRecordingByUrl(audioUrl)
+            .timeout(_requestLimit);
 
         final path = await cachePath(productionId, lineId);
         await _writeAudio(path, bytes);
@@ -526,6 +540,7 @@ class RecordingSyncService {
           'RecordingSync: download complete line=$lineId',
         );
       } catch (e) {
+        if (e is TimeoutException) noAnswer = true;
         downloadFailures++;
         _dlog.logError(
           LogCategory.error,
@@ -588,7 +603,10 @@ class RecordingSyncService {
     ];
     if (gone.isEmpty) return;
     try {
-      if (inCloud.isEmpty && !await _productionVisible(productionId)) return;
+      if (inCloud.isEmpty &&
+          !await _productionVisible(productionId).timeout(_requestLimit)) {
+        return;
+      }
       final root = await cacheDir;
       for (final take in gone) {
         if (!identical(_cache[take.lineId], take)) continue;

@@ -248,4 +248,30 @@ void main() {
     await app.close();
     await backend.signOut(tester);
   });
+
+  for (final (number, what) in [(6, 'recordings'), (7, 'hang7.m4a')]) {
+    testWidgets('an answer that never comes does not end syncing ($what)', (
+      tester,
+    ) async {
+      castmateRecords('hang$number');
+      var first = true;
+      final real = backend.tables[what]!;
+      backend.tables[what] = (request) {
+        if (!first) return real(request);
+        first = false;
+        return Completer<Object?>().future;
+      };
+      final app = await open(tester, number);
+      expect(first, isFalse);
+      expect(takes(app), isEmpty);
+      await tester.pump(const Duration(minutes: 3));
+      await app.settle();
+      await goAway(tester);
+      await comeBack(tester);
+      await app.settle();
+      expect(takes(app), {'hang$number'});
+      await app.close();
+      await backend.signOut(tester);
+    });
+  }
 }
