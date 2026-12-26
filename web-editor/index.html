@@ -5258,7 +5258,8 @@ function mergeSelected() {
     return toast('The next line has another character. To merge them, give both the same one.');
   }
   pushUndo();
-  line.text += ' ' + next.text;
+  // Brackets in a speech are not spoken either.
+  line.text += next.stageDirection ? ` (${next.stageDirection}) ${next.text}` : ` ${next.text}`;
   scriptLines.splice(idx + 1, 1);
   markDirty();
   render();
