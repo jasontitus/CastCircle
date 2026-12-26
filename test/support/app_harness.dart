@@ -66,6 +66,22 @@ Future<void> loadAppFonts() async {
   )..addFont(font('MaterialIcons-Regular.otf'))).load();
 }
 
+/// Deletes the documents folder of a test. The second copy of a script is
+/// written after a save, on an isolate the clock of the test does not reach,
+/// and can put a file in the folder while it is being deleted. That write is
+/// over in no time, so try again, but not for ever.
+Future<void> deleteTestFolder(Directory folder, {int tries = 40}) async {
+  for (var left = tries - 1; ; left--) {
+    try {
+      folder.deleteSync(recursive: true);
+      return;
+    } on FileSystemException {
+      if (left <= 0 || !folder.existsSync()) rethrow;
+    }
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+  }
+}
+
 /// The real app with its real router, past the sign-in gate, on a temporary
 /// documents folder and an in-memory database.
 class AppHarness {
@@ -134,7 +150,7 @@ class AppHarness {
     driftRuntimeOptions.dontWarnAboutMultipleDatabases = true;
     final messenger = tester.binding.defaultBinaryMessenger;
     final documents = Directory.systemTemp.createTempSync('castcircle-test');
-    addTearDown(() => documents.deleteSync(recursive: true));
+    addTearDown(() => deleteTestFolder(documents));
     Future<Object?> quiet(MethodCall _) async => null;
     final channels = <String, Future<Object?> Function(MethodCall)>{
       'plugins.flutter.io/path_provider': (_) async => documents.path,
