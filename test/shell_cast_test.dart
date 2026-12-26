@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:castcircle/data/models/cast_member_model.dart';
 import 'package:castcircle/data/models/production_models.dart';
 import 'package:castcircle/data/services/demo_production_service.dart';
@@ -611,6 +613,33 @@ void main() {
         ];
       };
       final app = await rename(tester, 'p-rename');
+      expect(renamed.single, contains('id=eq.m8'));
+      expect(members(app).single.characterName, 'GUARD');
+      await app.close();
+      await backend.signOut(tester);
+    });
+
+    testWidgets('also when the screen is closed at once', (tester) async {
+      final read = Completer<void>();
+      backend.rpc['fetch_cast_for_join'] = (_) async {
+        await read.future;
+        return FakeBackend.jsonResponse([
+          cloudRow(_member('m8', 'BARNARDO', joined: true)),
+        ]);
+      };
+      final renamed = <String>[];
+      backend.tables['cast_members'] = (request) {
+        if (request.method == 'PATCH') renamed.add(request.url.query);
+        return [
+          {'id': 'm8'},
+        ];
+      };
+      final app = await rename(tester, 'p-rename-left');
+      expect(renamed, isEmpty);
+      app.router.go('/');
+      await app.settle();
+      read.complete();
+      await app.settle();
       expect(renamed.single, contains('id=eq.m8'));
       expect(members(app).single.characterName, 'GUARD');
       await app.close();

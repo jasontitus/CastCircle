@@ -790,12 +790,21 @@ class _CharacterManagerScreenState
     String newName,
   ) async {
     final notifier = ref.read(castMembersProvider.notifier);
+    final repository = ref.read(productionRepositoryProvider);
+    final productionState = ref.read(currentProductionProvider.notifier);
+    final messenger = ScaffoldMessenger.of(context);
     final supa = SupabaseService.instance;
     final failures = <String>[];
     final moved = <CastMemberModel>[];
     final production = ref.read(currentProductionProvider);
     final shared = production != null && !isOnThisDeviceOnly(production);
     var rosterRead = true;
+
+    // Reading the cast takes as long as the network does. The director may have
+    // left this screen by then, or opened another production.
+    bool isOpen() => productionState.state?.id == productionId;
+    Future<void> save(CastMemberModel member) =>
+        isOpen() ? notifier.save(member) : repository.saveCastMember(member);
 
     try {
       // Whoever joined since this device last showed Cast & Roles has the part
@@ -804,8 +813,7 @@ class _CharacterManagerScreenState
         try {
           for (final row in await supa.fetchCastMembers(productionId)) {
             final member = castMemberFromCloud(productionId, row);
-            if (!mounted) return moved;
-            if (member.characterName == oldName) await notifier.save(member);
+            if (member.characterName == oldName) await save(member);
           }
         } catch (e) {
           rosterRead = false;
@@ -819,12 +827,10 @@ class _CharacterManagerScreenState
       // This screen never loads the cast itself — without this a rename made
       // before ever opening Cast & Roles would see an empty list and skip the
       // migration entirely.
-      await notifier.loadForProduction(productionId);
-      if (!mounted) return moved;
-      final affected = ref
-          .read(castMembersProvider)
-          .where((m) => m.characterName == oldName)
-          .toList();
+      if (isOpen()) await notifier.loadForProduction(productionId);
+      final affected = (await repository.getCastMembers(
+        productionId,
+      )).where((m) => m.characterName == oldName).toList();
 
       for (final member in affected) {
         if (supa.isSignedIn) {
@@ -848,7 +854,7 @@ class _CharacterManagerScreenState
           }
         }
         moved.add(member);
-        await notifier.save(member.copyWith(characterName: newName));
+        await save(member.copyWith(characterName: newName));
       }
     } catch (e) {
       DebugLogService.instance.logError(
@@ -856,8 +862,7 @@ class _CharacterManagerScreenState
         'Cast rename "$oldName" → "$newName" failed',
         e,
       );
-      if (!mounted) return moved;
-      ScaffoldMessenger.of(context).showAutoToast(
+      messenger.showAutoToast(
         SnackBar(
           content: Text(
             'Renamed the script lines, but the actor assigned to $oldName '
@@ -869,9 +874,8 @@ class _CharacterManagerScreenState
       return moved;
     }
 
-    if (!mounted) return moved;
     if (failures.isEmpty && !rosterRead) {
-      ScaffoldMessenger.of(context).showAutoToast(
+      messenger.showAutoToast(
         SnackBar(
           content: Text(
             'Renamed the script lines, but the cast could not be checked. If '
@@ -882,7 +886,7 @@ class _CharacterManagerScreenState
       );
     }
     if (failures.isEmpty) return moved;
-    ScaffoldMessenger.of(context).showAutoToast(
+    messenger.showAutoToast(
       SnackBar(
         content: Text(
           'Couldn\'t update the cloud cast for ${failures.join(', ')} — the '
