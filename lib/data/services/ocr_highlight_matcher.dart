@@ -28,7 +28,7 @@ class OcrHighlightMatcher {
   // mis-mapped pages (measured on the P&P corpus).
   // The same letters as a name in ScriptParser._nameChars.
   static final _cueRe = RegExp(
-    r"^(?:\d+(?:ST|ND|RD|TH) )?\p{Lu}[\p{Lu}\p{M}0-9 .,&/'’‘\-]{1,30}[.:]\s+",
+    r"^(?:\d+(?:ST|ND|RD|TH) )?\p{Lu}[\p{Lu}\p{M}0-9# .,&/'’‘\-]{1,30}[.:]\s+",
     unicode: true,
   );
 
