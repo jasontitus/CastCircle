@@ -1100,6 +1100,28 @@ void main() {
         expect(server.recorded['p'], {'a', 'b', 'c'});
       });
 
+      test('a similar line elsewhere does not get the recording', () async {
+        final app = await synced();
+        const said = 'I have never in my life seen a ghost here';
+        final before = testScript(
+          file('l', ['To be', said, 'or not to be', 'that is the question']),
+        );
+        expect(await save(app, p, before), ScriptPersistStatus.cloudSynced);
+        server.recorded['p'] = {'l1'};
+        // The recorded line goes, and he says something like it at the end.
+        final after = testScript([
+          before.lines[0],
+          before.lines[2],
+          before.lines[3],
+          testLine('new', 'I have never in my life seen a man here'),
+        ]);
+        answer = (_) => ScriptSyncDecision.later;
+        await save(app, p, after);
+        await settle();
+        expect(shownIds(app).last, 'new');
+        expect((asked.single as RecordedLinesIssue).lines.single.lineId, 'l1');
+      });
+
       test('a take made for a new line in between keeps its line', () async {
         final app = await importedWrong();
         server.offline = StateError('no network');
