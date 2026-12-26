@@ -652,14 +652,16 @@ class ScriptParser {
   };
 
   /// What one character name is written with, for a RegExp character class:
-  /// capitals of any alphabet, digits ("SOLDIER 1"), hyphens, and straight or
-  /// curly apostrophes. Every pattern that looks for a name in capitals uses
-  /// it; a name that one of them does not know ends up inside the speech
-  /// before it. Needs `unicode: true`.
-  static const _nameChars = r"\p{Lu}\p{M}0-9. '’‘\-";
+  /// capitals of any alphabet, digits ("SOLDIER 1", "MAN #2"), hyphens, and
+  /// straight or curly apostrophes. Every pattern that looks for a name in
+  /// capitals uses it; a name that one of them does not know ends up inside
+  /// the speech before it. Needs `unicode: true`.
+  static const _nameChars = r"\p{Lu}\p{M}0-9#. '’‘\-";
 
-  /// The start of a name in capitals: "ANNA", "1ST WITCH".
-  static const _nameStart = r'(?:\d+(?:ST|ND|RD|TH) )?\p{Lu}';
+  /// The start of a name in capitals: "ANNA", "1ST WITCH", "Sir LUCIUS".
+  static const _nameStart =
+      r'(?:\d+(?:ST|ND|RD|TH) |(?:Mrs?|Ms|Miss|Sir|Lady|Lord|Dr)\.? (?=\p{Lu}{3}))?'
+      r'\p{Lu}';
 
   /// A direction between the name and the speech, with the text it belongs to:
   /// "MORELL (amused). Ah", "HIGGINS [turning] Yes". A dash after it makes it
@@ -713,7 +715,7 @@ class ScriptParser {
   /// Standard format: "ALL CAPS NAME. dialogue" on one line.
   void _detectCharactersStandard(String rawText) {
     // "NAME. dialogue" format
-    final pattern = _nameRe('^($_nameStart[$_nameChars,]+)\\. ');
+    final pattern = _nameRe('^($_nameStart[$_nameChars,&]+)\\. ');
     for (final match in pattern.allMatches(rawText)) {
       _addCharacterCandidate(match.group(1)!);
     }
@@ -741,7 +743,7 @@ class ScriptParser {
   /// "NAME (amused). dialogue", "NAME [turning] dialogue"
   void _detectCuesWithDirection(String rawText) {
     final pattern = _nameRe(
-      '^($_nameStart[$_nameChars,]+?)\\s*$_cueDirection$_afterCueDirection\\S',
+      '^($_nameStart[$_nameChars,&]+?)\\s*$_cueDirection$_afterCueDirection\\S',
     );
     for (final match in pattern.allMatches(rawText)) {
       _addCharacterCandidate(match.group(1)!);
@@ -753,7 +755,7 @@ class ScriptParser {
     // Character name on own line with trailing period: "MACBETH." — commas
     // allowed so shared cues like "MACBETH, LENNOX." are detected (and then
     // split into individuals by _detectMultiCharacterNames).
-    final ownLineWithPeriod = _nameRe('^($_nameStart[$_nameChars,]+)\\.\\s*\$');
+    final ownLineWithPeriod = _nameRe('^($_nameStart[$_nameChars,&]+)\\.\\s*\$');
     for (final match in ownLineWithPeriod.allMatches(rawText)) {
       _addCharacterCandidate(match.group(1)!);
     }
@@ -764,7 +766,7 @@ class ScriptParser {
     // quotation, not another all-caps directive/header).
     // A direction may stand behind the name: "ORGON (to Cleante)".
     final ownLineNoPeriod = _nameRe(
-      '^($_nameStart[$_nameChars,]{1,49})(?:\\([^)]*\\)\\.?)?\$',
+      '^($_nameStart[$_nameChars,&]{1,49})(?:\\([^)]*\\)\\.?)?\$',
     );
     final dialogueStart = RegExp(
       r'''^(?:\p{Ll}|\p{Lu}\p{Ll}|I\b|["'“‘’])''',
@@ -858,7 +860,7 @@ class ScriptParser {
     }
 
     // Dialogue on same line: "MACBETH. Speak if you can."
-    final sameLine = _nameRe('^($_nameStart[$_nameChars,]+)\\. \\S');
+    final sameLine = _nameRe('^($_nameStart[$_nameChars,&]+)\\. \\S');
     for (final match in sameLine.allMatches(rawText)) {
       _addCharacterCandidate(match.group(1)!);
     }
@@ -1051,6 +1053,8 @@ class ScriptParser {
         .any((part) => RegExp(r'\d+').allMatches(part).length > 1)) {
       return;
     }
+    // A publisher: "METHUEN & CO."
+    if (RegExp(r'& (?:CO|SONS?)\b').hasMatch(name)) return;
 
     // Reject fragments: very short ALL-CAPS strings that aren't real names
     // (e.g. "EA", "INE" from broken markdown parsing)
@@ -1061,18 +1065,30 @@ class ScriptParser {
     // "ELIZABETH. E") — these are broken character cue + dialogue fragments
     if (_nameRe(r'\.\s+[\p{Lu}0-9]').hasMatch(name) &&
         !name.startsWith(
-          RegExp(r'MR|DR|SIR|(?:MS|ST|REV|PROF|CAPT|COL|LT|SGT|GEN|FR)\.'),
+          _nameRe(
+            r'MR|DR|SIR|(?:MS|ST|REV|PROF|CAPT|COL|LT|SGT|GEN|FR)\.|Mrs?\.|Dr\.'
+            // Initials: "J.B. PRIEST"
+            r'|(?:\p{Lu}\.\s?){1,3}\p{Lu}{3}',
+          ),
         )) {
       // The speaker is still what stands before the first period: a speech
       // can open with a shout ("ANNA. DON'T. Come back."). With a comma it
       // is the rest of a list ("BASILDON, MRS. MARCHMONT, …").
       final speaker = name.substring(0, name.indexOf('.'));
-      if (!speaker.contains(',')) _addCharacterCandidate(speaker);
+      // "MKS. BENNET" is a misread title: the merge of similar names below
+      // finds the character, "MKS" alone would be a new one.
+      if (_misreadTitleRe.hasMatch(speaker)) {
+        knownCharacters.add(name);
+      } else if (!speaker.contains(',')) {
+        _addCharacterCandidate(speaker);
+      }
       return;
     }
 
     knownCharacters.add(name);
   }
+
+  static final _misreadTitleRe = RegExp(r'^(?:M[^AEIOUY ]{1,2}|[^AEIOUY ]R[S5])$');
 
   /// Strip markdown bold/italic markers so character names parse correctly.
   /// "**MRS. BENNET.** Hello" → "MRS. BENNET. Hello"
@@ -1276,14 +1292,14 @@ class ScriptParser {
     // "NAME. dialogue" or "NAME: dialogue" or "NAME:"
     final standardCount =
         _nameRe(
-          '^$_notNumberedHeading$_nameStart[$_nameChars,]+[.:] \\S',
+          '^$_notNumberedHeading$_nameStart[$_nameChars,&]+[.:] \\S',
         ).allMatches(rawText).length +
         _nameRe(
           '^$_notNumberedHeading$_nameStart[$_nameChars]+:\\s*\$',
         ).allMatches(rawText).length;
 
     final ownLineCount = _nameRe(
-      '^$_notNumberedHeading$_nameStart[$_nameChars]+'
+      '^$_notNumberedHeading$_nameStart[$_nameChars&]+'
       '(?:\\([^)]*\\))?\\.?\\s*\$',
     ).allMatches(rawText).length;
 
@@ -1394,10 +1410,10 @@ class ScriptParser {
       }
     }
 
-    // One name typed with a straight and with a curly apostrophe is one
-    // person, however often each spelling occurs.
+    // One name typed with a straight and with a curly apostrophe, or as "Miss
+    // HILL" and "MISS HILL", is one person, however often each spelling occurs.
     for (final name in knownCharacters) {
-      final straight = name.replaceAll(RegExp('[’‘]'), "'");
+      final straight = name.replaceAll(RegExp('[’‘]'), "'").toUpperCase();
       if (straight != name && knownCharacters.contains(straight)) {
         toAlias[name] = straight;
         toRemove.add(name);
@@ -1409,6 +1425,7 @@ class ScriptParser {
     // taking the first in set-iteration order sent "MRS, BENNET" (distance 1
     // from MRS. BENNET) to MR. BENNET (distance 2), swapping the speakers.
     final nameList = knownCharacters.toList();
+    final notLetter = _nameRe(r'\P{L}');
     for (final name in nameList) {
       if (toRemove.contains(name)) continue;
       final nameCount = counts[name] ?? 0;
@@ -1421,6 +1438,7 @@ class ScriptParser {
       // a scanned import). The rare-only / first-letter / merge-into-more-
       // common guards all still apply.
       final maxDist = name.length <= 5 ? 1 : (name.length >= 8 ? 3 : 2);
+      bool? isRealName;
       String? best;
       var bestDist = maxDist + 1;
       var bestCount = -1;
@@ -1442,6 +1460,12 @@ class ScriptParser {
 
         final dist = _editDistance(name, candidate);
         if (dist == 0 || dist > maxDist) continue;
+        if (isRealName ??= _occursOutsideCues(name, rawText)) {
+          // Unless it is the same name with an "H" read as "II".
+          String letters(String s) =>
+              s.replaceAll(notLetter, '').replaceAll('II', 'H');
+          if (letters(name) != letters(candidate)) continue;
+        }
         if (dist < bestDist ||
             (dist == bestDist && candidateCount > bestCount)) {
           best = candidate;
@@ -1699,12 +1723,29 @@ class ScriptParser {
     return baseA == baseB && a != b;
   }
 
-  /// True for "SOLDIER 1" and "SOLDIER 2", "1ST WITCH" and "2ND WITCH".
+  /// True for "SOLDIER 1" and "SOLDIER 2" or plain "SOLDIER", "1ST WITCH" and
+  /// "2ND WITCH".
   static bool _differOnlyInNumber(String a, String b) {
-    final number = RegExp(r'\d+(?:ST|ND|RD|TH)?');
-    return number.hasMatch(a) &&
-        number.hasMatch(b) &&
-        a.replaceAll(number, '#') == b.replaceAll(number, '#');
+    final number = RegExp(r'\s*#?\b\d+(?:ST|ND|RD|TH)?\b\s*');
+    return a != b && a.replaceAll(number, '') == b.replaceAll(number, '');
+  }
+
+  /// Whether [name] also stands in the cast list, a direction or a speech, as
+  /// "MARIO" or "Mario". A misread cue is wrong in one place only.
+  static bool _occursOutsideCues(String name, String rawText) {
+    final titleCase = name.replaceAllMapped(
+      _nameRe(r'(\p{L})(\p{L}*)'),
+      (m) => '${m.group(1)}${m.group(2)!.toLowerCase()}',
+    );
+    final letter = _nameRe(r'\p{L}');
+    return _nameRe(
+      '(?<![\\p{L}\\p{M}])(?:${RegExp.escape(name)}|${RegExp.escape(titleCase)})'
+      '(?![\\p{L}\\p{M}])',
+    ).allMatches(rawText).any((m) {
+      final lineStart = rawText.lastIndexOf('\n', m.start) + 1;
+      return letter.hasMatch(rawText.substring(lineStart, m.start)) ||
+          !RegExp(r'^\s*(?:[.:(\[]|\n|$)').hasMatch(rawText.substring(m.end));
+    });
   }
 
   /// Words that name a role and can differ from another in a letter or two.

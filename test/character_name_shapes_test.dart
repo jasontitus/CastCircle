@@ -740,7 +740,60 @@ Oswald. Regina (my sister) said so.
     );
   });
 
+  group('more ways to write a name', () {
+    test('a number sign, initials, a title in small letters, an ampersand', () {
+      expect(
+        spoken('''
+ACT I
+
+MAN #1. Halt!
+MAN #2. Who goes?
+J.B. PRIEST. A friend.
+Sir LUCIUS. And I.
+Mrs. MALAPROP. And I, sir.
+SIR LUCIUS. Good.
+ANNA & BEN. We too.
+
+METHUEN & CO. LTD.
+'''),
+        [
+          'MAN #1: Halt!',
+          'MAN #2: Who goes?',
+          'J.B. PRIEST: A friend.',
+          'SIR LUCIUS: And I.',
+          'Mrs. MALAPROP: And I, sir.',
+          'SIR LUCIUS: Good.',
+          'ANNA & BEN: We too. METHUEN & CO. LTD.',
+        ],
+      );
+    });
+
+    test('a misread title is not a character', () {
+      final text = [
+        for (var i = 0; i < 4; i++) 'MRS. BENNET. Yes.\nMR. BENNET. No.',
+        'MKS. BENNET. My dear!',
+      ].join('\n');
+      expect(spoken(text).last, 'MRS. BENNET: My dear!');
+    });
+  });
+
   group('small roles are not merged into others', () {
+    test('when the name also stands in the cast list or a speech', () {
+      final text = [
+        'MARIO, her brother.\n\nACT I\n',
+        for (var i = 0; i < 4; i++)
+          'MARIA. Yes.\nJOHN. Is Joan here?\nSERVANT. No.',
+        'MARIO. It is me.\nJOAN. And me.\nSERVANT 1. Me too.\nMARLA. Oh.',
+      ].join('\n');
+      final lines = spoken(text);
+      expect(lines.sublist(lines.length - 4), [
+        'MARIO: It is me.',
+        'JOAN: And me.',
+        'SERVANT 1: Me too.',
+        'MARIA: Oh.',
+      ]);
+    });
+
     List<String> cast(Map<String, int> cues) => [
       for (final c
           in ScriptParser()
