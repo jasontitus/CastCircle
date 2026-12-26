@@ -87,8 +87,9 @@ git rev-parse HEAD       # write it down; compare it with the green CI run
 
    The dashboard may also have daily backups (Database → Backups). Neither
    includes the recorded audio files.
-2. **Apply the migration** `20261222120000_script_sync_and_accounts.sql`
-   before shipping the next app build. Check first what would be applied:
+2. **Apply the migrations** `20261222120000_script_sync_and_accounts.sql` and
+   `20261226090000_change_join_code.sql`, in this order (one `db push` does
+   both), before shipping the next app build. Check first what would be applied:
 
    ```bash
    supabase migration list
@@ -97,7 +98,7 @@ git rev-parse HEAD       # write it down; compare it with the green CI run
 
    Only the migrations from 20261222120000 on may be listed as missing on the
    server. If older ones are, or if a command reports an error, stop and find
-   out why before going on. The migration is applied completely or not at all.
+   out why before going on. Each migration is applied completely or not at all.
    Otherwise:
 
    ```bash
@@ -112,9 +113,9 @@ git rev-parse HEAD       # write it down; compare it with the green CI run
    for a disaster, and to look up what a row was before.
 
    Build 168 keeps working against the new database. The next build also works
-   against the old one, but without account deletion and the protection
-   against two people overwriting each other's script. So there is no hurry
-   between this step and the last one.
+   against the old one, but without account deletion, a new join code and the
+   protection against two people overwriting each other's script. So there is
+   no hurry between this step and the last one.
 3. **Raise Max rows** in the Supabase dashboard (Project Settings → Data API)
    from 1000 to 10000. Installed builds up to 168 load a script in one
    request, so a longer script arrives cut short.

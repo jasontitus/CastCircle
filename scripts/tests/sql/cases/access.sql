@@ -8,11 +8,11 @@ create function t.callable(who text) returns text[] language sql security define
 select t.eq('anon', t.callable('anon'),
   array['generate_join_code', 'is_production_member', 'is_production_organizer', 'recording_object_production']);
 select t.eq('authenticated', t.callable('authenticated'), array[
-  'account_deletion_impact', 'claim_cast_invitation', 'claim_recording_cleanup', 'complete_recording_cleanup',
+  'account_deletion_impact', 'change_join_code', 'claim_cast_invitation', 'claim_recording_cleanup', 'complete_recording_cleanup',
   'create_cast_invitation', 'create_production', 'delete_account', 'delete_production', 'delete_recording_metadata',
   'fetch_cast_for_join', 'generate_join_code', 'is_production_member', 'is_production_organizer', 'is_recording_cleanup_request',
   'join_production', 'lookup_production_by_join_code', 'prepare_account_deletion', 'queue_recording_cleanup',
-  'recording_object_production', 'replace_script', 'save_recording_metadata', 'save_script_changes']);
+  'recording_object_production', 'remove_cast_member', 'replace_script', 'save_recording_metadata', 'save_script_changes']);
 select t.eq('one signature each, or PostgREST calls it ambiguous',
   (select array_agg(proname::text) from (select proname from pg_proc where pronamespace = 'public'::regnamespace group by 1 having count(*) > 1) x), null);
 select t.eq('every definer function pins its search_path',

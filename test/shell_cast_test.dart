@@ -113,6 +113,151 @@ void main() {
       await backend.signOut(tester);
     });
 
+    // As in the app, where every open production is stored.
+    Future<void> store(ShellApp app) async {
+      await app.container
+          .read(productionsProvider.notifier)
+          .add(app.container.read(currentProductionProvider)!);
+      await app.settle();
+    }
+
+    String? shownCode(ShellApp app) =>
+        app.container.read(currentProductionProvider)?.joinCode;
+
+    // The code in force on the pretend server.
+    var serverCode = 'ABC234';
+    void answerRemoval({bool replyLost = false}) {
+      serverCode = 'ABC234';
+      backend.tables['productions'] = (_) => [
+        {'id': _productionId, 'join_code': serverCode},
+      ];
+      backend.rpc['remove_cast_member'] = (body) {
+        roster.removeWhere((row) => row['id'] == body['p_member_id']);
+        serverCode = 'NEW567';
+        if (replyLost) throw http.ClientException('connection closed');
+        return {'removed': true, 'join_code': serverCode};
+      };
+    }
+
+    for (final replyLost in [false, true]) {
+      testWidgets('changes the join code (reply lost: $replyLost)', (
+        tester,
+      ) async {
+        await backend.signIn(tester);
+        answerRemoval(replyLost: replyLost);
+        final app = await open(
+          tester,
+          cast: [_member('m1', 'BARNARDO', joined: true)],
+        );
+        await store(app);
+        expect(find.text('ABC234'), findsOneWidget);
+        await app.tap(find.byTooltip('Remove Alex from role').first);
+        await app.tap(find.widgetWithText(FilledButton, 'Remove'));
+        await app.settle();
+        expect(members(app), isEmpty);
+        expect(backend.bodies['rpc/remove_cast_member'], [
+          {'p_production_id': _productionId, 'p_member_id': 'm1'},
+        ]);
+        expect(shownCode(app), 'NEW567');
+        expect(find.textContaining('is now NEW567'), findsOneWidget);
+        final stored = await tester.runAsync(
+          () => app.container
+              .read(productionRepositoryProvider)
+              .getProduction(_productionId),
+        );
+        expect(stored!.joinCode, 'NEW567');
+        await app.close();
+        await backend.signOut(tester);
+      });
+    }
+
+    testWidgets('can leave the join code as it is', (tester) async {
+      await backend.signIn(tester);
+      answerRemoval();
+      final app = await open(
+        tester,
+        cast: [_member('m1', 'BARNARDO', joined: true)],
+      );
+      backend.tables['cast_members'] = (request) => request.method == 'DELETE'
+          ? [
+              {'id': 'm1'},
+            ]
+          : [];
+      await app.tap(find.byTooltip('Remove Alex from role').first);
+      await app.tap(find.text('Change the join code'));
+      await app.tap(find.widgetWithText(FilledButton, 'Remove'));
+      expect(members(app), isEmpty);
+      expect(backend.calls, isNot(contains('rpc/remove_cast_member')));
+      expect(shownCode(app), 'ABC234');
+      await app.close();
+      await backend.signOut(tester);
+    });
+
+    testWidgets('says so when an older server keeps the join code', (
+      tester,
+    ) async {
+      await backend.signIn(tester);
+      final app = await open(
+        tester,
+        cast: [_member('m1', 'BARNARDO', joined: true)],
+      );
+      backend.tables['cast_members'] = (request) => request.method == 'DELETE'
+          ? [
+              {'id': 'm1'},
+            ]
+          : [];
+      await app.tap(find.byTooltip('Remove Alex from role').first);
+      await app.tap(find.widgetWithText(FilledButton, 'Remove'));
+      expect(members(app), isEmpty);
+      expect(find.textContaining('code is still the same'), findsOneWidget);
+      await app.close();
+      await backend.signOut(tester);
+    });
+
+    testWidgets('the join code can be changed on its own', (tester) async {
+      await backend.signIn(tester);
+      answerRemoval();
+      backend.rpc['change_join_code'] = (_) => serverCode = 'NEW567';
+      final app = await open(tester);
+      await store(app);
+      await app.tap(find.byTooltip('Change code'));
+      await app.tap(find.text('Cancel'));
+      expect(backend.calls, isNot(contains('rpc/change_join_code')));
+      await app.tap(find.byTooltip('Change code'));
+      await app.tap(find.widgetWithText(FilledButton, 'Change'));
+      expect(find.text('NEW567'), findsOneWidget);
+      // Changed again on another device.
+      serverCode = 'WEB789';
+      app.router.pop();
+      await app.settle();
+      app.router.push('/cast');
+      await app.settle();
+      expect(find.text('WEB789'), findsOneWidget);
+      await app.close();
+      await backend.signOut(tester);
+    });
+
+    testWidgets('a code changed on another device arrives at home', (
+      tester,
+    ) async {
+      await backend.signIn(tester);
+      answerRemoval();
+      final app = await open(tester);
+      await store(app);
+      serverCode = 'WEB789';
+      backend.tables['cast_members'] = (_) => [
+        {'production_id': _productionId},
+      ];
+      app.router.go('/production');
+      await app.settle();
+      app.router.go('/');
+      await app.settle();
+      expect(shownCode(app), 'WEB789');
+      expect(app.container.read(productionsProvider).single.joinCode, 'WEB789');
+      await app.close();
+      await backend.signOut(tester);
+    });
+
     testWidgets('who keeps another part is not told they lose access', (
       tester,
     ) async {

@@ -4780,19 +4780,52 @@ async function renderCastPanel() {
   listEl.querySelectorAll('[data-remove-member]').forEach(btn => {
     btn.addEventListener('click', async (e) => {
       e.stopPropagation();
-      if (!confirm('Remove this cast member?')) return;
+      const member = members.find(m => m.id === btn.dataset.removeMember);
+      // With their last part somebody who joined loses access. The code
+      // changes with it, or they could come straight back.
+      const leaves = !!member.user_id && !members.some(m => m !== member && m.user_id === member.user_id);
+      if (!confirm(leaves
+        ? 'Remove this cast member? They lose access, and the join code changes. Anyone who has not joined yet needs the new code.'
+        : 'Remove this cast member?')) return;
       try {
-        // A delete the server does not allow removes no rows and reports no error.
-        const removed = unwrap(await sb.from('cast_members').delete()
-          .eq('id', btn.dataset.removeMember).select('id'));
-        if (removed.length === 0) throw new UserError("That person wasn't removed. Only the director can remove cast members.");
-        toast('Removed');
+        toast(leaves ? await removeAndChangeCode(productionId, member.id) : await removeMember(member.id));
       } catch (err) {
         toast(explain(err, "Couldn't remove that person."));
+        if (leaves) await refreshJoinCode(productionId); // the answer may only have got lost
       }
       renderCastPanel();
     });
   });
+}
+
+/// Removes one row of the cast and returns what to tell the director.
+async function removeMember(memberId) {
+  // A delete the server does not allow removes no rows and reports no error.
+  const removed = unwrap(await sb.from('cast_members').delete().eq('id', memberId).select('id'));
+  if (removed.length === 0) throw new UserError("That person wasn't removed. Only the director can remove cast members.");
+  return 'Removed';
+}
+
+async function removeAndChangeCode(productionId, memberId) {
+  const result = await sb.rpc('remove_cast_member', { p_production_id: productionId, p_member_id: memberId });
+  if (result.error?.code === 'PGRST202') {
+    await removeMember(memberId);
+    return 'Removed, but the join code is still the same. They can join again with it.';
+  }
+  const { join_code: code } = unwrap(result);
+  showJoinCode(productionId, code);
+  return `Removed. The join code is now ${code}.`;
+}
+
+function showJoinCode(productionId, code) {
+  if (!code || productionId !== currentProductionId) return;
+  currentJoinCode = code;
+  document.getElementById('topbar-join-code').textContent = code;
+}
+
+async function refreshJoinCode(productionId) {
+  const { data } = await sb.from('productions').select('join_code').eq('id', productionId).maybeSingle();
+  showJoinCode(productionId, data?.join_code);
 }
 
 let pendingInvitationId = null; // kept across retries, so a lost reply cannot add two
