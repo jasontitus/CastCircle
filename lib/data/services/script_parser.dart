@@ -1311,6 +1311,7 @@ class ScriptParser {
         if (_isConflictingTitleVariant(name, candidate)) continue;
         // "SOLDIER 1" and "SOLDIER 2" are two roles, not a misread digit.
         if (_differOnlyInNumber(name, candidate)) continue;
+        if (_differInRoleWords(name, candidate)) continue;
         // OCR rarely corrupts the leading capital; requiring it blocks
         // real-but-rare characters from vanishing into lookalikes (ANNE→JANE).
         if (name[0] != candidate[0]) continue;
@@ -1339,10 +1340,13 @@ class ScriptParser {
     // 4. Title variant: "MR. DARCY" when "DARCY" exists and is more common.
     // Only merge rare titled variants (≤ 3 occurrences) — a character like
     // LADY MACBETH (60 lines) is distinct from MACBETH, not a title variant.
+    // So is LADY MONTAGUE with her 2: under a woman's title the bare surname
+    // is nearly always her husband or father, however little she says.
     for (final name in nameList) {
       if (toRemove.contains(name)) continue;
       final nameCount = counts[name] ?? 0;
       if (nameCount > 3) continue; // Not a rare variant — keep as distinct
+      if (RegExp(r'^(?:LADY|MRS|MISS|MS)\b').hasMatch(name)) continue;
       final withoutTitle = _stripTitle(name);
       if (withoutTitle != null && knownCharacters.contains(withoutTitle)) {
         final baseCount = counts[withoutTitle] ?? 0;
@@ -1577,6 +1581,30 @@ class ScriptParser {
     return number.hasMatch(a) &&
         number.hasMatch(b) &&
         a.replaceAll(number, '#') == b.replaceAll(number, '#');
+  }
+
+  /// Words that name a role and can differ from another in a letter or two.
+  static const _roleWords = {
+    ..._maleRoles,
+    ..._femaleRoles,
+    'FIRST', 'SECOND', 'THIRD', 'FOURTH', 'FIFTH', 'SIXTH', 'SEVENTH', //
+    'WATCH', 'WITCH', 'LORD', 'LADIES', 'LORDS', 'MEN', 'WOMEN', 'BOYS',
+    'GUARD', 'GUEST', 'GHOST', 'HOST', 'HOSTESS', 'MAN\'S', 'WOMAN\'S',
+  };
+
+  /// True for "SECOND MAN" and "SECOND WOMAN": every word in which they differ
+  /// is a role of its own, so neither is a misreading of the other.
+  static bool _differInRoleWords(String a, String b) {
+    final wordsA = a.split(' ');
+    final wordsB = b.split(' ');
+    if (wordsA.length != wordsB.length) return false;
+    for (var i = 0; i < wordsA.length; i++) {
+      if (wordsA[i] == wordsB[i]) continue;
+      if (!_roleWords.contains(wordsA[i]) || !_roleWords.contains(wordsB[i])) {
+        return false;
+      }
+    }
+    return true;
   }
 
   /// Strip title prefix from a name, returning null if no title found.

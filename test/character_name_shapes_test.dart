@@ -497,4 +497,52 @@ Sir, good-day.
       );
     });
   });
+
+  group('small roles are not merged into others', () {
+    List<String> cast(Map<String, int> cues) => [
+      for (final c
+          in ScriptParser()
+              .parse(
+                [
+                  for (final MapEntry(key: name, value: count) in cues.entries)
+                    for (var i = 0; i < count; i++) '$name. This is number $i.',
+                ].join('\n'),
+              )
+              .characters)
+        '${c.name} ${c.lineCount}',
+    ];
+
+    test('a wife with few lines next to her husband', () {
+      for (final title in ['LADY', 'MRS.', 'MRS', 'MISS']) {
+        expect(cast({'MONTAGUE': 10, '$title MONTAGUE': 2}), [
+          'MONTAGUE 10',
+          '$title MONTAGUE 2',
+        ]);
+      }
+    });
+
+    test('a title on the same person still merges', () {
+      expect(cast({'DARCY': 10, 'MR. DARCY': 2}), ['DARCY 12']);
+      expect(cast({'CAPULET': 10, 'LORD CAPULET': 2}), ['CAPULET 12']);
+    });
+
+    test('roles named by an ordinary word', () {
+      expect(cast({'SECOND WOMAN': 5, 'SECOND MAN': 2}), [
+        'SECOND WOMAN 5',
+        'SECOND MAN 2',
+      ]);
+      expect(cast({'OLD GENTLEWOMAN': 5, 'OLD GENTLEMAN': 1}), [
+        'OLD GENTLEWOMAN 5',
+        'OLD GENTLEMAN 1',
+      ]);
+      expect(cast({'THIRD WITCH': 5, 'THIRD WATCH': 1}), [
+        'THIRD WITCH 5',
+        'THIRD WATCH 1',
+      ]);
+    });
+
+    test('a misread role word still merges', () {
+      expect(cast({'SECOND WOMAN': 5, 'SECOND WOMAM': 1}), ['SECOND WOMAN 6']);
+    });
+  });
 }
