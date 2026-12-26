@@ -667,6 +667,14 @@ class ScriptParser {
   static const _cueDirection = r'(?:\([^)]*\)|\[(?!\d+\])[^\]]*\])';
   static const _afterCueDirection = r'[.:]?\s+(?![-–—])';
 
+  /// "Oswald", "Mrs. Alving", "Lady Bracknell", "First Gentleman", "Jean-Paul",
+  /// "O'Brien", "Soldier 1": up to three words, and a title.
+  static const _titleCaseWord =
+      r"\p{Lu}(?:['’]\p{Lu})?[\p{Ll}\p{M}]+(?:['’-]\p{L}[\p{Ll}\p{M}]*)*";
+  static const _titleCaseName =
+      '(?:(?:Mrs?|Ms|Dr|Rev|Prof|St)\\.? )?'
+      '$_titleCaseWord(?: $_titleCaseWord){0,2}(?: \\d+)? ?';
+
   static RegExp _nameRe(String pattern) =>
       RegExp(pattern, multiLine: true, unicode: true);
 
@@ -941,10 +949,10 @@ class ScriptParser {
   /// to filter noise; for small inputs, 1 occurrence is enough since
   /// format detection already confirmed title-case style.
   void _detectCharactersTitleCase(String rawText) {
-    final pattern = RegExp(r'^\s*([A-Z][a-z]+)\.\s', multiLine: true);
+    final pattern = _nameRe('^\\s*($_titleCaseName)$_cueDirection?\\.\\s');
     final counts = <String, int>{};
     for (final match in pattern.allMatches(rawText)) {
-      final name = match.group(1)!.toUpperCase();
+      final name = match.group(1)!.trim().toUpperCase();
       counts[name] = (counts[name] ?? 0) + 1;
     }
     // For small inputs (< 10 total matches), accept names with 1 occurrence
@@ -955,6 +963,7 @@ class ScriptParser {
       if (entry.value >= minOccurrences) {
         final name = entry.key;
         if (name.length < 2 || name.length > 50) continue;
+        if (_titlePrefixes.contains(name) || _isEnterExitLine(name)) continue;
         if (RegExp(
           r'^(ACT|SCENE|SETTING|NOTE|PRODUCTION|ACTUS|SCENA|SCOENA)\b',
         ).hasMatch(name))
@@ -1165,9 +1174,8 @@ class ScriptParser {
     ).allMatches(rawText).length;
 
     // Title case: optionally indented capitalized word + period + space + text
-    final titleCaseCount = RegExp(
-      r'^\s*[A-Z][a-z]+\. \S',
-      multiLine: true,
+    final titleCaseCount = _nameRe(
+      '^\\s*$_titleCaseName$_cueDirection?\\. \\S',
     ).allMatches(rawText).length;
 
     // Standard format takes priority when it has clear matches
@@ -1370,7 +1378,12 @@ class ScriptParser {
       for (var j = i + 1; j < byLength.length; j++) {
         final shorter = byLength[j];
         if (characterAliases.containsKey(shorter)) continue;
-        if (longer.startsWith(shorter) && shorter.length >= 2) {
+        // An abbreviation stops inside a word. "LADY" next to "LADY BRACKNELL"
+        // and "MR" next to "MRS" are no abbreviations.
+        if (longer.startsWith(shorter) &&
+            shorter.length >= 2 &&
+            longer[shorter.length] != ' ' &&
+            !_titlePrefixes.contains(shorter)) {
           characterAliases[shorter] = longer;
         }
       }

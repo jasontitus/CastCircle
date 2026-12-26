@@ -417,4 +417,84 @@ Sir, good-day.
       );
     });
   });
+
+  group('title case', () {
+    // Enough plain cues to make it a title case script.
+    String script(String speeches) =>
+        'ACT I\n\nOswald. No, thanks.\n\nRegina. Yes?\n\n$speeches\n\n'
+        'Oswald. Come in.\n\nRegina. No.';
+
+    test('names of more than one word', () {
+      const names = [
+        'Mrs. Alving',
+        'Mr. Manders',
+        'Mrs Solness',
+        'Miss Prism',
+        'Lady Bracknell',
+        'Dr. Rank',
+        'First Gentleman',
+        'Jean-Paul',
+        'O’Brien',
+        'José',
+        'Soldier 1',
+      ];
+      expect(
+        spoken(
+          script(
+            [
+              for (final n in [...names, ...names]) '$n. Yes, do.',
+            ].join('\n\n'),
+          ),
+        ),
+        [
+          'OSWALD: No, thanks.',
+          'REGINA: Yes?',
+          for (final n in [...names, ...names]) '${n.toUpperCase()}: Yes, do.',
+          'OSWALD: Come in.',
+          'REGINA: No.',
+        ],
+      );
+    });
+
+    test('two people with the same title stay two', () {
+      final script = ScriptParser().parse(
+        [
+          for (var i = 0; i < 4; i++) ...[
+            'Mrs. Alving. Yes, do.',
+            'Mrs. Linde. Thank you.',
+            'Mr. Alving. No.',
+            'Lady. I am a stranger here.',
+            'Lady Bracknell. Rise, sir.',
+          ],
+        ].join('\n\n'),
+      );
+      expect(
+        script.characters.map((c) => '${c.name} ${c.lineCount}'),
+        unorderedEquals([
+          'MRS. ALVING 4',
+          'MRS. LINDE 4',
+          'MR. ALVING 4',
+          'LADY 4',
+          'LADY BRACKNELL 4',
+        ]),
+      );
+    });
+
+    test('an entrance is no character', () {
+      expect(
+        spoken(script('Enter Ros. Good day.\n\nEnter Ros. Good day.')),
+        hasLength(4),
+      );
+    });
+
+    test('a direction behind the name', () {
+      final line = ScriptParser()
+          .parse(script('Mrs. Alving (looks up). Yes, do.'))
+          .lines[3];
+      expect(
+        (line.character, line.text, line.stageDirection),
+        ('MRS. ALVING', 'Yes, do.', 'looks up'),
+      );
+    });
+  });
 }
