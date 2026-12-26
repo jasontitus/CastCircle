@@ -2201,6 +2201,47 @@ function hold(server, matches) {
 }
 const isSave = request => request.name === 'replace_script';
 
+/// Edits a line, then loads the saved script while its download takes longer
+/// than the pause before a save.
+async function loadOverEdit(server, page) {
+  await openPlay(page);
+  await retype(page, 0, 'Not meant for the cast');
+  await page.click('[data-nav=script]');
+  await page.evaluate(() => showImportScreen());
+  const release = hold(server, r => r.kind === 'query');
+  await page.click('#btn-load-cloud');
+  assert.match(page.dialogs.at(-1), /Load the saved script anyway/);
+  await page.waitForTimeout(6000);
+  return release;
+}
+
+testBoth('edits given up for the saved script never reach the cast', async server => {
+  const page = await visit(server);
+  const release = await loadOverEdit(server, page);
+  release();
+  await waitForToast(page, 'Loaded 40 lines');
+  await page.waitForTimeout(6000);
+  assert.deepEqual(server.writes, []);
+  assert.equal(await lineText(page, 0), 'Line 0 spoken in full');
+  // They are one Undo away, and count again from there.
+  await page.click('#btn-undo');
+  await waitForSaved(page);
+  assert.equal(server.line(PLAY, 0).line_text, 'Not meant for the cast');
+});
+
+test('edits are saved after all when the saved script cannot be loaded', async () => {
+  const server = new Server();
+  const page = await visit(server);
+  const release = await loadOverEdit(server, page);
+  server.offline = true;
+  release();
+  await page.waitForFunction(() => !document.getElementById('busy').classList.contains('open'));
+  assert.deepEqual(server.writes, []);
+  server.offline = false;
+  await until(() => server.writes.length);
+  assert.equal(server.line(PLAY, 0).line_text, 'Not meant for the cast');
+});
+
 test('waiting for a save when leaving can be stopped', async () => {
   const server = new Server();
   const page = await visit(server);

@@ -1916,6 +1916,7 @@ const SAVE_RETRY_DELAY = 30000;
 let unsavedSince = null;
 let savePaused = false;       // the person chose "Decide later"; only Save resumes
 let saveInFlight = null;
+let discardingEdits = false;  // the saved script is being loaded over them
 let questionWaits = false;    // saving needs an answer, but a line is being typed
 const sentSaves = new Set();  // hashes of saves that may have arrived without an answer
 
@@ -3093,7 +3094,7 @@ async function sendScript(productionId, payload, base, removeRecorded) {
 async function saveToCloud(how) {
   if (!how.quiet && !how.typing) commitInlineEdit();
   while (saveInFlight) await saveInFlight;
-  if (!currentProductionId || !currentUser || !isOrganizer) return !isDirty;
+  if (!currentProductionId || !currentUser || !isOrganizer || discardingEdits) return !isDirty;
   if (sessionLost) {
     if (!how.quiet) askAboutSession();
     return !isDirty;
@@ -3497,6 +3498,7 @@ async function loadFromCloud() {
   commitInlineEdit();
   if (isDirty && !confirm("Your last changes aren't saved. Load the saved script anyway?")) return;
   setBusy('Opening the script...');
+  discardingEdits = true; // no save may send them to the cast from here on
   try {
     while (saveInFlight) await saveInFlight;
     const script = await fetchScript(currentProductionId);
@@ -3512,7 +3514,10 @@ async function loadFromCloud() {
   } catch (e) {
     toast(explain(e, "Couldn't load the script."));
   } finally {
+    discardingEdits = false;
     setBusy(null);
+    // Nothing was loaded, so the edits are still here and count again.
+    if (isDirty && !savePaused) scheduleAutoSave();
   }
 }
 
