@@ -1401,6 +1401,13 @@ test('email links that end up on the front page say what happened', async () => 
 
 // ── U21–U23, F16 ───────────────────────────────────────
 
+test('no screen is higher than what the browser toolbar leaves', async () => {
+  const page = await visit(new Server(), { width: 390, height: 844 });
+  // 100vh ignores the toolbar; there is none here, so look at the rule.
+  assert.deepEqual(await page.evaluate(() => SCREENS.filter(id =>
+    parseFloat(getComputedStyle(document.getElementById(id)).minHeight) > 0)), []);
+});
+
 test('on a phone everything is within reach', async () => {
   const page = await visit(new Server(), { width: 390, height: 844 });
   await openPlay(page);
