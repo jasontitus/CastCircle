@@ -1465,7 +1465,7 @@ class ScriptParser {
   ///
   /// Handles:
   /// 1. Trailing punctuation: "LYDIA. .." → LYDIA
-  /// 2. OCR garbage detection: names with no vowels
+  /// 2. OCR garbage detection: rare names with no vowels
   /// 3. Fuzzy matches (edit distance ≤ 2): BNGLEY→BINGLEY, FHTZWILLIAM→FITZWILLIAM
   ///    Only merges when one name is rare (≤ 2 occurrences) — prevents merging
   ///    legitimate characters like MR. BENNET / MRS. BENNET.
@@ -1498,10 +1498,16 @@ class ScriptParser {
         continue;
       }
 
-      // 2. OCR garbage: no vowels in a 4+ letter name
-      // An accented letter ("BJÖRN") may be the vowel.
+      // 2. OCR garbage: no vowels in a 4+ letter name, with two cues at most.
+      // The vowel may be an accented letter ("BJÖRN") or a Y ("FLYNN"), but
+      // "BY MR" is a credit: "EPILOGUE" / "BY MR. COLMAN".
       final letters = name.replaceAll(_nameRe(r'\P{L}'), '');
-      if (RegExp(r'^[B-DF-HJ-NP-TV-Zb-df-hj-np-tv-z]{4,}$').hasMatch(letters)) {
+      if (RegExp(r'^[B-DF-HJ-NP-TV-Zb-df-hj-np-tv-z]{4,}$').hasMatch(letters) &&
+          (!letters.toUpperCase().contains('Y') || name.startsWith('BY ')) &&
+          _nameRe(
+                '^${RegExp.escape(name)}(?:[.:]|\\s*[(\\[]|\$)',
+              ).allMatches(rawText).length <=
+              2) {
         garbageCandidates.add(name);
       }
     }

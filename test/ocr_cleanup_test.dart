@@ -158,6 +158,26 @@ DARCY. Another Darcy line.
       expect(charNames, contains('ELIZABETH'));
       expect(charNames, isNot(contains('NNCRTK')));
     });
+
+    test('names without a vowel but Y, and frequent ones, are real', () {
+      final script = parser.parse('''
+ACT I
+ANNA. Who is there?
+FLYNN. Me.
+MR. LYNCH. And me.
+ANNA. Who else?
+SMYTH. Me.
+MRS. BYRD. Only I.
+PFFTZ. One.
+PFFTZ: Two.
+PFFTZ (aside). Three.
+NNCRTK. Garbage OCR text.
+BY MR. COLE
+''');
+      expect({for (final c in script.characters) c.name}, {
+        'ANNA', 'FLYNN', 'MR. LYNCH', 'SMYTH', 'MRS. BYRD', 'PFFTZ', //
+      });
+    });
   });
 
   group('OCR dehyphenation', () {
