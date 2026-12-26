@@ -349,35 +349,48 @@ class ScriptImportService {
     return t.replaceAll(RegExp(r'\s+'), ' ').trim();
   }
 
+  static final _pageNumberRe = RegExp(r'^\W*\d+\W*$');
+
+  /// Where the first and the last text of a page is, past page numbers that
+  /// stand alone; null on a page without text.
+  static ({int first, int last})? _boundaryLines(List<PaddleTextBlock> lines) {
+    bool isText(PaddleTextBlock l) =>
+        l.text.trim().isNotEmpty && !_pageNumberRe.hasMatch(l.text);
+    final first = lines.indexWhere(isText);
+    return first < 0
+        ? null
+        : (first: first, last: lines.lastIndexWhere(isText));
+  }
+
   /// Detect running headers/footers across an OCR'd document: text that
   /// consistently occupies the FIRST or LAST line slot on at least half the
   /// pages (e.g. a repeated "Jon Jory" credit or the play title). Character cues
   /// don't reliably land in the same boundary slot across pages, so they're not
-  /// flagged. Returns the set of furniture keys to strip. No-op for <3 pages.
-  static Set<String> _detectRunningFurniture(List<PaddlePage> pages) {
-    if (pages.length < 3) return {};
+  /// flagged. The keys only hold for that slot: "HAMLET" further down a page
+  /// headed "Hamlet" is a cue. No-op for <3 pages.
+  static ({Set<String> headers, Set<String> footers}) _detectRunningFurniture(
+    List<List<PaddleTextBlock>> pages,
+  ) {
+    if (pages.length < 3) return (headers: {}, footers: {});
     final firstCounts = <String, int>{};
     final lastCounts = <String, int>{};
-    for (final page in pages) {
-      final texts = page.lines
-          .map((l) => l.text.trim())
-          .where((t) => t.isNotEmpty)
-          .toList();
-      if (texts.isEmpty) continue;
-      final fk = _furnitureKey(texts.first);
-      final lk = _furnitureKey(texts.last);
+    for (final lines in pages) {
+      final slots = _boundaryLines(lines);
+      if (slots == null) continue;
+      final fk = _furnitureKey(lines[slots.first].text);
+      final lk = _furnitureKey(lines[slots.last].text);
       if (fk.length >= 3) firstCounts[fk] = (firstCounts[fk] ?? 0) + 1;
       if (lk.length >= 3) lastCounts[lk] = (lastCounts[lk] ?? 0) + 1;
     }
     final threshold = (pages.length * 0.5).ceil().clamp(3, pages.length);
-    final furniture = <String>{};
-    firstCounts.forEach((k, v) {
-      if (v >= threshold) furniture.add(k);
-    });
-    lastCounts.forEach((k, v) {
-      if (v >= threshold) furniture.add(k);
-    });
-    return furniture;
+    // "ACT 1" and "ACT 2" have the same key, and one of them starts the act.
+    // The parser knows a heading that is only printed again.
+    Set<String> running(Map<String, int> counts) => {
+      for (final MapEntry(:key, :value) in counts.entries)
+        if (value >= threshold && !RegExp(r'^(?:act|scene)\b').hasMatch(key))
+          key,
+    };
+    return (headers: running(firstCounts), footers: running(lastCounts));
   }
 
   /// If the page has a distinct, tightly-clustered narrow far-left column
@@ -406,6 +419,41 @@ class ScriptImportService {
     if (cands.last - cands.first > 0.12) return null; // not tightly clustered
     return cutoff;
   }
+
+  static bool _isInMargin(PaddleTextBlock line, double? cutoff) =>
+      cutoff != null && line.width < 0.30 && line.left < cutoff;
+
+  /// Whether the narrow column at the left edge holds the names of the
+  /// speakers, with their speeches beside it, and no notes or line numbers:
+  /// they are in capitals, or the same few come back all the time.
+  static bool _isNameColumn(Iterable<String> column) {
+    final texts = [
+      for (final t in column)
+        if (_isMarginText(t))
+          t.trim().toLowerCase().replaceFirst(RegExp(r'[.:]$'), ''),
+    ];
+    if (texts.length < 4) return false;
+    final counts = <String, int>{};
+    for (final t in texts) {
+      counts[t] = (counts[t] ?? 0) + 1;
+    }
+    final repeated = texts.where((t) => counts[t]! > 2).length;
+    final inCapitals = column
+        .where(_isMarginText)
+        .where(
+          (t) => RegExp(
+            r"^\p{Lu}[\p{Lu}\p{M} .,'’‘\-]{2,}:?$",
+            unicode: true,
+          ).hasMatch(t.trim()),
+        )
+        .length;
+    return repeated * 2 >= texts.length || inCapitals >= texts.length * 0.8;
+  }
+
+  /// Letters, and not Folger's "FTLN 0123".
+  static bool _isMarginText(String text) =>
+      RegExp(r'\p{L}{2}', unicode: true).hasMatch(text) &&
+      !RegExp(r'^\W*FTLN\b').hasMatch(text);
 
   /// OCR-based PDF import pipeline.
   /// Renders each page to an image, runs text recognition,
@@ -457,27 +505,42 @@ class ScriptImportService {
 
     if (paddleResult != null) {
       failedPages = paddleResult.failedPages;
+      // Left-margin handwritten annotations (a marked-up script's director
+      // notes) sit in a narrow column well left of the dialogue body — drop
+      // them so they don't interleave line-by-line with the dialogue. Only
+      // where one is clearly detected on the page, so scripts without one lose
+      // nothing, and not when the column is the names of the speakers.
+      final cutoffs = [
+        for (final page in paddleResult.pages) _marginCutoff(page.lines),
+      ];
+      final hasNameColumn = _isNameColumn([
+        for (final (i, page) in paddleResult.pages.indexed)
+          for (final line in page.lines)
+            if (_isInMargin(line, cutoffs[i])) line.text,
+      ]);
+      final pages = [
+        for (final (i, page) in paddleResult.pages.indexed)
+          [
+            for (final line in page.lines)
+              if (!_isInMargin(line, cutoffs[i]) ||
+                  (hasNameColumn && _isMarginText(line.text)))
+                line,
+          ],
+      ];
       // Running headers/footers (e.g. a "Jon Jory" credit or the title repeated
       // at the bottom/top of every page) otherwise leak in as bogus lines — the
       // parser's noise patterns only catch the ones that include a page number.
-      final furniture = _detectRunningFurniture(paddleResult.pages);
+      final (:headers, :footers) = _detectRunningFurniture(pages);
       var strippedFurniture = 0;
       var strippedMargin = 0;
-      for (final page in paddleResult.pages) {
-        // Only strip a margin column when one is clearly detected on this page,
-        // so scripts without one lose nothing.
-        final marginCutoff = _marginCutoff(page.lines);
-        for (final line in page.lines) {
-          // Left-margin handwritten annotations (a marked-up script's director
-          // notes) sit in a narrow column well left of the dialogue body — drop
-          // them so they don't interleave line-by-line with the dialogue.
-          if (marginCutoff != null &&
-              line.width < 0.30 &&
-              line.left < marginCutoff) {
-            strippedMargin++;
-            continue;
-          }
-          if (furniture.contains(_furnitureKey(line.text))) {
+      for (final (i, page) in paddleResult.pages.indexed) {
+        final lines = pages[i];
+        strippedMargin += page.lines.length - lines.length;
+        final slots = _boundaryLines(lines);
+        for (final (at, line) in lines.indexed) {
+          final key = _furnitureKey(line.text);
+          if ((at == slots?.first && headers.contains(key)) ||
+              (at == slots?.last && footers.contains(key))) {
             strippedFurniture++;
             continue; // drop running header/footer
           }
@@ -496,7 +559,8 @@ class ScriptImportService {
         'PDF OCR (PaddleOCR): ${paddleResult.pageCount} pages, '
         '${paddleResult.failedPages} failed, '
         'stripped $strippedMargin margin notes + $strippedFurniture running '
-        'header/footer lines ${furniture.isEmpty ? '' : furniture.toList()}',
+        'header/footer lines ${{...headers, ...footers}.join(', ')}'
+        '${hasNameColumn ? ', kept a column of names' : ''}',
       );
     } else if (completedVisionOcr != null || Platform.isMacOS) {
       VisionPdfResult? pdfResult = completedVisionOcr;
