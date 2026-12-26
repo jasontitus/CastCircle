@@ -353,6 +353,32 @@ void main() {
       await app.close();
       await backend.signOut(tester);
     });
+
+    testWidgets('the menu brings the script, and its changes', (tester) async {
+      lines = [for (var i = 0; i < 4; i++) testLine('l$i', 'Line $i')];
+      revision = '55555555-1111-4111-8111-111111111111';
+      final app = await start(tester, '44444444-2222-4111-8111-111111111111');
+      Future<void> openFromMenu() async {
+        await app.tap(find.byTooltip('More for My Play'));
+        await app.tap(find.text('Characters'));
+        await app.settle();
+      }
+
+      await openFromMenu();
+      expect(shown(app), 4);
+
+      // The next start of the app, with a longer script online.
+      app.router.go('/');
+      await app.settle();
+      app.container.read(currentScriptProvider.notifier).state = null;
+      app.container.read(currentProductionProvider.notifier).state = null;
+      lines = [...lines, testLine('l4', 'Line 4')];
+      revision = '66666666-1111-4111-8111-111111111111';
+      await openFromMenu();
+      expect(shown(app), 5);
+      await app.close();
+      await backend.signOut(tester);
+    });
   });
 
   testWidgets('the web editor link can be shared on an iPad', (tester) async {
