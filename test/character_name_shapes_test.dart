@@ -268,6 +268,30 @@ Good day, good sister.
       );
     });
 
+    test('the title of the play above an act heading is no character', () {
+      expect(
+        spoken(
+          'THE SEAGULL\n\nA PLAY\n\nACT I\n\nNINA\nHello.\n\nMASHA\nHello.',
+        ),
+        ['NINA: Hello.', 'MASHA: Hello.'],
+      );
+    });
+
+    test('the title on every page is no character', () {
+      final text = [
+        for (var page = 1; page <= 9; page++) ...[
+          if (page.isEven) 'THE SEAGULL\n$page' else '$page\nTHE SEAGULL',
+          'so it went on.',
+          'NINA\nHello.',
+          'MASHA\nHello.',
+        ],
+      ].join('\n');
+      expect(
+        ScriptParser().parse(text).characters.map((c) => c.name),
+        unorderedEquals(['NINA', 'MASHA']),
+      );
+    });
+
     test('a shouted line and a numbered part are no characters', () {
       expect(
         spoken('''
@@ -282,6 +306,65 @@ BEN
 Go now.
 '''),
         ["ANNA: Listen to me. I WON'T GO Do you hear?", 'BEN: Go now.'],
+      );
+    });
+  });
+
+  group('a direction behind a name on its own line', () {
+    test('the cue is recognised and the direction is kept', () {
+      final script = ScriptParser().parse('''
+ACT V
+
+CLEANTE
+Good day.
+
+ORGON
+Good day.
+
+CLEANTE (to Orgon)
+Surely you must see him.
+
+ORGON (to Cleante)
+Perhaps he's come to make it up between us:
+How shall I treat him?
+
+MR. LOYAL (to Orgon)
+Sir, good-day.
+''');
+      expect(
+        [
+          for (final l in script.lines)
+            if (l.lineType == LineType.dialogue)
+              '${l.character} {${l.stageDirection}} ${l.text}',
+        ],
+        [
+          'CLEANTE {} Good day.',
+          'ORGON {} Good day.',
+          'CLEANTE {to Orgon} Surely you must see him.',
+          "ORGON {to Cleante} Perhaps he's come to make it up between us: "
+              'How shall I treat him?',
+          'MR. LOYAL {to Orgon} Sir, good-day.',
+        ],
+      );
+    });
+
+    test('a direction alone is not spoken', () {
+      expect(
+        spoken(
+          'ANNA\nHello.\n\nBEN (aside)\n(He sits.)\nWhat now?\n\n'
+          'ANNA (to Ben)\n\nBEN\nNothing.',
+        ),
+        ['ANNA: Hello.', 'BEN: What now?', 'BEN: Nothing.'],
+      );
+    });
+
+    test('names with a period', () {
+      expect(
+        spoken(
+          'ANNA.\nHello.\n\nBEN. (aside)\nWhat now?\n\n'
+          'ANNA (to Ben).\nNothing.',
+        ),
+        ['ANNA: Hello.', 'BEN: What now?', 'ANNA: Nothing.'],
       );
     });
   });

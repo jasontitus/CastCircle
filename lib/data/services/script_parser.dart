@@ -724,18 +724,21 @@ class ScriptParser {
     // "SOLDIER 1" (common in PDFKit-extracted text). Must be ALL CAPS, 2-30
     // chars, followed by a line that looks like dialogue (a sentence or
     // quotation, not another all-caps directive/header).
-    final ownLineNoPeriod = _nameRe('^($_nameStart[$_nameChars,]{1,49})\$');
+    // A direction may stand behind the name: "ORGON (to Cleante)".
+    final ownLineNoPeriod = _nameRe(
+      '^($_nameStart[$_nameChars,]{1,49})(?:\\([^)]*\\)\\.?)?\$',
+    );
     final dialogueStart = RegExp(
       r'''^(?:\p{Ll}|\p{Lu}\p{Ll}|I\b|["'“‘’])''',
       unicode: true,
     );
     final sourceLines = rawText.split('\n');
-    final pageHeaders = _numberedPageHeaders(sourceLines);
+    final pageHeaders = _pageHeaders(sourceLines);
     final sharedCues = <String>[];
     for (var i = 0; i + 1 < sourceLines.length; i++) {
       final match = ownLineNoPeriod.firstMatch(sourceLines[i].trim());
       if (match == null) continue;
-      final name = match.group(1)!;
+      final name = match.group(1)!.trim();
       // Skip common stage directions and headers.
       if (_isStageDirectionOrHeader(name)) continue;
       final isShared = name.contains(',');
@@ -764,6 +767,19 @@ class ScriptParser {
         next = sourceLines[nextIndex].trimLeft();
       }
       final isShout = _isAllCapsLine(next);
+      if (isShout) {
+        // "THE SEAGULL", "A PLAY", "ACT I": a title above the first heading.
+        final after = sourceLines
+            .skip(nextIndex + 1)
+            .firstWhere((line) => line.trim().isNotEmpty, orElse: () => '')
+            .trim();
+        if ([
+          next,
+          after,
+        ].any((l) => _actHeaderRe.hasMatch(l) || _sceneHeaderRe.hasMatch(l))) {
+          continue;
+        }
+      }
       if (!dialogueStart.hasMatch(next) && !isShout) continue;
       if (!isShared) {
         _addCharacterCandidate(name);
@@ -798,7 +814,9 @@ class ScriptParser {
   /// ("SOLDIER 1"): "PART 2", or a page header, "HAMLET 47". A header has
   /// another number on every page, so no such line repeats, and the numbers
   /// do not start with the first pages or the name is that of a character.
-  static Set<String> _numberedPageHeaders(List<String> sourceLines) {
+  /// The title of the play is one too where it mostly stands next to a page
+  /// number or the heading of an act.
+  static Set<String> _pageHeaders(List<String> sourceLines) {
     final numbered = _nameRe(r'^(\p{Lu}.*?) (\d{1,4})$');
     final part = RegExp(
       r'^(?:PART|CHAPTER|PAGE|BOOK|VOLUME|SECTION|EPISODE|SONG|NUMBER|CUE)\b',
@@ -822,6 +840,22 @@ class ScriptParser {
                   numbers.length < 10 &&
                   numbers.any((number) => number <= 2)));
       if (!isRole) headers.addAll(lines);
+    });
+
+    final lines = [
+      for (final line in sourceLines)
+        if (line.trim().isNotEmpty) line.trim(),
+    ];
+    final pageMark = RegExp(r'^(?:\d{1,4}$|(?:ACT|SCENE)\b)');
+    final atPageMark = <String, int>{};
+    for (var i = 0; i < lines.length; i++) {
+      if (i > 0 && pageMark.hasMatch(lines[i - 1]) ||
+          i + 1 < lines.length && pageMark.hasMatch(lines[i + 1])) {
+        atPageMark[lines[i]] = (atPageMark[lines[i]] ?? 0) + 1;
+      }
+    }
+    atPageMark.forEach((line, times) {
+      if (count[line]! >= 4 && times * 2 > count[line]!) headers.add(line);
     });
     return headers;
   }
@@ -1106,7 +1140,8 @@ class ScriptParser {
         ).allMatches(rawText).length;
 
     final ownLineCount = _nameRe(
-      '^$_notNumberedHeading$_nameStart[$_nameChars]+\\.?\\s*\$',
+      '^$_notNumberedHeading$_nameStart[$_nameChars]+'
+      '(?:\\([^)]*\\))?\\.?\\s*\$',
     ).allMatches(rawText).length;
 
     // Title case: optionally indented capitalized word + period + space + text
@@ -1684,7 +1719,7 @@ class ScriptParser {
               caseSensitive: caseSensitive,
             ),
             ownLine: _format == ScriptFormat.nameOnOwnLine
-                ? RegExp('^$escaped\\.?\$')
+                ? RegExp('^$escaped\\.?(?:\\s*(\\([^)]*\\))\\.?)?\$')
                 : null,
             flexible: tokens.length < 2
                 ? null
@@ -1697,7 +1732,11 @@ class ScriptParser {
     ];
   }
 
-  ({String character, String dialogue})? _detectCharacterCue(String line) {
+  /// [direction] is what stands behind a name on its own line,
+  /// "(to Cleante)", with the speech still to come.
+  ({String character, String dialogue, String direction})? _detectCharacterCue(
+    String line,
+  ) {
     if (_cuePatterns == null ||
         _cuePatternsCharCount != knownCharacters.length ||
         _cuePatternsFormat != _format) {
@@ -1711,22 +1750,31 @@ class ScriptParser {
       // Standard match: "NAME. dialogue..."
       final match = p.dot.firstMatch(line);
       if (match != null) {
-        return (character: p.char, dialogue: match.group(1)!);
+        return (character: p.char, dialogue: match.group(1)!, direction: '');
       }
 
       // "NAME:" or "NAME (aside):" — colon format (Cyrano etc.)
       if (p.colonEmpty.hasMatch(line)) {
-        return (character: p.char, dialogue: '');
+        return (character: p.char, dialogue: '', direction: '');
       }
       // "NAME: dialogue..." — colon with inline dialogue
       final colonInline = p.colonInline.firstMatch(line);
       if (colonInline != null) {
-        return (character: p.char, dialogue: colonInline.group(1)!);
+        return (
+          character: p.char,
+          dialogue: colonInline.group(1)!,
+          direction: '',
+        );
       }
 
-      // Name-on-own-line: "NAME." or "NAME" with nothing after
-      if (p.ownLine != null && p.ownLine!.hasMatch(line)) {
-        return (character: p.char, dialogue: '');
+      // Name-on-own-line: "NAME." or "NAME", at most with a direction after
+      final ownLine = p.ownLine?.firstMatch(line);
+      if (ownLine != null) {
+        return (
+          character: p.char,
+          dialogue: '',
+          direction: ownLine.group(1) ?? '',
+        );
       }
     }
 
@@ -1741,7 +1789,7 @@ class ScriptParser {
       if (flexible == null) continue; // single tokens: exact pass covers them
       final match = flexible.firstMatch(line);
       if (match != null) {
-        return (character: p.char, dialogue: match.group(1)!);
+        return (character: p.char, dialogue: match.group(1)!, direction: '');
       }
     }
     return null;
@@ -1885,6 +1933,7 @@ class ScriptParser {
     var currentScene = '';
     var currentCharacter = '';
     var dialogueParts = <String>[];
+    var cueDirection = '';
     var sceneLineNum = 0;
     var orderIndex = 0;
     var sceneCounter = 0;
@@ -1894,6 +1943,10 @@ class ScriptParser {
         var fullText = dialogueParts.join(' ');
         fullText = _cleanLine(fullText);
         if (fullText.isEmpty) return;
+        if (cueDirection.isNotEmpty) {
+          fullText = '$cueDirection $fullText';
+          cueDirection = '';
+        }
 
         final extracted = _extractInlineDirection(fullText);
         final charName = _normalizeCharacter(currentCharacter);
@@ -2063,6 +2116,7 @@ class ScriptParser {
       if (cue != null) {
         flushDialogue();
         currentCharacter = cue.character;
+        cueDirection = cue.direction;
         dialogueParts = [cue.dialogue];
         continue;
       }
