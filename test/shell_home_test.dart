@@ -164,6 +164,57 @@ void main() {
     await app.close();
   });
 
+  testWidgets("the organizer's own script is compared each time it is opened", (
+    tester,
+  ) async {
+    await backend.signIn(tester);
+    final app = await pumpShell(tester);
+    await app.container
+        .read(productionsProvider.notifier)
+        .add(
+          testProduction(
+            id: 'mine',
+            title: 'My Play',
+            organizerId: FakeBackend.userId,
+          ),
+        );
+    await tester.runAsync(() async {
+      final repository = app.container.read(productionRepositoryProvider);
+      await repository.saveScriptLines('mine', demoScript().lines);
+    });
+    await app.settle();
+    var checks = 0;
+    backend.tables['productions'] = (request) {
+      final asksForVersion =
+          request.url.queryParameters['select'] ==
+          'script_revision,script_line_count';
+      if (asksForVersion && '${request.url}'.contains('eq.mine')) checks++;
+      return const <Object?>[];
+    };
+
+    await app.tap(find.text('My Play'));
+    await app.expectStack('/ > /production');
+    await app.settle();
+    final first = checks;
+    expect(first, greaterThan(0));
+    app.router.pop();
+    await app.settle();
+    expect(checks, first);
+    await app.tap(find.text('My Play'));
+    await app.expectStack('/ > /production');
+    await app.settle();
+    expect(checks, first * 2);
+
+    app.router.pop();
+    await app.settle();
+    await app.tap(find.byTooltip('More for My Play'));
+    await app.tap(find.text('Characters'));
+    await app.settle();
+    expect(checks, first * 3);
+    await app.close();
+    await backend.signOut(tester);
+  });
+
   testWidgets('the web editor link can be shared on an iPad', (tester) async {
     await FakeBackend.instance.signIn(tester);
     for (final size in [phone, tablet]) {

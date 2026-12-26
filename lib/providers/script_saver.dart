@@ -1036,6 +1036,16 @@ class ScriptSaver with WidgetsBindingObserver {
 
   // ── Opening a production ──────────────────────────────
 
+  /// The production that is open already was opened from Home once more.
+  /// Look at the cloud again, and ask again what was put off.
+  Future<void> reopened(String productionId) async {
+    if (_ref.read(currentProductionProvider)?.id != productionId) return;
+    // An edit of a moment ago has to be known when the two are compared.
+    await _savePending();
+    _reopened(productionId);
+    await _checkOpened();
+  }
+
   void _reopened(String productionId) {
     _decideLater.remove(productionId);
     _checked.remove(productionId);

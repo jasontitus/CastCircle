@@ -24,6 +24,7 @@ import '../../features/production_hub/cloud_script.dart';
 import '../../features/settings/settings_screen.dart' show appVersionLabel;
 import '../../main.dart' show rootScaffoldMessengerKey;
 import '../../providers/production_providers.dart';
+import '../../providers/script_saver.dart';
 import '../../core/toast.dart';
 
 /// FutureProvider that loads the saved character name for a production.
@@ -323,7 +324,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   ) async {
     if (_openingId == production.id) return;
     _openingId = production.id;
-    _makeCurrent(ref, production);
+    final reopened = _makeCurrent(ref, production);
     ref.read(rehearsalCharacterProvider.notifier).state = null;
     ref.read(selectedSceneProvider.notifier).state = null;
 
@@ -341,6 +342,9 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
 
     if (script != null) {
       ref.read(currentScriptProvider.notifier).state = script;
+      if (reopened) {
+        unawaited(ref.read(scriptSaverProvider).reopened(production.id));
+      }
       if (!context.mounted) return;
       final messenger = ScaffoldMessenger.of(context);
       context.push('/production');
@@ -382,8 +386,8 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   }
 
   /// Switch to [production] for every screen. Keeps the loaded script only
-  /// when that production is already the open one.
-  void _makeCurrent(WidgetRef ref, Production production) {
+  /// when that production is already the open one, and returns whether it is.
+  bool _makeCurrent(WidgetRef ref, Production production) {
     final isOpen = ref.read(currentProductionProvider)?.id == production.id;
     if (!isOpen) ref.read(understudyRecordingsProvider.notifier).clear();
     setCurrentProduction(
@@ -393,6 +397,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     );
     ref.read(recordingsProvider.notifier).loadForProduction(production.id);
     ref.read(castMembersProvider.notifier).loadForProduction(production.id);
+    return isOpen;
   }
 
   /// Background: pull the latest shared script from the cloud and adopt it
@@ -510,10 +515,14 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       return;
     }
     // Set as current production first
-    _makeCurrent(ref, production);
+    final reopened = _makeCurrent(ref, production);
 
     // Load script in background for routes that need it
-    _ensureScriptLoaded(ref, production);
+    unawaited(() async {
+      await _ensureScriptLoaded(ref, production);
+      if (!reopened || !mounted) return;
+      await ref.read(scriptSaverProvider).reopened(production.id);
+    }());
 
     switch (action) {
       case 'editor':

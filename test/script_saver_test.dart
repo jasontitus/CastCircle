@@ -482,6 +482,19 @@ void main() {
       expect(server.texts('p').first, 'THEIRS');
     });
 
+    test('decide later asks again when it is opened from Home', () async {
+      answer = (_) => ScriptSyncDecision.later;
+      final app = await conflicted();
+      await settle();
+      expect(asked, hasLength(1));
+
+      // Home leaves the production and its script in place.
+      await app.read(scriptSaverProvider).reopened('p');
+      await settle();
+      expect(asked, hasLength(2));
+      expect(server.texts('p').first, 'THEIRS');
+    });
+
     test('is still found after a restart', () async {
       await conflicted();
       asked.clear();
@@ -575,6 +588,33 @@ void main() {
         'from the web editor',
       );
       expect(asked, isEmpty);
+    });
+
+    test('takes it when opened from Home once more, too', () async {
+      final app = await synced();
+      await settle();
+      server.editElsewhere('p', edited('from the web editor'));
+      await app.read(scriptSaverProvider).reopened('p');
+      expect(await stored('p'), contains('from the web editor'));
+      expect(
+        app.read(currentScriptProvider)!.lines[1].text,
+        'from the web editor',
+      );
+      expect(asked, isEmpty);
+    });
+
+    test('an edit made just before is not lost to it', () async {
+      answer = (_) => ScriptSyncDecision.later;
+      final app = await synced();
+      await settle();
+      server.editElsewhere('p', edited('from the web editor'));
+      final saver = app.read(scriptSaverProvider)
+        ..schedule(p, edited('mine'), const Duration(seconds: 1));
+      await saver.reopened('p');
+      await settle();
+      expect(await stored('p'), contains('mine'));
+      expect(asked.single, isA<ScriptConflictIssue>());
+      expect(server.texts('p'), contains('from the web editor'));
     });
 
     test('keeps the local script when the cloud cannot be read', () async {
