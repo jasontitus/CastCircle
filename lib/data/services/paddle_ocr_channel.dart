@@ -1,3 +1,5 @@
+import 'dart:ui' show Rect;
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
@@ -51,16 +53,13 @@ class PaddleOcrChannel {
           PaddlePage(
             page: pageIndex,
             lines: [
-              for (final line in linesRaw)
-                (() {
-                  final map = Map<String, dynamic>.from(line as Map);
-                  return PaddleTextBlock(
-                    text: map['text'] as String? ?? '',
-                    confidence: (map['confidence'] as num?)?.toDouble() ?? 0.0,
-                    left: (map['left'] as num?)?.toDouble() ?? 0.0,
-                    width: (map['width'] as num?)?.toDouble() ?? 1.0,
-                  );
-                })(),
+              for (final map in _inReadingOrder(linesRaw))
+                PaddleTextBlock(
+                  text: map['text'] as String? ?? '',
+                  confidence: (map['confidence'] as num?)?.toDouble() ?? 0.0,
+                  left: (map['left'] as num?)?.toDouble() ?? 0.0,
+                  width: (map['width'] as num?)?.toDouble() ?? 1.0,
+                ),
             ],
           ),
         );
@@ -68,6 +67,52 @@ class PaddleOcrChannel {
       return null;
     });
   }
+
+  /// The plugins order the pieces of a page by their top edge alone. Pieces
+  /// that were printed side by side, such as a name and what it says after a
+  /// wide gap, then depend on a pixel. This reads such a row left to right.
+  static List<Map<String, dynamic>> _inReadingOrder(List<dynamic> lines) {
+    final pieces = [
+      for (final line in lines) Map<String, dynamic>.from(line as Map),
+    ];
+    final rows = <List<(Map<String, dynamic>, Rect)>>[];
+    for (final piece in pieces) {
+      final [left, top, width, height] = [
+        for (final key in const ['left', 'top', 'width', 'height'])
+          (piece[key] as num?)?.toDouble(),
+      ];
+      if (left == null || top == null || width == null || height == null) {
+        return pieces;
+      }
+      final rect = Rect.fromLTWH(left, top, width, height);
+      final row = rows
+          .where(
+            (row) =>
+                _onOneLine(row.first.$2, rect) &&
+                row.every((other) => _sideBySide(other.$2, rect)),
+          )
+          .firstOrNull;
+      row == null ? rows.add([(piece, rect)]) : row.add((piece, rect));
+    }
+    return [
+      for (final row in rows)
+        for (final (piece, _)
+            in row..sort((a, b) => a.$2.left.compareTo(b.$2.left)))
+          piece,
+    ];
+  }
+
+  /// A drop capital spans several lines and belongs to none of them.
+  static bool _onOneLine(Rect a, Rect b) {
+    final (small, large) = a.height < b.height
+        ? (a.height, b.height)
+        : (b.height, a.height);
+    return large < small * 1.5 && (a.center.dy - b.center.dy).abs() < small / 2;
+  }
+
+  /// The boxes are a little wider than the print, so they may touch.
+  static bool _sideBySide(Rect a, Rect b) =>
+      a.intersect(b).width < a.width / 2 && a.intersect(b).width < b.width / 2;
 
   static String _nextRequestId() =>
       'paddle-${DateTime.now().microsecondsSinceEpoch}-${_requestSerial++}';
@@ -107,8 +152,7 @@ class PaddleOcrChannel {
         'page': page,
       });
       final linesRaw = result?['lines'] as List? ?? [];
-      return linesRaw.map((l) {
-        final lm = Map<String, dynamic>.from(l as Map);
+      return _inReadingOrder(linesRaw).map((lm) {
         return OcrPageLine(
           text: lm['text'] as String? ?? '',
           left: (lm['left'] as num?)?.toDouble() ?? 0.0,
