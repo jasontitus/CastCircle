@@ -413,6 +413,37 @@ Sir, good-day.
       });
     }
 
+    test('the speech starts on the next line, or behind a dash', () {
+      expect(
+        spoken('''
+ACT I
+
+LIZA. I sold flowers.
+
+HIGGINS [slinging the core of the apple decisively into the grate]
+Tosh, Eliza.
+
+MORELL (breezily, finishing with the letters and coming close to him).
+If you'd like to stay, stay.
+
+LIZA. No.
+
+HIGGINS [quietly]—but I owe so much to you.
+
+MORELL. Ah.
+'''),
+        [
+          'LIZA: I sold flowers.',
+          'HIGGINS: [slinging the core of the apple decisively into the grate] '
+              'Tosh, Eliza.',
+          "MORELL: If you'd like to stay, stay.",
+          'LIZA: No.',
+          'HIGGINS: [quietly] —but I owe so much to you.',
+          'MORELL: Ah.',
+        ],
+      );
+    });
+
     test('the direction is kept apart from the speech', () {
       final line = ScriptParser()
           .parse('ANNA. Well?\nMORELL (amused). Ah.\nANNA. Hm.')
@@ -519,6 +550,37 @@ Sir, good-day.
         ('MRS. ALVING', 'Yes, do.', 'looks up'),
       );
     });
+  });
+
+  test('title case: a direction with its own period, or a whole line', () {
+    final lines = ScriptParser().parse('''
+ACT I
+
+Oswald. Oh.
+
+Mrs. Alving (with an uneasy expression.) Oswald, dear.
+
+Oswald. Mother?
+
+Mrs. Alving (walking up and down, and trying to control her agitation).
+Nor I. But, what are we to do?
+
+Oswald. Regina (my sister) said so.
+''').lines.skip(1);
+    expect(
+      [for (final l in lines) (l.character, l.stageDirection, l.text)],
+      [
+        ('OSWALD', '', 'Oh.'),
+        ('MRS. ALVING', 'with an uneasy expression.', 'Oswald, dear.'),
+        ('OSWALD', '', 'Mother?'),
+        (
+          'MRS. ALVING',
+          'walking up and down, and trying to control her agitation',
+          'Nor I. But, what are we to do?',
+        ),
+        ('OSWALD', '', 'Regina (my sister) said so.'),
+      ],
+    );
   });
 
   group('small roles are not merged into others', () {

@@ -667,6 +667,18 @@ class ScriptParser {
   static const _cueDirection = r'(?:\([^)]*\)|\[(?!\d+\])[^\]]*\])';
   static const _afterCueDirection = r'[.:]?\s+(?![-–—])';
 
+  /// In front of a line's text, once the name is known to be a character. The
+  /// speech can stand on the next line, "HIGGINS [rising]", or go on after a
+  /// dash, "LIZA [quietly]—but I owe you".
+  static const _afterKnownCueDirection =
+      '(?:$_afterCueDirection|[.:]\$|(?<=\\])(?:\$|(?=[-–—])))';
+
+  /// In title case a sentence can start like a cue, "Regina (my daughter)
+  /// said", so there a period is needed: "Mrs. Alving (rising)." or, inside,
+  /// "Mrs. Alving (with a smile.)".
+  static const _afterTitleCaseDirection =
+      r'(?:[.:](?:\s+|$)|(?<=[.:!?]\))(?:\s+|$))';
+
   /// "Oswald", "Mrs. Alving", "Lady Bracknell", "First Gentleman", "Jean-Paul",
   /// "O'Brien", "Soldier 1": up to three words, and a title.
   static const _titleCaseWord =
@@ -1859,10 +1871,9 @@ class ScriptParser {
               caseSensitive: caseSensitive,
             ),
             direction: RegExp(
-              // In title case a sentence can start like this too, "Regina (my
-              // daughter) said", so there the period is needed.
               '^$escaped\\.?\\s*($_cueDirection)'
-              '${caseSensitive ? _afterCueDirection : r'[.:]\s+'}(.*)',
+              '${caseSensitive ? _afterKnownCueDirection : _afterTitleCaseDirection}'
+              '(.*)',
               caseSensitive: caseSensitive,
             ),
             ownLine: _format == ScriptFormat.nameOnOwnLine
@@ -1904,10 +1915,11 @@ class ScriptParser {
       // "NAME. (direction) dialogue".
       final direction = p.direction.firstMatch(line);
       if (direction != null) {
+        final speech = direction.group(2)!;
         return (
           character: p.char,
-          dialogue: '${direction.group(1)} ${direction.group(2)}',
-          direction: '',
+          dialogue: speech.isEmpty ? '' : '${direction.group(1)} $speech',
+          direction: speech.isEmpty ? direction.group(1)! : '',
         );
       }
 
