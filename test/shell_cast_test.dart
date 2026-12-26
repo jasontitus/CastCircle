@@ -304,6 +304,34 @@ void main() {
       await app.close();
     });
 
+    for (final joinedMeanwhile in [false, true]) {
+      testWidgets('an invitation says what the join code still does '
+          '(joined meanwhile: $joinedMeanwhile)', (tester) async {
+        await backend.signIn(tester);
+        answerRemoval();
+        backend.rpc['remove_cast_member'] = (body) {
+          roster.removeWhere((row) => row['id'] == body['p_member_id']);
+          if (joinedMeanwhile) serverCode = 'NEW567';
+          return {'removed': true, 'join_code': serverCode};
+        };
+        final app = await open(tester, cast: [_member('m1', 'BARNARDO')]);
+        await store(app);
+        await app.tap(find.byTooltip('Remove Alex from role').first);
+        await app.settle();
+        expect(members(app), isEmpty);
+        expect(shownCode(app), serverCode);
+        expect(
+          find.textContaining(
+            joinedMeanwhile ? 'is now NEW567' : 'can still join',
+          ),
+          findsOneWidget,
+        );
+        expect(find.text('Undo'), findsOneWidget);
+        await app.close();
+        await backend.signOut(tester);
+      });
+    }
+
     Future<ShellApp> withdraw(WidgetTester tester) async {
       final app = await open(tester, organizerId: 'local', id: 'p1');
       await app.container

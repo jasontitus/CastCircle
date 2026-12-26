@@ -257,7 +257,7 @@ class Server {
     if (production?.organizer_id !== user.id) fail('Only the production organizer may remove cast members');
     const member = this.cast_members.find(m => m.id === p_member_id && m.production_id === p_production_id);
     this.cast_members = this.cast_members.filter(m => m !== member);
-    if (member && !this.cast_members.some(m => m.production_id === p_production_id && m.user_id === member.user_id)) {
+    if (member?.user_id && !this.cast_members.some(m => m.production_id === p_production_id && m.user_id === member.user_id)) {
       production.join_code = 'NEW567';
       this.writes.push('remove_cast_member');
     }
@@ -898,6 +898,25 @@ testBoth('removing somebody who has joined changes the join code', async server 
   await page.waitForFunction(c => document.getElementById('cast-join-code').textContent === c, code);
   assert.equal(await page.textContent('#topbar-join-code'), code);
   assert.match(await page.textContent('#cast-share-link'), new RegExp(code));
+});
+
+testBoth('removing an invitation says that the join code still works', async server => {
+  const page = await visit(server);
+  server.addMember({ id: null }, 'HAMLET', 'Ann');
+  server.addMember({ id: null }, 'OPHELIA', 'Bob');
+  await openPlay(page);
+  await page.click('[data-nav=cast]');
+  await page.waitForSelector('.cast-member-item');
+  await page.click('[data-remove-member]');
+  await waitForToast(page, 'can still join');
+  assert.equal(server.production(PLAY).join_code, 'ABC234');
+  await page.waitForFunction(() => document.querySelectorAll('.cast-member-item').length === 1);
+  if (!server.migrated) return;
+  // Bob joined after the list was loaded.
+  server.cast_members[0].user_id = ACTOR.id;
+  await page.click('[data-remove-member]');
+  await waitForToast(page, 'is now NEW567');
+  assert.equal(await page.textContent('#topbar-join-code'), 'NEW567');
 });
 
 test('the new join code is shown also when the answer to a removal got lost', async () => {

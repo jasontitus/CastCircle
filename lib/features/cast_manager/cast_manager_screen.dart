@@ -1521,14 +1521,23 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
         );
       }
 
-      if (!await _unassignRole(member) || !mounted) return;
+      // The server changes the join code if they have joined in the meantime.
+      final oldCode = production?.joinCode;
+      if (!await _unassignRole(member, changeCode: shared) || !mounted) return;
+      final code = ref.read(currentProductionProvider)?.joinCode;
+      final who = _nameOf(member);
+      final withdrawn = member.characterName.isEmpty
+          ? '$who is no longer invited.'
+          : '$who is no longer invited to play ${member.characterName}.';
       messenger.showAutoToast(
         SnackBar(
           content: Text(
-            member.characterName.isEmpty
-                ? '${_nameOf(member)} is no longer invited.'
-                : '${_nameOf(member)} is no longer invited to play '
-                      '${member.characterName}.',
+            !shared || code == null
+                ? withdrawn
+                : code != oldCode
+                ? '$withdrawn The join code is now $code.'
+                : '$withdrawn If they have the join code, they can still join '
+                      'until you change it.',
           ),
           duration: const Duration(seconds: 6),
           action: SnackBarAction(label: 'Undo', onPressed: undo),

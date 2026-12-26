@@ -4784,14 +4784,17 @@ async function renderCastPanel() {
       // With their last part somebody who joined loses access. The code
       // changes with it, or they could come straight back.
       const leaves = !!member.user_id && !members.some(m => m !== member && m.user_id === member.user_id);
+      const invited = !member.user_id;
       if (!confirm(leaves
         ? 'Remove this cast member? They lose access, and the join code changes. Anyone who has not joined yet needs the new code.'
         : 'Remove this cast member?')) return;
       try {
-        toast(leaves ? await removeAndChangeCode(productionId, member.id) : await removeMember(member.id));
+        toast(leaves || invited
+          ? await removeAndChangeCode(productionId, member.id, invited)
+          : await removeMember(member.id));
       } catch (err) {
         toast(explain(err, "Couldn't remove that person."));
-        if (leaves) await refreshJoinCode(productionId); // the answer may only have got lost
+        if (leaves || invited) await refreshJoinCode(productionId); // the answer may only have got lost
       }
       renderCastPanel();
     });
@@ -4806,13 +4809,18 @@ async function removeMember(memberId) {
   return 'Removed';
 }
 
-async function removeAndChangeCode(productionId, memberId) {
+/// Removes somebody's last row, or an invitation. The server changes the code
+/// when they had joined, which for an invitation may be news to this page.
+async function removeAndChangeCode(productionId, memberId, invited) {
+  const oldCode = currentJoinCode;
+  const stillIn = 'Removed. If they have the join code, they can still join with it.';
   const result = await sb.rpc('remove_cast_member', { p_production_id: productionId, p_member_id: memberId });
   if (result.error?.code === 'PGRST202') {
     await removeMember(memberId);
-    return 'Removed, but the join code is still the same. They can join again with it.';
+    return invited ? stillIn : 'Removed, but the join code is still the same. They can join again with it.';
   }
   const { join_code: code } = unwrap(result);
+  if (invited && code === oldCode) return stillIn;
   showJoinCode(productionId, code);
   return `Removed. The join code is now ${code}.`;
 }
