@@ -701,6 +701,7 @@ class ScriptParser {
   /// Detect character names from the raw text.
   /// Pattern varies by detected [_format].
   void _detectCharacters(String rawText) {
+    _rolesLikeHeadings = _findRolesLikeHeadings(rawText);
     switch (_format) {
       case ScriptFormat.standard:
         _detectCharactersStandard(rawText);
@@ -955,6 +956,45 @@ class ScriptParser {
     'RECITATIVE', 'BALLAD', 'TABLE', 'AUTHOR', 'PUBLISHER', 'FTLN',
   };
 
+  /// The names in this script that begin with one of
+  /// [_nonCharacterHeaderWords] and are roles all the same.
+  Set<String> _rolesLikeHeadings = const {};
+
+  /// STAGE MANAGER in "Our Town" is a role when there are two cues: a credit,
+  /// "STAGE MANAGER: Joe Cole", stands there once. PROLOGUE can be a role with
+  /// a single speech, so there the speech has to follow, on the same line or
+  /// right below. What follows the heading is a blank line, "Spoken by MR.
+  /// BETTERTON" or somebody else's cue.
+  static Set<String> _findRolesLikeHeadings(String rawText) {
+    final count = <String, int>{};
+    for (final m in _nameRe(
+      r'^(STAGE MANAGER|STAGE HAND|AUTHOR|PUBLISHER)(?: \d+)?'
+      '(?:\\s*$_cueDirection)?(?:[.:]\\s|[ \t]*\$)',
+    ).allMatches(rawText)) {
+      count[m.group(1)!] = (count[m.group(1)!] ?? 0) + 1;
+    }
+    final spoken = _nameRe(
+      '^(PROLOGUE|EPILOGUE)(?:[.:]|\\s*$_cueDirection[.:]?)(?: |[ \t]*\\n)'
+      r'(?!(?:Spoken|Written|SPOKEN|WRITTEN|By|by|Enter)\b|[(\[].*[)\]]$)'
+      '(?!$_nameStart[$_nameChars,&]+$_cueDirection?(?:[.:]\\s|\$))'
+      r'(?=.*\p{Ll})',
+    );
+    return {
+      for (final MapEntry(:key, :value) in count.entries)
+        if (value > 1) key,
+      for (final m in spoken.allMatches(rawText)) m.group(1)!,
+    };
+  }
+
+  bool _isRoleLikeHeading(String name) => _rolesLikeHeadings.any(
+    (role) =>
+        name == role ||
+        (name.startsWith(role) &&
+            RegExp(
+              r'^(?: \d+$| AND | & |, |/)',
+            ).hasMatch(name.substring(role.length))),
+  );
+
   /// True when [line] (ignoring punctuation/whitespace/numbers) is all
   /// uppercase — a shouted dialogue line ("NO!", "IT IS TIME.").
   static bool _isAllCapsLine(String line) {
@@ -1043,10 +1083,13 @@ class ScriptParser {
     }
     // Reject front-matter / running headers that the colon-cue and name-cue
     // detectors would otherwise mistake for characters ("COPYRIGHT NOTICE:",
-    // "STAGE DIRECTIONS:", "CAST:", "SCENES", ...). The first word is enough:
-    // every such header starts with a clearly-non-character word.
+    // "STAGE DIRECTIONS:", "CAST:", "SCENES", ...). The first word is enough,
+    // but for a few names that are roles in some plays.
     final firstWord = name.split(RegExp(r'\s+')).first;
-    if (_nonCharacterHeaderWords.contains(firstWord)) return;
+    if (_nonCharacterHeaderWords.contains(firstWord) &&
+        !_isRoleLikeHeading(name)) {
+      return;
+    }
     // "TRANSCRIBER’S NOTE:", "DIRECTOR'S NOTES:"
     if (RegExp(r"['’]S? NOTES?$").hasMatch(name)) return;
 
