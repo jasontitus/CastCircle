@@ -68,6 +68,7 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
       identityHashCode(script),
       _currentPreset,
       _genderOverrides.toString(),
+      _locales.toString(),
     );
     if (_assignmentCache != null && _assignmentKey == key) {
       return _assignmentCache!;
@@ -79,6 +80,7 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
       femaleVoices: _currentPreset.femaleVoices,
       maleVoices: _currentPreset.maleVoices,
       genderOverrides: _genderOverrides,
+      locales: _locales,
     );
   }
 
@@ -86,6 +88,7 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
   VoicePreset _currentPreset = VoicePresets.modernAmerican;
   Map<String, CharacterVoiceConfig> _voiceOverrides = {};
   Map<String, CharacterGender> _genderOverrides = {};
+  Map<String, String> _locales = {};
   bool _castSyncing = false;
   bool _castSyncFailed = false;
   int _castSyncGeneration = 0;
@@ -191,11 +194,13 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
       final preset = await _voiceConfig.getPreset(productionId);
       final overrides = await _voiceConfig.getOverrides(productionId);
       final genders = await _voiceConfig.getGenders(productionId);
+      final locales = await _voiceConfig.getLocales(productionId);
       if (!mounted) return;
       setState(() {
         _currentPreset = preset;
         _voiceOverrides = overrides;
         _genderOverrides = genders;
+        _locales = locales;
         _voiceConfigCorrupt = false;
       });
     } on VoiceOverridesCorruptException {

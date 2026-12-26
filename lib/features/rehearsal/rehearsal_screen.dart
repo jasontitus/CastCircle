@@ -483,15 +483,7 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
     final myCharacter = ref.read(rehearsalCharacterProvider);
     final script = ref.read(currentScriptProvider);
 
-    // Use per-character locale if set, otherwise production default
-    var locale = production?.locale ?? 'en-US';
-    if (production != null && myCharacter != null) {
-      final charLocale = await VoiceConfigService.instance.getLocale(
-        production.id,
-        myCharacter,
-      );
-      if (charLocale != null) locale = charLocale;
-    }
+    final locale = production?.locale ?? 'en-US';
 
     // Set system TTS locale and assign voices
     await _tts.setLocale(locale);
@@ -981,6 +973,7 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
     if (production != null) {
       // Batch-load overrides and genders in one go
       final genderOverrides = await voiceConfig.getGenders(production.id);
+      final locales = await voiceConfig.getLocales(production.id);
       Map<String, CharacterVoiceConfig> overrides;
       try {
         overrides = await voiceConfig.getOverrides(production.id);
@@ -1009,6 +1002,7 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
         femaleVoices: preset.femaleVoices,
         maleVoices: preset.maleVoices,
         genderOverrides: genderOverrides,
+        locales: locales,
       );
 
       for (var i = 0; i < script.characters.length; i++) {
@@ -1032,7 +1026,7 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
           i,
           voiceId: voiceId,
           speed: speed,
-          locale: locale,
+          locale: locales[char.name] ?? locale,
           isMale: gender == CharacterGender.male,
         );
       }

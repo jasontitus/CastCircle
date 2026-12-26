@@ -88,10 +88,12 @@ class VoiceConfigService {
     final prefs = await _preferences;
     final presetId = prefs.getString('voice_preset_$productionId');
     if (presetId != null) return VoicePresets.byId(presetId);
-    return locale == 'en-GB'
-        ? VoicePresets.victorianEnglish
-        : VoicePresets.modernAmerican;
+    return _defaultPreset(locale);
   }
+
+  static VoicePreset _defaultPreset(String locale) => locale == 'en-GB'
+      ? VoicePresets.victorianEnglish
+      : VoicePresets.modernAmerican;
 
   /// Set the voice preset for a production.
   Future<void> setPreset(String productionId, String presetId) async {
@@ -285,12 +287,16 @@ class VoiceConfigService {
   /// Uses graph coloring: builds an adjacency set (characters who speak
   /// within [window] lines of each other), then assigns voices greedily
   /// to minimize collisions.
+  ///
+  /// A character with a dialect in [locales] gets the voices of the pool that
+  /// speak it, or those of the default preset for that dialect.
   static Map<String, String> assignVoicesFromScript({
     required List<ScriptLine> lines,
     required List<ScriptCharacter> characters,
     required List<String> femaleVoices,
     required List<String> maleVoices,
     Map<String, CharacterGender> genderOverrides = const {},
+    Map<String, String> locales = const {},
     int window = 3,
   }) {
     if (characters.isEmpty) return {};
@@ -339,11 +345,23 @@ class VoiceConfigService {
 
     for (final char in ordered) {
       final gender = genderOverrides[char.name] ?? char.gender;
-      final pool = gender == CharacterGender.male
+      final isMale = gender == CharacterGender.male;
+      var pool = isMale
           ? maleVoices
           : femaleVoices.isNotEmpty
           ? femaleVoices
           : maleVoices;
+      final locale = locales[char.name];
+      if (locale != null) {
+        final accent = locale == 'en-GB' ? 'b' : 'a';
+        final voices = pool.where((v) => v.startsWith(accent)).toList();
+        final preset = _defaultPreset(locale);
+        pool = voices.isNotEmpty
+            ? voices
+            : isMale
+            ? preset.maleVoices
+            : preset.femaleVoices;
+      }
 
       if (pool.isEmpty) continue;
 
@@ -449,12 +467,6 @@ class VoiceConfigService {
       );
       return {};
     }
-  }
-
-  /// Get the locale for a specific character, or null (use production default).
-  Future<String?> getLocale(String productionId, String characterName) async {
-    final locales = await getLocales(productionId);
-    return locales[characterName];
   }
 
   /// Set a locale override for a specific character.

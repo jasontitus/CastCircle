@@ -38,6 +38,7 @@ class _VoiceConfigScreenState extends ConsumerState<VoiceConfigScreen> {
   VoicePreset _currentPreset = VoicePresets.modernAmerican;
   Map<String, CharacterVoiceConfig> _overrides = {};
   Map<String, CharacterGender> _genderOverrides = {};
+  Map<String, String> _locales = {};
   bool _loading = true;
   bool _syncingVoiceSettings = false;
   String? _voiceSettingsError;
@@ -60,6 +61,7 @@ class _VoiceConfigScreenState extends ConsumerState<VoiceConfigScreen> {
     try {
       final preset = await _voiceConfig.getPreset(production.id);
       final genders = await _voiceConfig.getGenders(production.id);
+      final locales = await _voiceConfig.getLocales(production.id);
       var pending = await _voiceConfig.getPendingVoiceCloudSync(production.id);
       if (pending != null && !_goesToCast) {
         // Left by builds that tried to send this to the cast.
@@ -88,6 +90,7 @@ class _VoiceConfigScreenState extends ConsumerState<VoiceConfigScreen> {
         _currentPreset = preset;
         _overrides = overrides;
         _genderOverrides = genders;
+        _locales = locales;
         _overrideLoadError = overrideLoadError;
         _loadError = null;
         _loading = false;
@@ -261,6 +264,7 @@ class _VoiceConfigScreenState extends ConsumerState<VoiceConfigScreen> {
       identityHashCode(script.lines),
       _currentPreset.id,
       _genderOverrides.toString(),
+      _locales.toString(),
     );
     if (_assignmentCache != null && _assignmentKey == key) {
       return _assignmentCache!;
@@ -272,6 +276,7 @@ class _VoiceConfigScreenState extends ConsumerState<VoiceConfigScreen> {
       femaleVoices: _currentPreset.femaleVoices,
       maleVoices: _currentPreset.maleVoices,
       genderOverrides: _genderOverrides,
+      locales: _locales,
     );
   }
 
