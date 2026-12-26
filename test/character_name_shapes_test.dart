@@ -552,6 +552,94 @@ MORELL. Ah.
     });
   });
 
+  group('a name alone on a line where names share a line with the speech', () {
+    test('is a cue when the text above it is finished', () {
+      expect(
+        spoken('''
+ACT I
+
+FREDDY. What's the matter?
+LIZA.
+
+Never mind. I spoke to
+FREDDY.
+He said no.
+
+FREDDY.
+OH WHAT A BEAUTIFUL MORNING
+OH WHAT A BEAUTIFUL DAY
+LIZA. That was nice.
+FREDDY. Thanks.
+LIZA. Good night.
+FREDDY. Stay.
+LIZA. No.
+FREDDY. Please.
+LIZA. No.
+'''),
+        [
+          "FREDDY: What's the matter?",
+          'LIZA: Never mind. I spoke to FREDDY. He said no.',
+          'FREDDY: OH WHAT A BEAUTIFUL MORNING OH WHAT A BEAUTIFUL DAY',
+          'LIZA: That was nice.',
+          'FREDDY: Thanks.',
+          'LIZA: Good night.',
+          'FREDDY: Stay.',
+          'LIZA: No.',
+          'FREDDY: Please.',
+          'LIZA: No.',
+        ],
+      );
+    });
+
+    test('is not one in a list of people', () {
+      expect(
+        spoken(
+          'THE POPE.\nANNA.\nBEN.\nCARL, a servant.\n\nANNA. Hello.\n'
+          'BEN. Hello.\nANNA. Come in.\nBEN. No.\nANNA. Why?',
+        ),
+        hasLength(5),
+      );
+    });
+  });
+
+  test('a title at the end of a line belongs to the name below it', () {
+    expect(
+      spoken('''
+ANNA. I went to see MRS.
+BENNET. She was out.
+MRS. BENNET. I was in!
+ANNA. Dear me.
+MRS. BENNET. So.
+ANNA. So.
+'''),
+      [
+        'ANNA: I went to see MRS. BENNET. She was out.',
+        'MRS. BENNET: I was in!',
+        'ANNA: Dear me.',
+        'MRS. BENNET: So.',
+        'ANNA: So.',
+      ],
+    );
+    expect(
+      spoken('''
+Regina. Good day, Mr.
+Manders. Do sit down.
+
+Manders. Thank you.
+
+Regina. Is it wet?
+
+Manders. Yes.
+'''),
+      [
+        'REGINA: Good day, Mr. Manders. Do sit down.',
+        'MANDERS: Thank you.',
+        'REGINA: Is it wet?',
+        'MANDERS: Yes.',
+      ],
+    );
+  });
+
   test('title case: a direction with its own period, or a whole line', () {
     final lines = ScriptParser().parse('''
 ACT I

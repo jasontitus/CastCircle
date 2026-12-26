@@ -160,7 +160,7 @@ class ScriptParser {
     rawText = _stripMarkdown(rawText);
 
     // Pre-process: dehyphenate OCR line breaks ("dan-\ngerous" → "dangerous")
-    rawText = _dehyphenate(rawText);
+    rawText = _joinTitles(_dehyphenate(rawText));
 
     // Auto-detect the script format
     _format = _detectFormat(rawText);
@@ -1292,6 +1292,16 @@ class ScriptParser {
         .replaceAll(_stagePartnersLicenseRe, '');
   }
 
+  /// Put a title back in front of its name: "I met Mrs." / "Alving. She left"
+  /// would read as a cue of somebody called ALVING.
+  static String _joinTitles(String text) => text.replaceAllMapped(
+    RegExp(
+      r'\b(Mrs?|MRS?|Ms|MS|Dr|DR)\.[ \t]*\n(?=\p{Lu})',
+      unicode: true,
+    ),
+    (m) => '${m.group(1)}. ',
+  );
+
   /// Dehyphenate OCR line breaks: "dan-\ngerous" → "dangerous".
   /// PDF OCR often splits words at line breaks with hyphens.
   static String _dehyphenate(String text) {
@@ -2221,6 +2231,64 @@ class ScriptParser {
     return '$total';
   }
 
+  static final _bareNameRe = _nameRe('^($_nameStart[$_nameChars]+)\\.\$');
+  static final _sentenceEndRe = RegExp(
+    r'''(?:^|[.!?:)\]"”’…—-]|\s\d{1,4})$''',
+  );
+
+  /// Put a name that stands alone on its line in front of its speech, in a
+  /// script that has them on the same line elsewhere. Scans break after the
+  /// name now and then, and verse can start below it:
+  /// "LIZA." / "Never mind.".
+  ///
+  /// A sentence can end with a name on a line of its own, so the text above
+  /// has to be finished. A name between other names belongs to a list.
+  List<String> _joinNamesAlone(List<String> lines) {
+    if (_format == ScriptFormat.nameOnOwnLine) return lines;
+    bool isName(String line) =>
+        line.endsWith('.') &&
+        line.length < 60 &&
+        _detectCharacterCue('$line x')?.dialogue == 'x';
+
+    final result = <String>[];
+    var above = '';
+    for (var i = 0; i < lines.length; i++) {
+      final line = lines[i].trim();
+      if (line.isEmpty) {
+        result.add(line);
+        continue;
+      }
+      if (isName(line) &&
+          !_bareNameRe.hasMatch(above) &&
+          (i == 0 ||
+              lines[i - 1].trim().isEmpty ||
+              _sentenceEndRe.hasMatch(above) ||
+              _isNoise(above, allowNumberedFurniture: true))) {
+        var next = i + 1;
+        while (next < lines.length &&
+            _isNoise(lines[next], allowNumberedFurniture: false)) {
+          next++;
+        }
+        final speech = next < lines.length ? lines[next].trim() : '';
+        if (speech.isNotEmpty &&
+            !_bareNameRe.hasMatch(speech) &&
+            !isName(speech) &&
+            _detectCharacterCue(speech) == null &&
+            !_actHeaderRe.hasMatch(speech) &&
+            !_sceneHeaderRe.hasMatch(speech) &&
+            !_isEnterExitLine(speech)) {
+          result.add('$line $speech');
+          above = speech;
+          i = next;
+          continue;
+        }
+      }
+      result.add(line);
+      above = line;
+    }
+    return result;
+  }
+
   /// Put a direction that wraps back on one line, wherever it opens:
   /// "Sir! [BORTSOV retires to a corner of the" / "room] Is that you?", or
   /// "Mrs. Alving (gets up with a" / "cry). Oh". The rules below look at one
@@ -2303,7 +2371,7 @@ class ScriptParser {
 
   List<ScriptLine> _parseLines(String rawText) {
     final textLines = _joinWrappedDirections(
-      _dropRepeatedHeaders(rawText.split('\n')),
+      _joinNamesAlone(_dropRepeatedHeaders(rawText.split('\n'))),
     );
     final result = <ScriptLine>[];
 
