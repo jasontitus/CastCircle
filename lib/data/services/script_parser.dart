@@ -661,6 +661,12 @@ class ScriptParser {
   /// The start of a name in capitals: "ANNA", "1ST WITCH".
   static const _nameStart = r'(?:\d+(?:ST|ND|RD|TH) )?\p{Lu}';
 
+  /// A direction between the name and the speech, with the text it belongs to:
+  /// "MORELL (amused). Ah", "HIGGINS [turning] Yes". A dash after it makes it
+  /// the entry of a cast list: "ANNA (30s) - a nurse". "[185]" is a footnote.
+  static const _cueDirection = r'(?:\([^)]*\)|\[(?!\d+\])[^\]]*\])';
+  static const _afterCueDirection = r'[.:]?\s+(?![-–—])';
+
   static RegExp _nameRe(String pattern) =>
       RegExp(pattern, multiLine: true, unicode: true);
 
@@ -692,6 +698,8 @@ class ScriptParser {
       _addCharacterCandidate(match.group(1)!);
     }
 
+    _detectCuesWithDirection(rawText);
+
     // "NAME: dialogue" and "NAME (aside): dialogue" formats. Licensed
     // Stage Partners PDFs use this convention throughout.
     final colonInlinePattern = _nameRe(
@@ -707,6 +715,16 @@ class ScriptParser {
     );
     for (final match in colonPattern.allMatches(rawText)) {
       _addCharacterCandidate(match.group(1)!.trim());
+    }
+  }
+
+  /// "NAME (amused). dialogue", "NAME [turning] dialogue"
+  void _detectCuesWithDirection(String rawText) {
+    final pattern = _nameRe(
+      '^($_nameStart[$_nameChars,]+?)\\s*$_cueDirection$_afterCueDirection\\S',
+    );
+    for (final match in pattern.allMatches(rawText)) {
+      _addCharacterCandidate(match.group(1)!);
     }
   }
 
@@ -793,6 +811,8 @@ class ScriptParser {
     for (final match in sameLine.allMatches(rawText)) {
       _addCharacterCandidate(match.group(1)!);
     }
+
+    _detectCuesWithDirection(rawText);
 
     // "MACBETH, LENNOX" without a period looks like the list of people above
     // a scene, so it is a cue only when each of them has lines of their own.
@@ -1677,6 +1697,7 @@ class ScriptParser {
       RegExp dot,
       RegExp colonEmpty,
       RegExp colonInline,
+      RegExp direction,
       RegExp? ownLine,
       RegExp? flexible,
     })
@@ -1691,6 +1712,7 @@ class ScriptParser {
       RegExp dot,
       RegExp colonEmpty,
       RegExp colonInline,
+      RegExp direction,
       RegExp? ownLine,
       RegExp? flexible,
     })
@@ -1716,6 +1738,13 @@ class ScriptParser {
             ),
             colonInline: RegExp(
               '^$escaped(?:\\s*\\([^)]*\\))?\\s*:\\s+(.*)',
+              caseSensitive: caseSensitive,
+            ),
+            direction: RegExp(
+              // In title case a sentence can start like this too, "Regina (my
+              // daughter) said", so there the period is needed.
+              '^$escaped\\.?\\s*($_cueDirection)'
+              '${caseSensitive ? _afterCueDirection : r'[.:]\s+'}(.*)',
               caseSensitive: caseSensitive,
             ),
             ownLine: _format == ScriptFormat.nameOnOwnLine
@@ -1763,6 +1792,17 @@ class ScriptParser {
         return (
           character: p.char,
           dialogue: colonInline.group(1)!,
+          direction: '',
+        );
+      }
+
+      // "NAME (direction). dialogue": the direction leads the speech, as in
+      // "NAME. (direction) dialogue".
+      final direction = p.direction.firstMatch(line);
+      if (direction != null) {
+        return (
+          character: p.char,
+          dialogue: '${direction.group(1)} ${direction.group(2)}',
           direction: '',
         );
       }

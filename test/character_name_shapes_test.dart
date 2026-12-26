@@ -368,4 +368,53 @@ Sir, good-day.
       );
     });
   });
+
+  group('a direction between the name and the speech', () {
+    for (final (name, cue, text) in [
+      ('NAME (direction). text', 'MORELL (amused).', 'Ah; but you see.'),
+      ('NAME (direction): text', 'MORELL (amused):', 'Ah; but you see.'),
+      ('NAME (direction) text', 'MORELL (amused)', 'Ah; but you see.'),
+      ('NAME [direction] text', 'MORELL [amused]', 'Ah; but you see.'),
+      ('NAME [direction]. text', 'MORELL [amused].', 'Ah; but you see.'),
+    ]) {
+      test(name, () {
+        final lines = spoken(
+          'ACT I\n\nCANDIDA. Well?\n\n$cue $text\n\nCANDIDA. Hm.\n\n'
+          'PROSERPINE. Oh, is that all?\n\n$cue $text\n\nCANDIDA. Hm.',
+        );
+        expect(lines, hasLength(6));
+        for (final i in [1, 4]) {
+          expect(lines[i], startsWith('MORELL: '));
+          expect(lines[i], endsWith(text));
+        }
+      });
+    }
+
+    test('the direction is kept apart from the speech', () {
+      final line = ScriptParser()
+          .parse('ANNA. Well?\nMORELL (amused). Ah.\nANNA. Hm.')
+          .lines[1];
+      expect((line.text, line.stageDirection), ('Ah.', 'amused'));
+    });
+
+    test('a footnote mark is no direction', () {
+      expect(
+        spoken(
+          'ANNA. I gave him all my\nFLESH AND BLOOD [185] for that.\n'
+          'BEN. No.',
+        ),
+        ['ANNA: I gave him all my FLESH AND BLOOD [185] for that.', 'BEN: No.'],
+      );
+    });
+
+    test('a cast list with ages is not spoken', () {
+      expect(
+        spoken(
+          'ANNA (30s) - a nurse\nBEN (40s), her brother\n\nACT I\n\n'
+          'ANNA. Hello.\nBEN. Hello.\nANNA. Come in.\nBEN. No.\nANNA. Why?',
+        ),
+        hasLength(5),
+      );
+    });
+  });
 }
