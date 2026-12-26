@@ -5254,8 +5254,14 @@ function mergeSelected() {
   if (selectedIndices.size !== 1) return;
   const idx = [...selectedIndices][0];
   if (idx >= scriptLines.length - 1 || !mayEdit()) return;
+  const line = scriptLines[idx], next = scriptLines[idx + 1];
+  if (!isShown(next)) return toast('The next line is hidden. Show all lines, then merge.');
+  if (next.lineType !== line.lineType) return toast('The next line is of another type, so they stay separate.');
+  if (next.character && next.character !== line.character) {
+    return toast('The next line has another character. To merge them, give both the same one.');
+  }
   pushUndo();
-  scriptLines[idx].text += ' ' + scriptLines[idx + 1].text;
+  line.text += ' ' + next.text;
   scriptLines.splice(idx + 1, 1);
   markDirty();
   render();

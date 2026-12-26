@@ -1772,6 +1772,35 @@ testBoth('when the cast cannot be renamed, the page says so and Save tries again
   assert.equal(server.cast_members[0].character_name, 'PRINCE');
 });
 
+test('a line is merged only with the next line of the same speaker in view', async () => {
+  const server = new Server();
+  server.line(PLAY, 1).character = 'HAMLET'; // lines 0 and 1
+  server.line(PLAY, 7).line_type = 'song'; // between two others of OPHELIA
+  server.line(PLAY, 8).character = 'OPHELIA';
+  const page = await visit(server);
+  await openPlay(page);
+  const lines = () => page.evaluate(() => scriptLines.length);
+
+  await select(page, 1);
+  await page.click('#btn-merge-down');
+  await waitForToast(page, 'The next line has another character');
+  await select(page, 7);
+  await page.click('#btn-merge-down');
+  await waitForToast(page, 'The next line is of another type');
+  await page.fill('#search-box', 'Line 0 ');
+  await select(page, 0);
+  await page.click('#btn-merge-down');
+  await waitForToast(page, 'The next line is hidden');
+  assert.equal(await lines(), 40);
+
+  await page.fill('#search-box', '');
+  if (!await page.evaluate(() => selectedIndices.has(0))) await select(page, 0);
+  await page.click('#btn-merge-down');
+  await waitForToast(page, 'Merged');
+  assert.equal(await lines(), 39);
+  assert.equal(await lineText(page, 0), 'Line 0 spoken in full Line 1 spoken in full');
+});
+
 test('merging characters and giving all lines away moves the part as well', async () => {
   const server = new Server();
   server.addMember(ACTOR, 'HAMLET', 'Ann Actor');
