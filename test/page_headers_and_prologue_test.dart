@@ -289,4 +289,36 @@ ANNA. Five.
       expect(script.lines.where((l) => l.character == 'ANNA'), hasLength(18));
     });
   });
+
+  test('the place of a scene without a number is no speech', () {
+    final lines = ScriptParser().parse('''
+ACT I
+
+MISS HARDCASTLE. Allons.
+
+SCENE--An Alehouse Room. Several shabby Fellows with punch and
+tobacco. TONY at the head of the table.
+
+TONY. Hurrah!
+MISS HARDCASTLE. Oh.
+TONY. There was a
+scene--an ugly one.
+MISS HARDCASTLE. Ah.
+''').lines.skip(1);
+    expect(
+      [for (final l in lines) (l.character, l.text)],
+      [
+        ('MISS HARDCASTLE', 'Allons.'),
+        (
+          '',
+          'SCENE--An Alehouse Room. Several shabby Fellows with punch and '
+              'tobacco. TONY at the head of the table.',
+        ),
+        ('TONY', 'Hurrah!'),
+        ('MISS HARDCASTLE', 'Oh.'),
+        ('TONY', 'There was a scene--an ugly one.'),
+        ('MISS HARDCASTLE', 'Ah.'),
+      ],
+    );
+  });
 }

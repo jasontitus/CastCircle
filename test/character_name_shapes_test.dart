@@ -740,6 +740,30 @@ Oswald. Regina (my sister) said so.
     );
   });
 
+  test('a name in italics', () {
+    expect(
+      spoken('''
+_Pros._ Hast thou, spirit, perform'd?
+
+_Ari._ To every article.
+_Never_ was I so quick.
+
+_Pros._ My brave spirit!
+
+_Ari._ Sir.
+
+_Pros._ Go.
+'''),
+      [
+        "PROS: Hast thou, spirit, perform'd?",
+        'ARI: To every article. _Never_ was I so quick.',
+        'PROS: My brave spirit!',
+        'ARI: Sir.',
+        'PROS: Go.',
+      ],
+    );
+  });
+
   test('tabs and spaces that do not break are spaces', () {
     expect(
       spoken(

@@ -1115,6 +1115,11 @@ class ScriptParser {
   static String _stripMarkdown(String text) {
     // Bold/bold-italic: ***text*** or **text**
     text = text.replaceAll(RegExp(r'\*{2,3}'), '');
+    // An italic name: "_Ari._ All hail, great master!"
+    text = text.replaceAllMapped(
+      _nameRe(r'^_(\p{Lu}[^_\n]{0,40}\.)_(?= )'),
+      (m) => m.group(1)!,
+    );
     // Markdown heading markers (only if followed by a letter — avoids
     // stripping Gutenberg *** markers which are already removed)
     text = text.replaceAll(RegExp(r'^#{1,6}\s+(?=[A-Z])', multiLine: true), '');
@@ -1937,6 +1942,11 @@ class ScriptParser {
     r'(?=\s*(?:$|[.:,;(\[–—-])))|Sc[oe]na\s+\w+)',
     caseSensitive: false,
   );
+
+  /// A scene without a number: "SCENE--An Alehouse Room", "SCENE changes".
+  static final _newPlaceRe = RegExp(
+    r'^SCENE(?:\.?\s*$|\s*[–—-]|[:.]\s|\s+(?:changes|CHANGES)\b|\s+_?(?:THE|the)\s)',
+  );
   static final _actEndRe = RegExp(
     r'^(?:(?:THE )?CURTAIN(?: FALLS| DROPS)?|(?:The )?Curtain(?: falls| drops)?'
     r'|ACT[- ]DROP|(?:END|End) (?:OF|of) (?:(?:THE|the) )?'
@@ -2463,6 +2473,23 @@ class ScriptParser {
         line += ' $next';
         i++;
       }
+      // "SCENE--An Alehouse Room. Several shabby fellows" / "with punch."
+      while (_newPlaceRe.hasMatch(line) &&
+          line.length > 'SCENE changes.'.length &&
+          line.length < maxLength * 2 &&
+          i + 1 < lines.length) {
+        final next = lines[i + 1].trim();
+        if (_isNoise(next, allowNumberedFurniture: false) ||
+            _isEnterExitLine(next) ||
+            RegExp(r'^[(\[]').hasMatch(next) ||
+            _actHeaderRe.hasMatch(next) ||
+            _sceneHeaderRe.hasMatch(next) ||
+            _detectCharacterCue(next) != null) {
+          break;
+        }
+        line += ' $next';
+        i++;
+      }
       while (true) {
         final close = _unclosedDirection(line);
         if (close == null) break;
@@ -2773,8 +2800,9 @@ class ScriptParser {
         continue;
       }
 
-      // The end of an act: what follows is no longer the last speaker's.
-      if (_actEndRe.hasMatch(cleaned)) {
+      // The end of an act, or another place: what follows is no longer the last
+      // speaker's.
+      if (_actEndRe.hasMatch(cleaned) || _newPlaceRe.hasMatch(cleaned)) {
         flushDialogue();
         currentCharacter = '';
         dialogueParts = [];
