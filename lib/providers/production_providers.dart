@@ -25,7 +25,7 @@ import '../data/services/voice_config_service.dart';
 import '../data/services/analytics_service.dart';
 import '../data/services/perf_service.dart';
 import '../data/services/supabase_service.dart';
-import '../data/services/sync_queue.dart' show SyncJob;
+import '../data/services/sync_queue.dart' show SyncJob, SyncQueue;
 import '../data/services/recording_sync_service.dart';
 import '../main.dart';
 import '../core/toast.dart';
@@ -550,6 +550,7 @@ Future<Production> shareLocalProduction(
   final invitations = ref.read(pendingCastInvitationProvider.notifier);
   final current = ref.read(currentProductionProvider.notifier);
   final saver = ref.read(scriptSaverProvider);
+  final queue = ref.read(syncQueueProvider);
 
   if (production.id == DemoProductionService.productionId) {
     throw const ScriptCloudException(
@@ -596,10 +597,38 @@ Future<Production> shareLocalProduction(
   await productions.reload();
   await creations.reload();
   await invitations.reload();
+  await _queueUnsentTakes(repository, queue, shared.id, userId);
   // The create goes first; the script, invitations and takes follow it.
   unawaited(saver.drain());
   unawaited(creations.retry(shared.id));
   return shared;
+}
+
+/// Takes made while the production was only on this device were never queued.
+Future<void> _queueUnsentTakes(
+  ProductionRepository repository,
+  SyncQueue queue,
+  String productionId,
+  String account,
+) async {
+  try {
+    for (final take in (await repository.getRecordings(productionId)).values) {
+      if (take.remoteUrl != null) continue;
+      await queue.enqueueMissing(
+        account: account,
+        productionId: productionId,
+        take: take,
+      );
+    }
+  } catch (error, stack) {
+    // The production is shared all the same; the next sync finds them.
+    DebugLogService.instance.logError(
+      LogCategory.error,
+      'Queueing the recordings of a shared production failed',
+      error,
+      stack,
+    );
+  }
 }
 
 /// Script import service.

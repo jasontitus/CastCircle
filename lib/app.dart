@@ -570,7 +570,10 @@ class _CastCircleAppState extends ConsumerState<CastCircleApp>
     // recordings and clears the previous production's downloaded cache first.
     // Opening the open one again, from Home, asks through the provider below.
     ref.listen(currentProductionProvider, (prev, next) {
-      if (next?.id == prev?.id) return;
+      final isOpen = next?.id == prev?.id;
+      // Sharing a production changes its organizer. Only then is there a cloud
+      // copy whose recordings to follow.
+      if (isOpen && next?.organizerId == prev?.organizerId) return;
 
       _productionEpoch++;
       _syncingEpoch = null;
@@ -581,7 +584,7 @@ class _CastCircleAppState extends ConsumerState<CastCircleApp>
       activateRecordingProduction(next?.id);
       if (next == null) return;
 
-      ref.read(understudyRecordingsProvider.notifier).clear();
+      if (!isOpen) ref.read(understudyRecordingsProvider.notifier).clear();
       unawaited(_syncRecordings());
     });
     ref.listen(recordingSyncRequestsProvider, (_, _) {

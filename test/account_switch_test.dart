@@ -329,6 +329,33 @@ void main() {
     expect(server.texts('p'), ['To be']);
   });
 
+  testWidgets('sharing sends the lines that were recorded before', (
+    tester,
+  ) async {
+    final ref = await launch(tester);
+    final file = File('${documents.path}/take.m4a')..writeAsStringSync('audio');
+    await real(tester, () async {
+      await signIn(ref, 'anna');
+      for (final id in ['p', 'other']) {
+        await ref.read(productionsProvider.notifier).add(_production(id));
+      }
+      final repository = ref.read(productionRepositoryProvider);
+      await repository.saveRecording('p', _take('mine', path: file.path));
+      await repository.saveRecording('other', _take('o', path: file.path));
+      // Nothing is open: the takes are read from the device.
+      await shareLocalProduction(ref, _production('p'));
+    });
+    final queue = ref.read(syncQueueProvider);
+    final job = queue.pending.single;
+    expect(job.recordingId, 'mine');
+    expect(job.productionId, 'p');
+    expect(job.userId, 'anna');
+
+    // Sharing twice does not send them twice.
+    await real(tester, () => shareLocalProduction(ref, _production('p')));
+    expect(queue.pending, hasLength(1));
+  });
+
   testWidgets('the demo is never shared, and reopening keeps its lines', (
     tester,
   ) async {

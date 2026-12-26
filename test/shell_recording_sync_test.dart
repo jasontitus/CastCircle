@@ -1,9 +1,11 @@
 import 'dart:async';
 
+import 'package:castcircle/app.dart';
 import 'package:castcircle/data/services/recording_sync_service.dart';
 import 'package:castcircle/providers/production_providers.dart';
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter/widgets.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 
@@ -161,6 +163,34 @@ void main() {
     await app.settle();
     expect(find.textContaining("Couldn't check for castmates'"), findsNothing);
     expect(takes(app), {'back2'});
+    await app.close();
+    await backend.signOut(tester);
+  });
+
+  testWidgets('sharing the open production starts to follow the cast', (
+    tester,
+  ) async {
+    await backend.signIn(tester);
+    const id = '22222229-2222-4222-8222-222222222222';
+    backend.rpc['create_production'] = (_) => {'id': id, 'join_code': 'ABC234'};
+    final app = await pumpShell(tester);
+    await app.container
+        .read(productionsProvider.notifier)
+        .add(testProduction(id: id, title: _title));
+    await app.settle();
+    await app.tap(find.text(_title));
+    await app.settle();
+    final before = reads;
+    castmateRecords('shared1');
+    await tester.runAsync(
+      () => shareLocalProduction(
+        tester.element(find.byType(CastCircleApp)) as WidgetRef,
+        app.container.read(currentProductionProvider)!,
+      ),
+    );
+    await app.settle();
+    expect(reads, greaterThan(before));
+    expect(takes(app), {'shared1'});
     await app.close();
     await backend.signOut(tester);
   });
