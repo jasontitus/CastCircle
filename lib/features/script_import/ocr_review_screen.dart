@@ -299,6 +299,7 @@ class _OcrReviewScreenState extends State<OcrReviewScreen> {
     // The line whose page is currently shown; survives the queue emptying
     // so the viewer isn't torn down mid-render on the closing frame.
     ScriptLine? lastShown = pending.isEmpty ? line : pending[idx];
+    var closing = false;
 
     showModalBottomSheet<void>(
       context: context,
@@ -319,9 +320,19 @@ class _OcrReviewScreenState extends State<OcrReviewScreen> {
               // ripped the page viewer out of the tree in the same frame,
               // tearing down a render/page-OCR that was still running and
               // freezing the UI thread on device.
-              WidgetsBinding.instance.addPostFrameCallback((_) {
-                if (sheetContext.mounted) Navigator.of(sheetContext).pop();
-              });
+              //
+              // Only once: while the sheet slides away, every step of the
+              // keyboard builds it again, and a second pop would close the
+              // review with all its corrections.
+              if (!closing) {
+                closing = true;
+                WidgetsBinding.instance.addPostFrameCallback((_) {
+                  if (!sheetContext.mounted) return;
+                  if (ModalRoute.of(sheetContext)?.isCurrent ?? false) {
+                    Navigator.of(sheetContext).pop();
+                  }
+                });
+              }
               if (lastShown == null) return const SizedBox.shrink();
             } else {
               if (idx >= list.length) idx = list.length - 1;

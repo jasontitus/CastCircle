@@ -164,6 +164,57 @@ void main() {
     await tester.pump(const Duration(seconds: 6)); // drain the toast timer
   });
 
+  for (final button in ['Looks right', 'Remove']) {
+    testWidgets('"$button" on the last line with the keyboard open keeps the '
+        'review', (tester) async {
+      tester.view.physicalSize = const Size(1200, 2400);
+      tester.view.devicePixelRatio = 3.0;
+      addTearDown(tester.view.reset);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Builder(
+            builder: (context) => TextButton(
+              onPressed: () => Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                  builder: (_) => OcrReviewScreen(
+                    lines: [_line('1', 'She is tolerabl', 3)],
+                    pdfPath: '/tmp/does-not-exist.pdf',
+                  ),
+                ),
+              ),
+              child: const Text('Review'),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('Review'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.tap(find.text('View page').first);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.enterText(find.byType(TextField).last, 'She is tolerable');
+      tester.view.viewInsets = const FakeViewPadding(bottom: 900);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 200));
+
+      await tester.tap(find.widgetWithText(TextButton, button));
+      // The keyboard slides away while the sheet does, a rebuild each frame.
+      for (var bottom = 900.0; bottom >= 0; bottom -= 60) {
+        tester.view.viewInsets = FakeViewPadding(bottom: bottom);
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+      for (var i = 0; i < 30; i++) {
+        await tester.pump(const Duration(milliseconds: 50));
+      }
+
+      expect(tester.takeException(), isNull);
+      expect(find.text('Flagged line 1 of 1'), findsNothing);
+      expect(find.byType(OcrReviewScreen), findsOneWidget);
+      await tester.pump(const Duration(seconds: 6));
+    });
+  }
+
   testWidgets('Undo in the sheet brings the removed line back', (tester) async {
     await openSheet(tester, [
       _line('1', 'She is tolerable, but not handsome enough', 3),
