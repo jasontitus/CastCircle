@@ -4,6 +4,7 @@ import 'package:castcircle/data/models/script_models.dart';
 import 'package:castcircle/features/rehearsal/rehearsal_history_screen.dart';
 import 'package:castcircle/features/rehearsal/rehearsal_screen.dart';
 import 'package:castcircle/features/rehearsal/rehearsal_settings.dart';
+import 'package:castcircle/features/settings/settings_screen.dart';
 import 'package:castcircle/providers/production_providers.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -187,10 +188,12 @@ void main() {
     testWidgets('Line? shows the start, then reads it and listens again', (
       tester,
     ) async {
+      app.read(playbackSpeedProvider.notifier).state = 1.5;
       await app.open(tester, script, character: 'FRANCISCO', hideMyLines: true);
       await app.settle(tester, const Duration(seconds: 1));
       expect(app.lineIndex, 1);
       expect(find.text(mine), findsNothing);
+      app.speechRate = null;
 
       await app.tap(tester, 'Line?');
       expect(find.text('Nay answer me,…'), findsOneWidget);
@@ -204,6 +207,7 @@ void main() {
       expect(app.speech.openPath, isNull, reason: 'must not record the voice');
       await app.settle(tester, const Duration(seconds: 1));
       expect(app.spoken, [mine]);
+      expect(app.speechRate, closeTo(0.75, 0.001), reason: '1.5 times 0.5');
       expect(app.state, RehearsalState.listeningForMe);
       expect(app.lineIndex, 1);
 

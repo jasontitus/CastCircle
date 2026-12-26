@@ -3152,6 +3152,12 @@ class _RehearsalScreenState extends ConsumerState<RehearsalScreen>
     final voice = line.multiCharacters.isNotEmpty
         ? line.multiCharacters.first
         : line.character;
+    _tts.setPlaybackSpeed(
+      voice,
+      ref.read(fastModeEnabledProvider)
+          ? ref.read(fastModeSpeedProvider)
+          : ref.read(playbackSpeedProvider),
+    );
     await _tts.speak(line.text, character: voice);
     // The completion handler goes back to listening.
   }

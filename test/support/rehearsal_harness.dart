@@ -219,6 +219,9 @@ class RehearsalHarness {
   final spoken = <String>[];
   Duration voiceTakes = const Duration(milliseconds: 300);
 
+  /// The speed the system voice was told last. 0.5 is the normal one.
+  double? speechRate;
+
   late ProviderContainer container;
 
   /// Call from `setUpAll`. The services are singletons that keep the futures
@@ -287,6 +290,9 @@ class RehearsalHarness {
     const channel = MethodChannel('flutter_tts');
     messenger.setMockMethodCallHandler(channel, (call) async {
       if (call.method == 'getVoices') return <dynamic>[];
+      if (call.method == 'setSpeechRate') {
+        harness?.speechRate = call.arguments as double;
+      }
       if (call.method == 'speak' && harness != null) {
         final said = call.arguments;
         harness.spoken.add(said is Map ? '${said['text']}' : '$said');
