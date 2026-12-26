@@ -537,8 +537,22 @@ class AppleSttPlugin: NSObject {
         microphone: Bool,
         result: @escaping FlutterResult
     ) {
-        recognizer = SFSpeechRecognizer(locale: Locale(identifier: locale))
-        NSLog("AppleStt: Initialized with locale: \(locale)")
+        // Nil for a region Apple has no recognizer for, such as en-DE.
+        if let requested = SFSpeechRecognizer(locale: Locale(identifier: locale)) {
+            recognizer = requested
+            NSLog("AppleStt: Initialized with locale: \(locale)")
+        } else if let fallback = SFSpeechRecognizer(locale: Locale(identifier: "en-US")) {
+            recognizer = fallback
+            NSLog("AppleStt: No recognizer for \(locale), using en-US")
+        } else {
+            NSLog("AppleStt: No recognizer for \(locale) or en-US")
+            result(FlutterError(
+                code: "UNSUPPORTED_LOCALE",
+                message: "Speech recognition does not support \(locale)",
+                details: nil
+            ))
+            return
+        }
 
         SFSpeechRecognizer.requestAuthorization { [weak self] status in
             DispatchQueue.main.async {
