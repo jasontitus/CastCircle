@@ -964,8 +964,10 @@ class ScriptParser {
   /// "STAGE MANAGER: Joe Cole", stands there once. PROLOGUE can be a role with
   /// a single speech, so there the speech has to follow, on the same line or
   /// right below. What follows the heading is a blank line, "Spoken by MR.
-  /// BETTERTON" or somebody else's cue.
-  static Set<String> _findRolesLikeHeadings(String rawText) {
+  /// BETTERTON" or somebody else's cue. Where all names stand alone and without
+  /// a period, "PROLOGUE" above "A street at night." is a heading too, but the
+  /// Prologue of "A Midsummer Night's Dream" does that twice.
+  Set<String> _findRolesLikeHeadings(String rawText) {
     final count = <String, int>{};
     for (final m in _nameRe(
       r'^(STAGE MANAGER|STAGE HAND|AUTHOR|PUBLISHER)(?: \d+)?'
@@ -973,12 +975,21 @@ class ScriptParser {
     ).allMatches(rawText)) {
       count[m.group(1)!] = (count[m.group(1)!] ?? 0) + 1;
     }
+    const speech =
+        r'(?!(?:Spoken|Written|SPOKEN|WRITTEN|By|by|Enter|Act|Scene)\b'
+        r'|[(\[].*[)\]]$)'
+        '(?!$_nameStart[$_nameChars,&]+$_cueDirection?(?:[.:]\\s|\$))'
+        r'(?=.*\p{Ll})';
     final spoken = _nameRe(
       '^(PROLOGUE|EPILOGUE)(?:[.:]|\\s*$_cueDirection[.:]?)(?: |[ \t]*\\n)'
-      r'(?!(?:Spoken|Written|SPOKEN|WRITTEN|By|by|Enter)\b|[(\[].*[)\]]$)'
-      '(?!$_nameStart[$_nameChars,&]+$_cueDirection?(?:[.:]\\s|\$))'
-      r'(?=.*\p{Ll})',
+      '$speech',
     );
+    if (_format == ScriptFormat.nameOnOwnLine) {
+      final alone = _nameRe('^(PROLOGUE|EPILOGUE)[ \t]*\\n$speech');
+      for (final m in alone.allMatches(rawText)) {
+        count[m.group(1)!] = (count[m.group(1)!] ?? 0) + 1;
+      }
+    }
     return {
       for (final MapEntry(:key, :value) in count.entries)
         if (value > 1) key,

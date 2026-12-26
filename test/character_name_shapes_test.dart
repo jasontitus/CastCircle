@@ -1002,6 +1002,49 @@ EPILOGUE.${gap}The play is done.
       }
     });
 
+    test('PROLOGUE alone on its line, who speaks twice', () {
+      expect(
+        spoken('''
+CONTENTS
+EPILOGUE
+Act One
+
+ACT V
+
+THESEUS
+Let him approach.
+
+PROLOGUE
+If we offend, it is with our good will.
+
+LYSANDER
+He knows not the stop.
+
+PROLOGUE
+Gentles, perchance you wonder at this show.
+
+THESEUS
+I wonder if the lion be to speak.
+
+EPILOGUE
+The same wood, at night.
+
+LYSANDER
+No wonder, my lord.
+'''),
+        [
+          'THESEUS: Let him approach.',
+          'PROLOGUE: If we offend, it is with our good will.',
+          'LYSANDER: He knows not the stop.',
+          'PROLOGUE: Gentles, perchance you wonder at this show.',
+          // One heading is no role.
+          'THESEUS: I wonder if the lion be to speak. '
+              'EPILOGUE The same wood, at night.',
+          'LYSANDER: No wonder, my lord.',
+        ],
+      );
+    });
+
     test('headings, credits and notices are still no roles', () {
       final script = ScriptParser().parse('''
 OUR PLAY
