@@ -263,7 +263,10 @@ ANNA. Five.
         'ANNA. He said that\nact one of them must learn.\n',
       );
       expect(
-        [for (final s in script.scenes) (s.act, s.endLineIndex - s.startLineIndex)],
+        [
+          for (final s in script.scenes)
+            (s.act, s.endLineIndex - s.startLineIndex),
+        ],
         [('ACT ONE', 3), ('ACT ONE', 3), ('Act Two: The Garden', 5)],
       );
       expect(script.lines.last.text, contains('act one of them must learn'));
@@ -291,7 +294,8 @@ ANNA. Five.
   });
 
   test('the place of a scene without a number is no speech', () {
-    final lines = ScriptParser().parse('''
+    final lines = ScriptParser()
+        .parse('''
 ACT I
 
 MISS HARDCASTLE. Allons.
@@ -304,7 +308,9 @@ MISS HARDCASTLE. Oh.
 TONY. There was a
 scene--an ugly one.
 MISS HARDCASTLE. Ah.
-''').lines.skip(1);
+''')
+        .lines
+        .skip(1);
     expect(
       [for (final l in lines) (l.character, l.text)],
       [

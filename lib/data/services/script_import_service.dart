@@ -351,46 +351,82 @@ class ScriptImportService {
 
   static final _pageNumberRe = RegExp(r'^\W*\d+\W*$');
 
-  /// Where the first and the last text of a page is, past page numbers that
-  /// stand alone; null on a page without text.
-  static ({int first, int last})? _boundaryLines(List<PaddleTextBlock> lines) {
-    bool isText(PaddleTextBlock l) =>
-        l.text.trim().isNotEmpty && !_pageNumberRe.hasMatch(l.text);
-    final first = lines.indexWhere(isText);
-    return first < 0
-        ? null
-        : (first: first, last: lines.lastIndexWhere(isText));
-  }
+  /// The indexes of the lines with text, without page numbers that stand alone.
+  static List<int> _textLines(List<PaddleTextBlock> lines) => [
+    for (final (i, line) in lines.indexed)
+      if (line.text.trim().isNotEmpty && !_pageNumberRe.hasMatch(line.text)) i,
+  ];
 
-  /// Detect running headers/footers across an OCR'd document: text that
+  static bool _isInCapitals(String text) =>
+      text == text.toUpperCase() && text != text.toLowerCase();
+
+  /// Whether the header at [at] has the number of the page in it or beside it.
+  static bool _hasPageNumber(List<PaddleTextBlock> lines, int at) =>
+      RegExp(r'^\s*\d+\s|\s\d+\s*$').hasMatch(lines[at].text) ||
+      (at > 0 && _pageNumberRe.hasMatch(lines[at - 1].text)) ||
+      (at + 1 < lines.length && _pageNumberRe.hasMatch(lines[at + 1].text));
+
+  /// Find running headers/footers across an OCR'd document: text that
   /// consistently occupies the FIRST or LAST line slot on at least half the
   /// pages (e.g. a repeated "Jon Jory" credit or the play title). Character cues
   /// don't reliably land in the same boundary slot across pages, so they're not
-  /// flagged. The keys only hold for that slot: "HAMLET" further down a page
-  /// headed "Hamlet" is a cue. No-op for <3 pages.
-  static ({Set<String> headers, Set<String> footers}) _detectRunningFurniture(
-    List<List<PaddleTextBlock>> pages,
-  ) {
-    if (pages.length < 3) return (headers: {}, footers: {});
-    final firstCounts = <String, int>{};
-    final lastCounts = <String, int>{};
-    for (final lines in pages) {
-      final slots = _boundaryLines(lines);
-      if (slots == null) continue;
-      final fk = _furnitureKey(lines[slots.first].text);
-      final lk = _furnitureKey(lines[slots.last].text);
-      if (fk.length >= 3) firstCounts[fk] = (firstCounts[fk] ?? 0) + 1;
-      if (lk.length >= 3) lastCounts[lk] = (lastCounts[lk] ?? 0) + 1;
-    }
+  /// flagged. No-op for <3 pages.
+  ///
+  /// Returns the lines to drop on each page. Text that stands inside the pages
+  /// too, like the name in a play called "HAMLET", is a cue there, so it is
+  /// only dropped in that slot, and only with a page number where the header
+  /// has one. Other headers can have a speck or a note above them.
+  static List<Set<int>> _runningFurniture(List<List<PaddleTextBlock>> pages) {
+    final result = [for (final _ in pages) <int>{}];
+    if (pages.length < 3) return result;
     final threshold = (pages.length * 0.5).ceil().clamp(3, pages.length);
-    // "ACT 1" and "ACT 2" have the same key, and one of them starts the act.
-    // The parser knows a heading that is only printed again.
-    Set<String> running(Map<String, int> counts) => {
-      for (final MapEntry(:key, :value) in counts.entries)
-        if (value >= threshold && !RegExp(r'^(?:act|scene)\b').hasMatch(key))
-          key,
-    };
-    return (headers: running(firstCounts), footers: running(lastCounts));
+    final texts = [for (final lines in pages) _textLines(lines)];
+    const reach = 3;
+
+    for (final isHeader in [true, false]) {
+      // From the edge of the page inwards.
+      final slots = [for (final t in texts) isHeader ? t : t.reversed.toList()];
+      final onEdge = <String, List<(int page, int line)>>{};
+      for (final (page, slot) in slots.indexed) {
+        if (slot.isEmpty) continue;
+        final key = _furnitureKey(pages[page][slot.first].text);
+        if (key.length < 3) continue;
+        (onEdge[key] ??= []).add((page, slot.first));
+      }
+      for (final MapEntry(:key, value: places) in onEdge.entries) {
+        // "ACT 1" and "ACT 2" have the same key, and one of them starts the
+        // act. The parser knows a heading that is only printed again.
+        if (places.length < threshold ||
+            RegExp(r'^(?:act|scene)\b').hasMatch(key)) {
+          continue;
+        }
+        final capitals = places
+            .where((p) => _isInCapitals(pages[p.$1][p.$2].text))
+            .length;
+        bool isSame(String text) =>
+            _furnitureKey(text) == key &&
+            _isInCapitals(text) == (capitals * 2 > places.length);
+        final isAlsoInside = [
+          for (final (page, slot) in slots.indexed)
+            for (final line in slot.skip(reach))
+              if (isSame(pages[page][line].text)) line,
+        ].isNotEmpty;
+        final isNumbered =
+            places.where((p) => _hasPageNumber(pages[p.$1], p.$2)).length * 5 >=
+            places.length * 4;
+        for (final (page, slot) in slots.indexed) {
+          for (final line in slot.take(isAlsoInside ? 1 : reach)) {
+            final lines = pages[page];
+            if (!isSame(lines[line].text)) continue;
+            if (isAlsoInside && isNumbered && !_hasPageNumber(lines, line)) {
+              continue;
+            }
+            result[page].add(line);
+          }
+        }
+      }
+    }
+    return result;
   }
 
   /// If the page has a distinct, tightly-clustered narrow far-left column
@@ -426,13 +462,28 @@ class ScriptImportService {
   /// Whether the narrow column at the left edge holds the names of the
   /// speakers, with their speeches beside it, and no notes or line numbers:
   /// they are in capitals, or the same few come back all the time.
-  static bool _isNameColumn(Iterable<String> column) {
+  ///
+  /// So are "PAUSE" and "X DL" in a marked-up copy, but there the [body] has
+  /// the names: "ANNA. Good day." or "ANNA" on a line of its own.
+  static bool _isNameColumn(Iterable<String> column, Iterable<String> body) {
     final texts = [
       for (final t in column)
         if (_isMarginText(t))
           t.trim().toLowerCase().replaceFirst(RegExp(r'[.:]$'), ''),
     ];
     if (texts.length < 4) return false;
+    final named = <String, int>{};
+    final nameRe = RegExp(
+      r"^(\p{Lu}[\p{L}\p{M}\d.'’\-]*(?: \p{Lu}[\p{L}\p{M}\d.'’\-]*){0,3}?)"
+      r'\s*(?:\([^)]*\)?)?(?:[.:]\s|[.:]?$)',
+      unicode: true,
+    );
+    for (final line in body) {
+      final name = nameRe.firstMatch(line.trim())?.group(1)?.toLowerCase();
+      if (name != null) named[name] = (named[name] ?? 0) + 1;
+    }
+    final cues = named.values.where((n) => n > 2).fold(0, (a, b) => a + b);
+    if (cues * 2 >= texts.length) return false;
     final counts = <String, int>{};
     for (final t in texts) {
       counts[t] = (counts[t] ?? 0) + 1;
@@ -513,11 +564,18 @@ class ScriptImportService {
       final cutoffs = [
         for (final page in paddleResult.pages) _marginCutoff(page.lines),
       ];
-      final hasNameColumn = _isNameColumn([
-        for (final (i, page) in paddleResult.pages.indexed)
-          for (final line in page.lines)
-            if (_isInMargin(line, cutoffs[i])) line.text,
-      ]);
+      final hasNameColumn = _isNameColumn(
+        [
+          for (final (i, page) in paddleResult.pages.indexed)
+            for (final line in page.lines)
+              if (_isInMargin(line, cutoffs[i])) line.text,
+        ],
+        [
+          for (final (i, page) in paddleResult.pages.indexed)
+            for (final line in page.lines)
+              if (!_isInMargin(line, cutoffs[i])) line.text,
+        ],
+      );
       final pages = [
         for (final (i, page) in paddleResult.pages.indexed)
           [
@@ -530,17 +588,16 @@ class ScriptImportService {
       // Running headers/footers (e.g. a "Jon Jory" credit or the title repeated
       // at the bottom/top of every page) otherwise leak in as bogus lines — the
       // parser's noise patterns only catch the ones that include a page number.
-      final (:headers, :footers) = _detectRunningFurniture(pages);
+      final furniture = _runningFurniture(pages);
+      final furnitureTexts = <String>{};
       var strippedFurniture = 0;
       var strippedMargin = 0;
       for (final (i, page) in paddleResult.pages.indexed) {
         final lines = pages[i];
         strippedMargin += page.lines.length - lines.length;
-        final slots = _boundaryLines(lines);
         for (final (at, line) in lines.indexed) {
-          final key = _furnitureKey(line.text);
-          if ((at == slots?.first && headers.contains(key)) ||
-              (at == slots?.last && footers.contains(key))) {
+          if (furniture[i].contains(at)) {
+            furnitureTexts.add(_furnitureKey(line.text));
             strippedFurniture++;
             continue; // drop running header/footer
           }
@@ -559,7 +616,7 @@ class ScriptImportService {
         'PDF OCR (PaddleOCR): ${paddleResult.pageCount} pages, '
         '${paddleResult.failedPages} failed, '
         'stripped $strippedMargin margin notes + $strippedFurniture running '
-        'header/footer lines ${{...headers, ...footers}.join(', ')}'
+        'header/footer lines ${furnitureTexts.join(', ')}'
         '${hasNameColumn ? ', kept a column of names' : ''}',
       );
     } else if (completedVisionOcr != null || Platform.isMacOS) {

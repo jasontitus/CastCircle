@@ -757,7 +757,9 @@ class ScriptParser {
     // Character name on own line with trailing period: "MACBETH." — commas
     // allowed so shared cues like "MACBETH, LENNOX." are detected (and then
     // split into individuals by _detectMultiCharacterNames).
-    final ownLineWithPeriod = _nameRe('^($_nameStart[$_nameChars,&]+)\\.\\s*\$');
+    final ownLineWithPeriod = _nameRe(
+      '^($_nameStart[$_nameChars,&]+)\\.\\s*\$',
+    );
     for (final match in ownLineWithPeriod.allMatches(rawText)) {
       _addCharacterCandidate(match.group(1)!);
     }
@@ -1096,6 +1098,7 @@ class ScriptParser {
   }
 
   final _beforeShout = <String>{};
+
   /// "FIRST ACT" alone on its line is the heading "ACT FIRST".
   static String _turnActHeadings(String text) => text.replaceAllMapped(
     RegExp(
@@ -1106,7 +1109,9 @@ class ScriptParser {
     (m) => 'ACT ${(m.group(1) ?? m.group(2))!.toUpperCase()}',
   );
 
-  static final _misreadTitleRe = RegExp(r'^(?:M[^AEIOUY ]{1,2}|[^AEIOUY ]R[S5])$');
+  static final _misreadTitleRe = RegExp(
+    r'^(?:M[^AEIOUY ]{1,2}|[^AEIOUY ]R[S5])$',
+  );
 
   /// Strip markdown bold/italic markers so character names parse correctly.
   /// "**MRS. BENNET.** Hello" → "MRS. BENNET. Hello"
@@ -1398,10 +1403,7 @@ class ScriptParser {
   /// Put a title back in front of its name: "I met Mrs." / "Alving. She left"
   /// would read as a cue of somebody called ALVING.
   static String _joinTitles(String text) => text.replaceAllMapped(
-    RegExp(
-      r'\b(Mrs?|MRS?|Ms|MS|Dr|DR)\.[ \t]*\n(?=\p{Lu})',
-      unicode: true,
-    ),
+    RegExp(r'\b(Mrs?|MRS?|Ms|MS|Dr|DR)\.[ \t]*\n(?=\p{Lu})', unicode: true),
     (m) => '${m.group(1)}. ',
   );
 
@@ -2384,9 +2386,7 @@ class ScriptParser {
   }
 
   static final _bareNameRe = _nameRe('^($_nameStart[$_nameChars]+)\\.\$');
-  static final _sentenceEndRe = RegExp(
-    r'''(?:^|[.!?:)\]"”’…—-]|\s\d{1,4})$''',
-  );
+  static final _sentenceEndRe = RegExp(r'''(?:^|[.!?:)\]"”’…—-]|\s\d{1,4})$''');
 
   /// Put a name that stands alone on its line in front of its speech, in a
   /// script that has them on the same line elsewhere. Scans break after the

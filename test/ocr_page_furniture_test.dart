@@ -78,6 +78,46 @@ void main() {
       ]);
     });
 
+    test('is not mistaken for a cue on a page without it', () async {
+      // Page 3 starts a chapter and has no header.
+      final lines = await linesOf([
+        for (var i = 1; i <= 6; i++)
+          [
+            if (i != 3) body('HAMLET $i'),
+            body('HAMLET'),
+            body('Question $i of the prince?'),
+            body('OPHELIA'),
+            body('Answer $i, my lord.'),
+            body('HAMLET'),
+            body('So be it, $i.'),
+          ],
+      ]);
+      expect(lines, [
+        for (var i = 1; i <= 6; i++) ...[
+          'HAMLET: Question $i of the prince?',
+          'OPHELIA: Answer $i, my lord.',
+          'HAMLET: So be it, $i.',
+        ],
+      ]);
+    });
+
+    test('is found below a speck or a note', () async {
+      final lines = await linesOf([
+        for (var i = 1; i <= 6; i++)
+          [
+            if (i == 2) body('see me about this'),
+            body('The Seagull'),
+            body('ANNA. This is line $i of mine.'),
+            body('BEN. Yes, $i.'),
+            body('Jon Smith Plays'),
+            if (i == 4) body('ok, cut'),
+          ],
+      ]);
+      expect(lines.join(' '), isNot(contains('Seagull')));
+      expect(lines.join(' '), isNot(contains('Plays')));
+      expect(lines.where((l) => l.startsWith('ANNA')), hasLength(6));
+    });
+
     test('that names the act keeps the acts', () async {
       final lines = await linesOf([
         for (var i = 1; i <= 6; i++)
@@ -166,6 +206,8 @@ void main() {
         ['5', '10', '15', '20'],
         ['x DL', 'slow down', 'Wor', 'look at COLLIN'],
         ['PAUSE', 's Wurst id 6', 'ow', 'turn'],
+        ['PAUSE', 'CROSS', 'PAUSE', 'SIT DOWN'],
+        ['X DL', 'X DR', 'X DL', 'X DL'],
       ]) {
         final lines = await linesOf([
           for (var page = 1; page <= 2; page++)

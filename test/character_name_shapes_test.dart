@@ -326,10 +326,13 @@ Good day, good sister.
             '$name\nThis is what I say on page $page.',
         ],
       ].join('\n\n');
-      expect({
-        for (final c in ScriptParser().parse(text).characters)
-          c.name: c.lineCount,
-      }, {'MACBETH': 26, 'BANQUO': 27, 'ROSS': 27});
+      expect(
+        {
+          for (final c in ScriptParser().parse(text).characters)
+            c.name: c.lineCount,
+        },
+        {'MACBETH': 26, 'BANQUO': 27, 'ROSS': 27},
+      );
     });
 
     test('a narrator who opens every scene is a character', () {
@@ -710,7 +713,8 @@ Manders. Yes.
   });
 
   test('title case: a direction with its own period, or a whole line', () {
-    final lines = ScriptParser().parse('''
+    final lines = ScriptParser()
+        .parse('''
 ACT I
 
 Oswald. Oh.
@@ -723,7 +727,9 @@ Mrs. Alving (walking up and down, and trying to control her agitation).
 Nor I. But, what are we to do?
 
 Oswald. Regina (my sister) said so.
-''').lines.skip(1);
+''')
+        .lines
+        .skip(1);
     expect(
       [for (final l in lines) (l.character, l.stageDirection, l.text)],
       [
