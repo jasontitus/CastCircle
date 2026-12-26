@@ -123,10 +123,10 @@ BEN. Good evening.
     });
 
     test('a numbered act heading does not decide the format', () {
-      // As a name on its own line it would keep the speaker after a bracketed
-      // exit, so this checks that the headings are not counted as names.
+      // Counted as names, the headings would make this a script with names on
+      // their own line, and the second line of the speech a cue.
       final script = ScriptParser().parse(
-        'ACT 1\nSCENE 1\nANNA. Hello.\n[Exit.]\nA street at night.',
+        'ACT 1\nSCENE 1\nANNA. My name is\nANNA\nand not Hannah.',
       );
       expect(
         script.lines.where((l) => l.lineType == LineType.dialogue).length,

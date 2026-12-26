@@ -1772,7 +1772,7 @@ class ScriptParser {
             char: char,
             dot: RegExp('^$escaped\\.\\s+(.*)', caseSensitive: caseSensitive),
             colonEmpty: RegExp(
-              '^$escaped(?:\\s*\\([^)]*\\))?\\s*:\$',
+              '^$escaped(?:\\s*(\\([^)]*\\)))?\\s*:\$',
               caseSensitive: caseSensitive,
             ),
             colonInline: RegExp(
@@ -1821,20 +1821,6 @@ class ScriptParser {
         return (character: p.char, dialogue: match.group(1)!, direction: '');
       }
 
-      // "NAME:" or "NAME (aside):" — colon format (Cyrano etc.)
-      if (p.colonEmpty.hasMatch(line)) {
-        return (character: p.char, dialogue: '', direction: '');
-      }
-      // "NAME: dialogue..." — colon with inline dialogue
-      final colonInline = p.colonInline.firstMatch(line);
-      if (colonInline != null) {
-        return (
-          character: p.char,
-          dialogue: colonInline.group(1)!,
-          direction: '',
-        );
-      }
-
       // "NAME (direction). dialogue": the direction leads the speech, as in
       // "NAME. (direction) dialogue".
       final direction = p.direction.firstMatch(line);
@@ -1842,6 +1828,25 @@ class ScriptParser {
         return (
           character: p.char,
           dialogue: '${direction.group(1)} ${direction.group(2)}',
+          direction: '',
+        );
+      }
+
+      // "NAME:" or "NAME (aside):" — colon format (Cyrano etc.)
+      final colonEmpty = p.colonEmpty.firstMatch(line);
+      if (colonEmpty != null) {
+        return (
+          character: p.char,
+          dialogue: '',
+          direction: colonEmpty.group(1) ?? '',
+        );
+      }
+      // "NAME: dialogue..." — colon with inline dialogue
+      final colonInline = p.colonInline.firstMatch(line);
+      if (colonInline != null) {
+        return (
+          character: p.char,
+          dialogue: colonInline.group(1)!,
           direction: '',
         );
       }
@@ -2004,8 +2009,65 @@ class ScriptParser {
     return '';
   }
 
+  /// Put a direction that wraps back on one line, wherever it opens:
+  /// "Sir! [BORTSOV retires to a corner of the" / "room] Is that you?", or
+  /// "Mrs. Alving (gets up with a" / "cry). Oh". The rules below look at one
+  /// line at a time and would read the second half as speech.
+  ///
+  /// A bracket that is not closed soon, or not before the next cue, heading
+  /// or bracket, is noise of a scan and stays as it is.
+  List<String> _joinWrappedDirections(List<String> lines) {
+    const maxLength = 400;
+    final result = <String>[];
+    for (var i = 0; i < lines.length; i++) {
+      var line = lines[i].trim();
+      while (true) {
+        final close = _unclosedDirection(line);
+        if (close == null) break;
+        var rest = '';
+        var end = -1;
+        for (var j = i + 1; j < lines.length && rest.length < maxLength; j++) {
+          final next = lines[j].trim();
+          // Blank lines and page furniture inside it are dropped.
+          if (_isNoise(next, allowNumberedFurniture: false)) continue;
+          if (_actHeaderRe.hasMatch(next) ||
+              _sceneHeaderRe.hasMatch(next) ||
+              _detectCharacterCue(next) != null) {
+            break;
+          }
+          final closeAt = next.indexOf(close);
+          final openAt = next.indexOf(close == ']' ? '[' : '(');
+          if (openAt >= 0 && (closeAt < 0 || openAt < closeAt)) break;
+          rest += ' $next';
+          if (closeAt >= 0) {
+            end = j;
+            break;
+          }
+        }
+        if (end < 0) break;
+        line += rest;
+        i = end;
+      }
+      result.add(line);
+    }
+    return result;
+  }
+
+  static final _cueWithOpenParenRe = RegExp(r'^([^(\[]{2,50}?)\.?\s*\([^)]*$');
+
+  /// What closes the direction that [line] leaves open, or null.
+  String? _unclosedDirection(String line) {
+    if (line.lastIndexOf('[') > line.lastIndexOf(']')) return ']';
+    final name = _cueWithOpenParenRe.firstMatch(line)?.group(1);
+    if (name == null) return null;
+    final isCue = knownCharacters.contains(
+      _format == ScriptFormat.titleCase ? name.toUpperCase() : name,
+    );
+    return isCue ? ')' : null;
+  }
+
   List<ScriptLine> _parseLines(String rawText) {
-    final textLines = rawText.split('\n');
+    final textLines = _joinWrappedDirections(rawText.split('\n'));
     final result = <ScriptLine>[];
 
     var currentAct = 'ACT I';
@@ -2225,15 +2287,10 @@ class ScriptParser {
       // Bracketed stage direction: [_Exeunt._] or [Exit.]
       if (cleaned.startsWith('[') && cleaned.endsWith(']')) {
         flushDialogue();
-        // In Shakespeare formats, dialogue often continues after stage
-        // directions (e.g., Macbeth's "Is this a dagger" after [_Exit Servant._]).
-        // Preserve currentCharacter so continuation lines are still attributed.
-        if (_format == ScriptFormat.standard) {
-          currentCharacter = '';
-          dialogueParts = [];
-        } else {
-          dialogueParts = [''];
-        }
+        // A speech often continues after a direction with no repeated cue
+        // (Macbeth's "Is this a dagger" after [_Exit Servant._], what Faustus
+        // says after [Reads.]), so the speaker stays.
+        dialogueParts = [''];
         addStageDirection(cleaned);
         continue;
       }
