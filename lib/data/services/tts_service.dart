@@ -728,6 +728,9 @@ class TtsService {
         ? _characterPitches[character]!
         : 1.0;
     await _systemTts.setPitch(pitch);
+    await _systemTts.setSpeechRate(
+      (0.5 * (_characterSpeeds[character] ?? _currentSpeed)).clamp(0.0, 1.0),
+    );
     if (gen != _speakGen) return;
     await _systemTts.speak(text);
   }

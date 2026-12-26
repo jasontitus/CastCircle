@@ -113,6 +113,30 @@ void main() {
         );
       });
 
+      test('speaks at the speed of the character and the rehearsal', () async {
+        final rates = <Object?>[];
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          if (call.method == 'getVoices') return <dynamic>[];
+          if (call.method == 'setSpeechRate') rates.add(call.arguments);
+          return 1;
+        });
+        addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+        await tts.init();
+        Future<Object?> rateAt(double speed) async {
+          rates.clear();
+          tts.setPlaybackSpeed('GHOST', speed);
+          await tts.speak('Mark me.', character: 'GHOST');
+          await tts.stop();
+          return rates.lastOrNull;
+        }
+
+        tts.assignVoice('GHOST', 0, speed: 0.8);
+        // The normal rate of the plugin is 0.5, and its highest 1.
+        expect(await rateAt(1), closeTo(0.4, 0.001));
+        expect(await rateAt(1.5), closeTo(0.6, 0.001));
+        expect(await rateAt(3), 1);
+      });
+
       test('a local voice with another accent comes first', () async {
         expect(
           await spokenBy([
