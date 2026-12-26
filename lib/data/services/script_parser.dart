@@ -147,9 +147,9 @@ class ScriptParser {
     _cuePatterns = null;
     _cuePatternsCharCount = -1;
     _cuePatternsFormat = null;
+    rawText = _turnActHeadings(_simplifyWhitespace(rawText));
     // Strip Project Gutenberg preamble/postamble if present
     rawText = _stripGutenbergWrapper(rawText);
-    rawText = _simplifyWhitespace(rawText);
     // PDF text layers commonly indent every content line. Indentation is not
     // semantic to this parser, but it prevents every ^-anchored cue detector
     // from seeing otherwise valid "NAME: dialogue" lines.
@@ -1096,6 +1096,16 @@ class ScriptParser {
   }
 
   final _beforeShout = <String>{};
+  /// "FIRST ACT" alone on its line is the heading "ACT FIRST".
+  static String _turnActHeadings(String text) => text.replaceAllMapped(
+    RegExp(
+      r'^ ?(?:THE )?(FIRST|SECOND|THIRD|FOURTH|FIFTH) ACT\.?$'
+      r'|^ ?(?:The )?(First|Second|Third|Fourth|Fifth) Act$',
+      multiLine: true,
+    ),
+    (m) => 'ACT ${(m.group(1) ?? m.group(2))!.toUpperCase()}',
+  );
+
   static final _misreadTitleRe = RegExp(r'^(?:M[^AEIOUY ]{1,2}|[^AEIOUY ]R[S5])$');
 
   /// Strip markdown bold/italic markers so character names parse correctly.
@@ -1126,7 +1136,7 @@ class ScriptParser {
     }
     // Strip table of contents + Dramatis Personæ preamble. A TOC repeats the
     // first real act/scene header; _stripPreamble selects that second copy.
-    text = _stripPreamble(text.replaceAll('\r\n', '\n'));
+    text = _stripPreamble(text);
     // A spoken "End of Play" can appear well before the actual ending.
     // Only trim a final marker directly followed by author matter, allowing
     // known page furniture in between, never intervening dialogue or scenes.
@@ -1181,7 +1191,7 @@ class ScriptParser {
   /// Detects a repeated first act/scene header or a cast section before ACT I.
   static String _stripPreamble(String text) {
     final actOnePattern = RegExp(
-      r'^[ \t]*(?:ACT\s+(?:THE\s+)?(?:I(?:\b|$)|1\b|FIRST)\.?|Actus\s+Primus)',
+      r'^[ \t]*(?:ACT\s+(?:THE\s+)?(?:I(?:\b|$)|1\b|FIRST|ONE[ \t]*$)\.?|Actus\s+Primus)',
       multiLine: true,
       caseSensitive: false,
     );
@@ -1207,10 +1217,21 @@ class ScriptParser {
       final firstHeader = headerLine(matches.first);
       RegExpMatch? actualStart;
       for (final match in matches.skip(1)) {
-        if (headerLine(match) == firstHeader) {
+        final header = headerLine(match);
+        // A list that says "ACT I. Morning-room" can stand above "FIRST ACT".
+        if (header == firstHeader ||
+            (RegExp(r'^act (?:the )?(?:first|one|i|1)$').hasMatch(header) &&
+                _anyActRe.hasMatch(
+                  text.substring(matches.first.end, match.start),
+                ))) {
           actualStart = match;
           break;
         }
+      }
+      // The first play of several in one file is no contents list either.
+      if (actualStart != null &&
+          _isPlay(text.substring(matches.first.end, actualStart.start))) {
+        actualStart = null;
       }
       if (actualStart != null) {
         // A heading on every page is no contents list: the play is under it.
@@ -1267,6 +1288,14 @@ class ScriptParser {
     ).allMatches(text))
       if (!_prologueRe.hasMatch(m.group(1)!)) m.group(1)!,
   ];
+
+  static bool _isPlay(String text) {
+    final cues = [
+      for (final cue in _cuesIn(text))
+        if (!RegExp(r'^(?:ACT|SCENE)\b').hasMatch(cue)) cue,
+    ];
+    return cues.length >= 20 && cues.toSet().length * 2 <= cues.length;
+  }
 
   static bool _hasRepeatedCue(String text) {
     final cues = _cuesIn(text);
@@ -1895,13 +1924,17 @@ class ScriptParser {
   static final _actHeaderRe = RegExp(
     r'^(?:ACT\s+(?:THE\s+)?(?:(?:(?!VIA\b)[IV]+[A-C]?|FIRST|SECOND|THIRD|FOURTH'
     r'|FIFTH)(?=SCENE|(?![a-z]))|\d+(?:[A-C](?![a-z]))?)\.?'
+    // "ACT ONE", not "act one of them must learn".
+    r'|ACT\s+(?:ONE|TWO|THREE|FOUR|FIVE)(?=\s*(?:$|[.:,;(\[–—-]|SCENE))\.?'
     // "ACT III" and "ACT II", as text recognition reads them.
     r'|ACT\s+(?:in|hi|ni|n|h)(?=\]?$)|Actus\s+\w+)',
     caseSensitive: false,
   );
   static final _sceneHeaderRe = RegExp(
     r'^(?:SCENE\s+(?:\d[\d.IVX]*(?:[A-C](?![a-z]))?'
-    r'|(?!VIA\b)[\d.IVX]+[A-C]?(?![a-z]))|Sc[oe]na\s+\w+)',
+    r'|(?!VIA\b)[\d.IVX]+[A-C]?(?![a-z])'
+    r'|(?:ONE|TWO|THREE|FOUR|FIVE|SIX|SEVEN|EIGHT|NINE|TEN)'
+    r'(?=\s*(?:$|[.:,;(\[–—-])))|Sc[oe]na\s+\w+)',
     caseSensitive: false,
   );
   static final _actEndRe = RegExp(
@@ -2324,6 +2357,11 @@ class ScriptParser {
     };
     const words = ['first', 'second', 'third', 'fourth', 'fifth'];
     if (words.contains(key)) return '${words.indexOf(key) + 1}';
+    const numbers = [
+      'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', //
+      'ten',
+    ];
+    if (numbers.contains(key)) return '${numbers.indexOf(key) + 1}';
     if (!RegExp(r'^[ivx]+$').hasMatch(key)) return key;
     const values = {'i': 1, 'v': 5, 'x': 10};
     var total = 0;

@@ -253,4 +253,40 @@ ANNA. Five.
       );
     });
   });
+
+  group('acts with their number in words', () {
+    const talk = 'ANNA. Yes.\nBEN. No.\nANNA. Why?\nBEN. So.\n';
+
+    test('ACT ONE, Act Two and SCENE ONE start an act and a scene', () {
+      final script = ScriptParser().parse(
+        'ACT ONE\n\nSCENE ONE\n$talk\nSCENE TWO\n$talk\nAct Two: The Garden\n$talk'
+        'ANNA. He said that\nact one of them must learn.\n',
+      );
+      expect(
+        [for (final s in script.scenes) (s.act, s.endLineIndex - s.startLineIndex)],
+        [('ACT ONE', 3), ('ACT ONE', 3), ('Act Two: The Garden', 5)],
+      );
+      expect(script.lines.last.text, contains('act one of them must learn'));
+    });
+
+    test('FIRST ACT is no character, and the list above it is left out', () {
+      final script = ScriptParser().parse(
+        'THE SCENES OF THE PLAY\n\nACT I. Morning-room\nACT II. The Garden\n\n'
+        'TIME: The Present\n\nFIRST ACT\n\nSCENE\n\nA room.\n\n$talk\n'
+        'SECOND ACT\n\nSCENE\n\nA garden.\n\n$talk',
+      );
+      expect(
+        [for (final s in script.scenes) s.act],
+        ['ACT FIRST', 'ACT SECOND'],
+      );
+      expect(script.characters.map((c) => c.name), ['ANNA', 'BEN']);
+    });
+
+    test('the first of two plays in one file stays', () {
+      final script = ScriptParser().parse(
+        'ACT I\n${talk * 6}\nACT II\n$talk\nACT I\n$talk\nACT II\n$talk',
+      );
+      expect(script.lines.where((l) => l.character == 'ANNA'), hasLength(18));
+    });
+  });
 }
