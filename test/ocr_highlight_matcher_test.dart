@@ -48,4 +48,14 @@ void main() {
     final rects = OcrHighlightMatcher.locate('a', page);
     expect(rects, isEmpty);
   });
+
+  test('a short line is found behind any cue the parser knows', () {
+    for (final name in ['SOLDIER 1', '1ST WITCH', 'JEAN-PAUL', 'JOSÉ']) {
+      final rects = OcrHighlightMatcher.locate('No.', [
+        _l('ANNA. Come with me', 0.30),
+        _l('$name. No.', 0.33),
+      ]);
+      expect(rects.single.top, 0.33, reason: name);
+    }
+  });
 }

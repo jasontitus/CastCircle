@@ -26,7 +26,11 @@ class OcrHighlightMatcher {
   // The lazy version stripped only "MR. ", leaving "BENNET" to break
   // containment against the parsed line — the single biggest cause of
   // mis-mapped pages (measured on the P&P corpus).
-  static final _cueRe = RegExp(r"^[A-Z][A-Z .,&']{1,30}[.:]\s+");
+  // The same letters as a name in ScriptParser._nameChars.
+  static final _cueRe = RegExp(
+    r"^(?:\d+(?:ST|ND|RD|TH) )?\p{Lu}[\p{Lu}\p{M}0-9 .,&/'’‘\-]{1,30}[.:]\s+",
+    unicode: true,
+  );
 
   static String stripCue(String s) {
     final m = _cueRe.firstMatch(s);

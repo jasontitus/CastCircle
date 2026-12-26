@@ -651,6 +651,23 @@ class ScriptParser {
     'PROF',
   };
 
+  /// What one character name is written with, for a RegExp character class:
+  /// capitals of any alphabet, digits ("SOLDIER 1"), hyphens, and straight or
+  /// curly apostrophes. Every pattern that looks for a name in capitals uses
+  /// it; a name that one of them does not know ends up inside the speech
+  /// before it. Needs `unicode: true`.
+  static const _nameChars = r"\p{Lu}\p{M}0-9. '’‘\-";
+
+  /// The start of a name in capitals: "ANNA", "1ST WITCH".
+  static const _nameStart = r'(?:\d+(?:ST|ND|RD|TH) )?\p{Lu}';
+
+  static RegExp _nameRe(String pattern) =>
+      RegExp(pattern, multiLine: true, unicode: true);
+
+  /// Headings and page furniture that a numbered name must not be taken for:
+  /// "ACT 1", "SCENE 2", "FTLN 0042".
+  static const _notNumberedHeading = r'(?!(?:ACT|SCENE|FTLN)\b.*\d)';
+
   /// Detect character names from the raw text.
   /// Pattern varies by detected [_format].
   void _detectCharacters(String rawText) {
@@ -670,28 +687,23 @@ class ScriptParser {
   /// Standard format: "ALL CAPS NAME. dialogue" on one line.
   void _detectCharactersStandard(String rawText) {
     // "NAME. dialogue" format
-    final pattern = RegExp(
-      r'^([A-Z][A-Z. ,]+(?:, *[A-Z][A-Z. ]+)*)\. ',
-      multiLine: true,
-    );
+    final pattern = _nameRe('^($_nameStart[$_nameChars,]+)\\. ');
     for (final match in pattern.allMatches(rawText)) {
       _addCharacterCandidate(match.group(1)!);
     }
 
     // "NAME: dialogue" and "NAME (aside): dialogue" formats. Licensed
     // Stage Partners PDFs use this convention throughout.
-    final colonInlinePattern = RegExp(
-      r'^([A-Z][A-Z0-9. ,&/-]+?)(?:\s*\([^)]*\))?\s*:\s+\S',
-      multiLine: true,
+    final colonInlinePattern = _nameRe(
+      '^($_nameStart[$_nameChars,&/]+?)(?:\\s*\\([^)]*\\))?\\s*:\\s+\\S',
     );
     for (final match in colonInlinePattern.allMatches(rawText)) {
       _addCharacterCandidate(match.group(1)!.trim());
     }
 
     // "NAME:" or "NAME (aside):" alone on a line.
-    final colonPattern = RegExp(
-      r'^([A-Z][A-Z0-9. ,&/-]+?)(?:\s*\([^)]*\))?\s*:\s*$',
-      multiLine: true,
+    final colonPattern = _nameRe(
+      '^($_nameStart[$_nameChars,&/]+?)(?:\\s*\\([^)]*\\))?\\s*:\\s*\$',
     );
     for (final match in colonPattern.allMatches(rawText)) {
       _addCharacterCandidate(match.group(1)!.trim());
@@ -703,10 +715,7 @@ class ScriptParser {
     // Character name on own line with trailing period: "MACBETH." — commas
     // allowed so shared cues like "MACBETH, LENNOX." are detected (and then
     // split into individuals by _detectMultiCharacterNames).
-    final ownLineWithPeriod = RegExp(
-      r'^([A-Z][A-Z. ,]+)\.\s*$',
-      multiLine: true,
-    );
+    final ownLineWithPeriod = _nameRe('^($_nameStart[$_nameChars,]+)\\.\\s*\$');
     for (final match in ownLineWithPeriod.allMatches(rawText)) {
       _addCharacterCandidate(match.group(1)!);
     }
@@ -752,10 +761,7 @@ class ScriptParser {
     }
 
     // Dialogue on same line: "MACBETH. Speak if you can."
-    final sameLine = RegExp(
-      r'^([A-Z][A-Z. ,]+(?:, *[A-Z][A-Z. ]+)*)\. \S',
-      multiLine: true,
-    );
+    final sameLine = _nameRe('^($_nameStart[$_nameChars,]+)\\. \\S');
     for (final match in sameLine.allMatches(rawText)) {
       _addCharacterCandidate(match.group(1)!);
     }
@@ -859,20 +865,27 @@ class ScriptParser {
     // every such header starts with a clearly-non-character word.
     final firstWord = name.split(RegExp(r'\s+')).first;
     if (_nonCharacterHeaderWords.contains(firstWord)) return;
+    // "TRANSCRIBER’S NOTE:", "DIRECTOR'S NOTES:"
+    if (RegExp(r"['’]S? NOTES?$").hasMatch(name)) return;
 
     // Reject fragments: very short ALL-CAPS strings that aren't real names
     // (e.g. "EA", "INE" from broken markdown parsing)
-    final letters = name.replaceAll(RegExp(r'[^A-Za-z]'), '');
-    if (letters.length < 2) return;
+    final letters = _nameRe(r'\p{L}').allMatches(name).length;
+    if (letters < 2) return;
 
     // Reject names that contain ". " followed by more text (e.g. "JANE. MI",
     // "ELIZABETH. E") — these are broken character cue + dialogue fragments
-    if (RegExp(r'\.\s+[A-Z]').hasMatch(name) &&
+    if (_nameRe(r'\.\s+[\p{Lu}0-9]').hasMatch(name) &&
         !name.startsWith('MR') &&
         !name.startsWith('MRS') &&
         !name.startsWith('DR') &&
         !name.startsWith('ST.') &&
         !name.startsWith('SIR')) {
+      // The speaker is still what stands before the first period: a speech
+      // can open with a shout ("ANNA. DON'T. Come back."). With a comma it
+      // is the rest of a list ("BASILDON, MRS. MARCHMONT, …").
+      final speaker = name.substring(0, name.indexOf('.'));
+      if (!speaker.contains(',')) _addCharacterCandidate(speaker);
       return;
     }
 
@@ -934,7 +947,7 @@ class ScriptParser {
     final previous = before.substring(before.lastIndexOf('\n') + 1).trim();
     // A separate speaker cue owns the following line, even at the ending.
     if (previous.endsWith(':') ||
-        RegExp(r'^[A-Z][A-Z .\-]+$').hasMatch(previous)) {
+        _nameRe('^$_nameStart[$_nameChars]+\$').hasMatch(previous)) {
       return text;
     }
     final after = text.substring(ending.end);
@@ -1013,18 +1026,15 @@ class ScriptParser {
     // Count lines matching each pattern
     // "NAME. dialogue" or "NAME: dialogue" or "NAME:"
     final standardCount =
-        RegExp(
-          r'^[A-Z][A-Z. ,]+[.:] \S',
-          multiLine: true,
+        _nameRe(
+          '^$_notNumberedHeading$_nameStart[$_nameChars,]+[.:] \\S',
         ).allMatches(rawText).length +
-        RegExp(
-          r'^[A-Z][A-Z ]+:\s*$',
-          multiLine: true,
+        _nameRe(
+          '^$_notNumberedHeading$_nameStart[$_nameChars]+:\\s*\$',
         ).allMatches(rawText).length;
 
-    final ownLineCount = RegExp(
-      r'^[A-Z][A-Z. ]+\.?\s*$',
-      multiLine: true,
+    final ownLineCount = _nameRe(
+      '^$_notNumberedHeading$_nameStart[$_nameChars]+\\.?\\s*\$',
     ).allMatches(rawText).length;
 
     // Title case: optionally indented capitalized word + period + space + text
@@ -1118,10 +1128,20 @@ class ScriptParser {
       }
 
       // 2. OCR garbage: no vowels in a 4+ letter name
-      final letters = name.replaceAll(RegExp(r'[^A-Za-z]'), '');
-      final vowels = letters.replaceAll(RegExp(r'[^AEIOUaeiou]'), '');
-      if (letters.length >= 4 && vowels.isEmpty) {
+      // An accented letter ("BJÖRN") may be the vowel.
+      final letters = name.replaceAll(_nameRe(r'\P{L}'), '');
+      if (RegExp(r'^[B-DF-HJ-NP-TV-Zb-df-hj-np-tv-z]{4,}$').hasMatch(letters)) {
         garbageCandidates.add(name);
+      }
+    }
+
+    // One name typed with a straight and with a curly apostrophe is one
+    // person, however often each spelling occurs.
+    for (final name in knownCharacters) {
+      final straight = name.replaceAll(RegExp('[’‘]'), "'");
+      if (straight != name && knownCharacters.contains(straight)) {
+        toAlias[name] = straight;
+        toRemove.add(name);
       }
     }
 
@@ -1154,6 +1174,8 @@ class ScriptParser {
         // MR. BENNET and MRS. BENNET are edit-distance 1 but are two PEOPLE —
         // never fuzzy-merge names that differ only in their title.
         if (_isConflictingTitleVariant(name, candidate)) continue;
+        // "SOLDIER 1" and "SOLDIER 2" are two roles, not a misread digit.
+        if (_differOnlyInNumber(name, candidate)) continue;
         // OCR rarely corrupts the leading capital; requiring it blocks
         // real-but-rare characters from vanishing into lookalikes (ANNE→JANE).
         if (name[0] != candidate[0]) continue;
@@ -1313,7 +1335,8 @@ class ScriptParser {
     // compositional cues — splitting those manufactured phantom characters
     // across the Cyrano corpus.
     if (name != name.toUpperCase()) return null;
-    if (name.contains(' ')) return null;
+    // "HORSE-COURSER" and "O'CONNELL" are written like this on purpose.
+    if (name.contains(RegExp(r"[ '’‘\-]"))) return null;
     final s = name.replaceAll(RegExp(r'[^A-Z]'), '');
     if (s.length < 10) return null;
 
@@ -1395,7 +1418,7 @@ class ScriptParser {
   /// Check if a string looks like a character name (ALL CAPS, 2+ chars).
   static bool _looksLikeCharacterName(String s) {
     if (s.length < 2) return false;
-    return RegExp(r'^[A-Z][A-Z. ]+$').hasMatch(s);
+    return _nameRe('^$_nameStart[$_nameChars]+\$').hasMatch(s);
   }
 
   /// True when [a] and [b] are the same surname under two DIFFERENT titles
@@ -1406,6 +1429,14 @@ class ScriptParser {
     final baseB = _stripTitle(b);
     if (baseA == null || baseB == null) return false;
     return baseA == baseB && a != b;
+  }
+
+  /// True for "SOLDIER 1" and "SOLDIER 2", "1ST WITCH" and "2ND WITCH".
+  static bool _differOnlyInNumber(String a, String b) {
+    final number = RegExp(r'\d+(?:ST|ND|RD|TH)?');
+    return number.hasMatch(a) &&
+        number.hasMatch(b) &&
+        a.replaceAll(number, '#') == b.replaceAll(number, '#');
   }
 
   /// Strip title prefix from a name, returning null if no title found.
