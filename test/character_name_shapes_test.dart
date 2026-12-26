@@ -740,6 +740,53 @@ Oswald. Regina (my sister) said so.
     );
   });
 
+  test('a telegram and a headline are no characters', () {
+    expect(
+      spoken('''
+ANNA. A telegram came:
+FATHER ILL. COME AT ONCE. MOTHER.
+BEN. Mine says:
+WAR IS OVER. Come home.
+ANNA. Dear me.
+BEN. Yes.
+ANNA. So.
+'''),
+      [
+        'ANNA: A telegram came: FATHER ILL. COME AT ONCE. MOTHER.',
+        'BEN: Mine says: WAR IS OVER. Come home.',
+        'ANNA: Dear me.',
+        'BEN: Yes.',
+        'ANNA: So.',
+      ],
+    );
+  });
+
+  test('no line of a speech is dropped', () {
+    expect(
+      spoken('''
+РОМЕО. Но что за блеск я вижу
+на балконе?
+ANNA. I do not know if
+I
+want to do it or
+no
+| x
+but I do.
+РОМЕО. Она сказала
+что-то.
+ANNA. Oh.
+РОМЕО. О.
+'''),
+      [
+        'РОМЕО: Но что за блеск я вижу на балконе?',
+        'ANNA: I do not know if I want to do it or no but I do.',
+        'РОМЕО: Она сказала что-то.',
+        'ANNA: Oh.',
+        'РОМЕО: О.',
+      ],
+    );
+  });
+
   group('more ways to write a name', () {
     test('a number sign, initials, a title in small letters, an ampersand', () {
       expect(

@@ -165,6 +165,7 @@ class ScriptParser {
     // Auto-detect the script format
     _format = _detectFormat(rawText);
 
+    _beforeShout.clear();
     // First pass: detect character names from the text
     _detectCharacters(rawText);
 
@@ -1053,6 +1054,8 @@ class ScriptParser {
         .any((part) => RegExp(r'\d+').allMatches(part).length > 1)) {
       return;
     }
+    // A sentence: "WAR IS OVER"
+    if (RegExp(r'\s(?:IS|ARE|WAS|WERE|HAS|HAVE|NOT)\b').hasMatch(name)) return;
     // A publisher: "METHUEN & CO."
     if (RegExp(r'& (?:CO|SONS?)\b').hasMatch(name)) return;
 
@@ -1079,7 +1082,10 @@ class ScriptParser {
       // finds the character, "MKS" alone would be a new one.
       if (_misreadTitleRe.hasMatch(speaker)) {
         knownCharacters.add(name);
-      } else if (!speaker.contains(',')) {
+      } else if (!speaker.contains(',') &&
+          (!speaker.contains(' ') || !_beforeShout.add(speaker))) {
+        // "FATHER ILL. COME AT ONCE." is a telegram: two words count as a
+        // name when they stand there twice.
         _addCharacterCandidate(speaker);
       }
       return;
@@ -1088,6 +1094,7 @@ class ScriptParser {
     knownCharacters.add(name);
   }
 
+  final _beforeShout = <String>{};
   static final _misreadTitleRe = RegExp(r'^(?:M[^AEIOUY ]{1,2}|[^AEIOUY ]R[S5])$');
 
   /// Strip markdown bold/italic markers so character names parse correctly.
@@ -2118,6 +2125,16 @@ class ScriptParser {
     ).hasMatch(line);
   }
 
+  static final _letterRe = RegExp(r'\p{L}', unicode: true);
+
+  /// The last word of a sentence can stand alone on its line. Anything else of
+  /// one or two letters is what text recognition makes of a speck.
+  static final _shortWordRe = RegExp(
+    r'^(?:[ioa]|am|an|as|at|be|by|do|go|he|if|in|is|it|me|my|no|of|oh|on|or|so'
+    r'|to|up|us|we|[^\P{L}\x00-\x7f]{1,2})$',
+    caseSensitive: false,
+    unicode: true,
+  );
   static final _letterOrDigitRe = RegExp(r'[\p{L}\p{N}]', unicode: true);
 
   /// Whether [line], which starts with a bracket, is directions and nothing
@@ -2728,7 +2745,9 @@ class ScriptParser {
 
       // Continuation of current dialogue
       if (currentCharacter.isNotEmpty && dialogueParts.isNotEmpty) {
-        if (cleaned.length > 2 && RegExp(r'[a-zA-Z]').hasMatch(cleaned)) {
+        if (cleaned.length > 2
+            ? _letterRe.hasMatch(cleaned)
+            : _shortWordRe.hasMatch(cleaned)) {
           dialogueParts.add(cleaned);
         }
         continue;
