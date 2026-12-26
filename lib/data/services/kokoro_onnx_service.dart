@@ -7,6 +7,7 @@ import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart' as crypto;
 import 'package:ffi/ffi.dart' as pkg_ffi;
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:path_provider/path_provider.dart';
 import 'package:sherpa_onnx/sherpa_onnx.dart' as sherpa;
 
@@ -30,15 +31,38 @@ import 'model_manager.dart';
 /// polls — without this, restart/skip taps piled up full-length syntheses of
 /// lines nobody would hear (measured: 11 s of silence from two stale synths).
 class KokoroOnnxService {
-  KokoroOnnxService._();
+  KokoroOnnxService._() : _spawnForTesting = null;
   static final instance = KokoroOnnxService._();
+
+  /// A service whose isolate is started by [spawn] instead of from the
+  /// downloaded model.
+  @visibleForTesting
+  KokoroOnnxService.forTesting(KokoroIsolateSpawner spawn)
+    : _spawnForTesting = spawn;
+
+  final KokoroIsolateSpawner? _spawnForTesting;
 
   final _dlog = DebugLogService.instance;
 
-  Isolate? _isolate;
   SendPort? _toIsolate;
-  StreamSubscription? _sub;
   Future<bool>? _starting;
+
+  /// Completes when the current isolate, or the last one, has ended. Only then
+  /// is its model out of memory.
+  Future<void>? _ended;
+
+  /// How long to wait for that: the sentence being synthesized is finished
+  /// first.
+  static const _endTimeout = Duration(seconds: 10);
+
+  /// Restarts since the last finished synthesis. Capped, so a model that
+  /// kills its isolate every time cannot loop.
+  var _restarts = 0;
+  static const _maxRestarts = 2;
+
+  /// True while a replacement for a dead isolate loads. Lines being spoken
+  /// now use the system voice instead of waiting for it.
+  var _recovering = false;
 
   final _queue = <_Req>[];
   _Req? _inFlight;
@@ -48,8 +72,7 @@ class KokoroOnnxService {
   /// side. macOS service tests await this to know a queued request is no
   /// longer merely pending.
   final _generationStarted = StreamController<void>.broadcast(sync: true);
-  Future<void> get nextGenerationStarted =>
-      _generationStarted.stream.first;
+  Future<void> get nextGenerationStarted => _generationStarted.stream.first;
 
   /// Native flag shared with the isolate's generate callback: any request
   /// whose seq is below this value aborts. Process-wide memory — the only
@@ -108,103 +131,147 @@ class KokoroOnnxService {
     f = _start().whenComplete(() {
       // Only clear our own registration — stop() may have already replaced
       // it with a fresh start that must not be wiped by this doomed one.
-      if (identical(_starting, f)) _starting = null;
+      if (identical(_starting, f)) {
+        _starting = null;
+        // Requests are accepted while the engine loads. If it did not come
+        // up, nothing else will ever answer them.
+        if (_toIsolate == null) _failPending();
+      }
     });
     return _starting = f;
   }
 
+  void _failPending() {
+    final inFlight = _inFlight;
+    _inFlight = null;
+    if (inFlight != null && !inFlight.completer.isCompleted) {
+      inFlight.completer.complete(null);
+    }
+    for (final req in _queue) {
+      if (!req.completer.isCompleted) req.completer.complete(null);
+    }
+    _queue.clear();
+  }
+
+  /// The isolate ended without being asked to. Everything waiting on it is
+  /// answered (callers fall back to the system voice) and a new one is
+  /// started in the background.
+  void _onIsolateDied(int epoch, Completer<bool> ready) {
+    if (epoch != _epoch) return;
+    _dlog.logError(
+      LogCategory.tts,
+      'KokoroOnnx: synthesis isolate died — failing pending requests',
+    );
+    final wasReady = ready.isCompleted;
+    _epoch++; // late messages from the dead isolate no longer count
+    _toIsolate = null;
+    _failPending();
+    if (!ready.isCompleted) ready.complete(false);
+    if (!wasReady || _restarts >= _maxRestarts) return;
+    _restarts++;
+    _recovering = true;
+    _starting = null;
+    unawaited(ensureStarted().whenComplete(() => _recovering = false));
+  }
+
+  /// False when the isolate is still busy after [_endTimeout]. It then ends by
+  /// itself later.
+  Future<bool> _waitForEnd() async {
+    try {
+      await _ended?.timeout(_endTimeout);
+      return true;
+    } on TimeoutException {
+      return false;
+    }
+  }
+
   Future<bool> _start() async {
     final epoch = _epoch;
-    final paths = await ModelManager.instance.getKokoroPaths();
-    if (paths == null) {
+    // Two models in memory at once is more than a small phone has.
+    await _waitForEnd();
+    if (epoch != _epoch) return false;
+    final spawn = _spawnForTesting ?? await _modelSpawner();
+    if (epoch != _epoch) return false;
+    if (spawn == null) {
       _dlog.log(LogCategory.tts, 'KokoroOnnx: model not downloaded');
       return false;
     }
-    final tmpDir = (await getTemporaryDirectory()).path;
 
     final fromIsolate = ReceivePort();
+    final exitPort = ReceivePort();
+    final errorPort = ReceivePort();
     final ready = Completer<bool>();
-    late final Isolate spawned;
+    final ended = Completer<void>();
+    _ended = ended.future;
+    void end() {
+      fromIsolate.close();
+      exitPort.close();
+      errorPort.close();
+      ended.complete();
+    }
+
+    errorPort.listen(
+      (error) => _dlog.logError(
+        LogCategory.tts,
+        'KokoroOnnx: isolate error',
+        error is List && error.isNotEmpty ? error.first : error,
+      ),
+    );
+    // The data port says nothing: it stays open when the isolate at the other
+    // end dies.
+    exitPort.listen((_) {
+      end();
+      _onIsolateDied(epoch, ready);
+      if (!ready.isCompleted) ready.complete(false);
+    });
+
+    fromIsolate.listen((msg) {
+      if (epoch != _epoch) {
+        // Stopped before it could be told to end.
+        if (msg is SendPort) msg.send(_dispose);
+        return;
+      }
+      if (msg is SendPort) {
+        _toIsolate = msg;
+      } else if (msg is Map) {
+        if (msg['ready'] == true && !ready.isCompleted) {
+          ready.complete(true);
+        } else if (msg.containsKey('initError')) {
+          _dlog.logError(LogCategory.tts, 'KokoroOnnx: ${msg['initError']}');
+          if (!ready.isCompleted) ready.complete(false);
+        } else if (msg.containsKey('seq')) {
+          final req = _inFlight;
+          _inFlight = null;
+          if (req != null && req.seq == msg['seq']) {
+            if (msg.containsKey('error')) {
+              _dlog.logError(
+                LogCategory.tts,
+                'KokoroOnnx synth failed: ${msg['error']}',
+              );
+              req.completer.complete(null);
+            } else if (msg['aborted'] == true) {
+              req.completer.complete(null);
+            } else {
+              _restarts = 0;
+              req.completer.complete(msg['path'] as String?);
+            }
+          }
+          _pump();
+        }
+      }
+    });
+
     try {
-      spawned = await Isolate.spawn(
-        _isolateMain,
-        _IsolateArgs(
-          sendPort: fromIsolate.sendPort,
-          model: paths.model,
-          voices: paths.voices,
-          tokens: paths.tokens,
-          dataDir: paths.dataDir,
-          lexicon: paths.lexicon,
-          tmpDir: tmpDir,
-          cancelBelowAddr: _cancelBelow.address,
-        ),
+      await spawn(
+        fromIsolate.sendPort,
+        onExit: exitPort.sendPort,
+        onError: errorPort.sendPort,
       );
     } catch (e) {
       _dlog.logError(LogCategory.tts, 'KokoroOnnx: isolate spawn failed', e);
-      fromIsolate.close();
+      end();
       return false;
     }
-    if (epoch != _epoch) {
-      // stop() ran while we were loading — this instance is orphaned.
-      spawned.kill(priority: Isolate.immediate);
-      fromIsolate.close();
-      return false;
-    }
-    _isolate = spawned;
-
-    _sub = fromIsolate.listen(
-      (msg) {
-        if (epoch != _epoch) return; // stopped since — ignore everything
-        if (msg is SendPort) {
-          _toIsolate = msg;
-        } else if (msg is Map) {
-          if (msg['ready'] == true && !ready.isCompleted) {
-            ready.complete(true);
-          } else if (msg.containsKey('initError')) {
-            _dlog.logError(LogCategory.tts, 'KokoroOnnx: ${msg['initError']}');
-            if (!ready.isCompleted) ready.complete(false);
-          } else if (msg.containsKey('seq')) {
-            final req = _inFlight;
-            _inFlight = null;
-            if (req != null && req.seq == msg['seq']) {
-              if (msg.containsKey('error')) {
-                _dlog.logError(
-                  LogCategory.tts,
-                  'KokoroOnnx synth failed: ${msg['error']}',
-                );
-                req.completer.complete(null);
-              } else if (msg['aborted'] == true) {
-                req.completer.complete(null);
-              } else {
-                req.completer.complete(msg['path'] as String?);
-              }
-            }
-            _pump();
-          }
-        }
-      },
-      onDone: () {
-        // The isolate died on its own (native crash in sherpa, OS kill): the
-        // port stream just ends. Without this, every in-flight and queued
-        // synthesize() awaits its completer forever and TTS silently hangs.
-        if (epoch != _epoch) return;
-        _dlog.logError(
-          LogCategory.tts,
-          'KokoroOnnx: synthesis isolate died — failing pending requests',
-        );
-        final inFlight = _inFlight;
-        _inFlight = null;
-        if (inFlight != null && !inFlight.completer.isCompleted) {
-          inFlight.completer.complete(null);
-        }
-        for (final req in _queue) {
-          if (!req.completer.isCompleted) req.completer.complete(null);
-        }
-        _queue.clear();
-        _toIsolate = null;
-        if (!ready.isCompleted) ready.complete(false);
-      },
-    );
 
     // Model load reads ~180 MB from disk — allow a slow first open (cold
     // flash on a low-end phone, or an emulator's qcow, can exceed a minute).
@@ -221,6 +288,27 @@ class KokoroOnnxService {
       _pump();
     }
     return ok;
+  }
+
+  Future<KokoroIsolateSpawner?> _modelSpawner() async {
+    final paths = await ModelManager.instance.getKokoroPaths();
+    if (paths == null) return null;
+    final tmpDir = (await getTemporaryDirectory()).path;
+    return (toService, {required onExit, required onError}) => Isolate.spawn(
+      _isolateMain,
+      _IsolateArgs(
+        sendPort: toService,
+        model: paths.model,
+        voices: paths.voices,
+        tokens: paths.tokens,
+        dataDir: paths.dataDir,
+        lexicon: paths.lexicon,
+        tmpDir: tmpDir,
+        cancelBelowAddr: _cancelBelow.address,
+      ),
+      onExit: onExit,
+      onError: onError,
+    );
   }
 
   /// Synthesize [text] to a 24 kHz WAV; returns its path, or null on failure
@@ -262,7 +350,7 @@ class KokoroOnnxService {
       return cachePath;
     }
 
-    if (_toIsolate == null && _starting == null) {
+    if (_toIsolate == null && (_starting == null || (urgent && _recovering))) {
       return null;
     }
     final req = _Req(
@@ -389,26 +477,42 @@ class KokoroOnnxService {
     });
   }
 
-  /// Tear down the isolate and fail any in-flight requests.
+  static const _dispose = {'cmd': 'dispose'};
+
+  /// End the isolate and fail any in-flight requests. Returns once the model
+  /// is out of memory.
+  ///
+  /// The isolate frees the model and then ends by itself. It must never be
+  /// killed: that overtakes the request to dispose, and the native memory is
+  /// then lost for as long as the app runs.
   Future<void> stop() async {
     _epoch++;
     _starting = null;
-    _toIsolate?.send(const {'cmd': 'dispose'});
+    _cancelBelow.value = _nextSeq; // nobody will hear the running line
+    _toIsolate?.send(_dispose);
     _toIsolate = null;
-    await _sub?.cancel();
-    _sub = null;
-    _isolate?.kill(priority: Isolate.beforeNextEvent);
-    _isolate = null;
-    _inFlight?.completer.complete(null);
-    _inFlight = null;
-    for (final q in _queue) {
-      q.completer.complete(null);
-    }
-    _queue.clear();
+    _recovering = false;
+    _restarts = 0;
+    _failPending();
     // _cancelBelow is intentionally never freed: the singleton lives for the
     // process, and a freed pointer with a live isolate would be a use-after-free.
+    if (!await _waitForEnd()) {
+      _dlog.logError(
+        LogCategory.tts,
+        'KokoroOnnx: the engine is still busy, its memory is freed later',
+      );
+    }
   }
 }
+
+/// Starts the synthesis isolate, which must send its command port and then
+/// `{'ready': true}` to [toService].
+typedef KokoroIsolateSpawner =
+    Future<Isolate> Function(
+      SendPort toService, {
+      required SendPort onExit,
+      required SendPort onError,
+    });
 
 class _Req {
   _Req({
@@ -475,6 +579,7 @@ Future<void> _isolateMain(_IsolateArgs args) async {
     );
   } catch (e) {
     args.sendPort.send({'initError': 'OfflineTts init failed: $e'});
+    commands.close(); // or the isolate would never end
     return;
   }
   args.sendPort.send(const {'ready': true});

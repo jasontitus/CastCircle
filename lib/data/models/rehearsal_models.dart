@@ -13,6 +13,11 @@ class RehearsalSession {
   final List<LineAttempt> lineAttempts;
   final String rehearsalMode; // 'sceneReadthrough' or 'cuePractice'
 
+  /// Set when the actor left before the end: the line they had reached,
+  /// counted from 1, and how many lines the scene has.
+  final int? stoppedAtLine;
+  final int? sceneLineCount;
+
   const RehearsalSession({
     required this.id,
     required this.productionId,
@@ -26,6 +31,8 @@ class RehearsalSession {
     required this.averageMatchScore,
     required this.lineAttempts,
     required this.rehearsalMode,
+    this.stoppedAtLine,
+    this.sceneLineCount,
   });
 
   Duration get duration => endedAt.difference(startedAt);
@@ -33,9 +40,13 @@ class RehearsalSession {
   double get completionRate =>
       totalLines > 0 ? completedLines / totalLines : 0.0;
 
-  /// Lines the actor struggled with (below threshold).
-  List<LineAttempt> get struggledLines =>
-      lineAttempts.where((a) => a.bestScore < 0.7).toList();
+  /// Whether speech recognition checked any line.
+  bool get isScored => lineAttempts.any((a) => a.scored);
+
+  /// Lines the actor struggled with (below threshold, or prompted).
+  List<LineAttempt> get struggledLines => lineAttempts
+      .where((a) => a.scored && (a.bestScore < 0.7 || a.prompted))
+      .toList();
 }
 
 /// Record of an actor's attempt at a single line.
@@ -45,6 +56,8 @@ class LineAttempt {
   final int attemptCount; // how many tries before advancing
   final double bestScore; // best match score achieved
   final bool skipped; // manually advanced without matching
+  final bool prompted; // was shown or read some of the line first
+  final bool scored; // false when nothing was listening for the words
 
   const LineAttempt({
     required this.lineId,
@@ -52,5 +65,7 @@ class LineAttempt {
     required this.attemptCount,
     required this.bestScore,
     required this.skipped,
+    this.prompted = false,
+    this.scored = true,
   });
 }

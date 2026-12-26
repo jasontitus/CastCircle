@@ -209,6 +209,26 @@ void main() {
     },
   );
 
+  test('discarding an upload that is a current take is told apart', () async {
+    Future<void> discard(String message) =>
+        _service(
+          (_) async =>
+              _json({'code': 'P0001', 'message': message}, statusCode: 400),
+        ).discardRecordingUpload(
+          productionId: productionId,
+          lineId: lineId,
+          userId: '77777777-7777-4777-8777-777777777777',
+          audioUrl:
+              'http://127.0.0.1:54321/storage/v1/object/public/recordings/'
+              '$productionId/Viola/$lineId/take.m4a',
+        );
+    await expectLater(
+      discard('Referenced recording objects cannot be discarded'),
+      throwsA(isA<RecordingInUseException>()),
+    );
+    await expectLater(discard('Else'), throwsA(isA<PostgrestException>()));
+  });
+
   test('storage failure remains queued and succeeds on retry', () async {
     const userId = '77777777-7777-4777-8777-777777777777';
     const cleanupId = '88888888-8888-4888-8888-888888888888';
@@ -270,9 +290,6 @@ void main() {
       const userId = '77777777-7777-4777-8777-777777777777';
       const cleanupId = '88888888-8888-4888-8888-888888888888';
       final oldObjectName = '$productionId/Lady Macbeth/$lineId/old.m4a';
-      final oldUrl =
-          'http://127.0.0.1:54321/storage/v1/object/public/recordings/'
-          '$productionId/Lady%20Macbeth/$lineId/old.m4a';
       final newUrl =
           'http://127.0.0.1:54321/storage/v1/object/public/recordings/'
           '$productionId/Lady%20Macbeth/%E7%8E%8B/$lineId/new.m4a';
@@ -281,8 +298,6 @@ void main() {
       var acknowledgements = 0;
       final service = _service((request) async {
         switch (request.url.path) {
-          case '/rest/v1/recordings':
-            return _json({'audio_url': metadataCalls == 0 ? oldUrl : newUrl});
           case '/rest/v1/rpc/save_recording_metadata':
             metadataCalls++;
             final body = jsonDecode(request.body) as Map<String, dynamic>;
@@ -290,10 +305,9 @@ void main() {
               body['p_object_name'],
               '$productionId/Lady Macbeth/王/$lineId/new.m4a',
             );
-            if (metadataCalls == 1) {
-              expect(body['p_previous_audio_url'], oldUrl);
-              expect(body['p_previous_object_name'], oldObjectName);
-            }
+            // The server looks up the take being replaced itself.
+            expect(body['p_previous_audio_url'], isNull);
+            expect(body['p_previous_object_name'], isNull);
             return _json({'saved': true});
           case '/rest/v1/rpc/claim_recording_cleanup':
             return _json([
@@ -373,6 +387,63 @@ void main() {
       '/rest/v1/rpc/claim_recording_cleanup',
       '/storage/v1/object/recordings',
     ]);
+  });
+
+  test('password reset asks for a link that a web page can use', () async {
+    final requests = <http.Request>[];
+    final service = _service((request) async {
+      fail('The signed-in client must not send it: ${request.url}');
+    });
+
+    await http.runWithClient(
+      () => service.sendPasswordReset('actor@example.com'),
+      () => MockClient((request) async {
+        requests.add(request);
+        return _json({});
+      }),
+    );
+
+    final request = requests.single;
+    expect(request.method, 'POST');
+    expect(request.url.path, '/auth/v1/recover');
+    expect(
+      request.url.queryParameters['redirect_to'],
+      SupabaseService.passwordResetUrl,
+    );
+    expect(request.headers['apikey'], 'local-test-key');
+    final body = jsonDecode(request.body) as Map<String, dynamic>;
+    expect(body['email'], 'actor@example.com');
+    // A challenge would tie the link to this app (PKCE).
+    expect(body['code_challenge'], isNull);
+    expect(body['code_challenge_method'], isNull);
+  });
+
+  test('a file that cannot be deleted does not hold up the others', () async {
+    final removed = <String>[];
+    final service = _service((request) async {
+      switch (request.url.path) {
+        case '/rest/v1/rpc/claim_recording_cleanup':
+          return _json([
+            {'id': 'stuck', 'object_name': 'p/lines/a/1.m4a'},
+            {'id': 'fine', 'object_name': 'p/lines/b/2.m4a'},
+          ]);
+        case '/storage/v1/object/recordings':
+          return _json([]);
+        case '/rest/v1/rpc/complete_recording_cleanup':
+          final id = (jsonDecode(request.body) as Map)['p_cleanup_id'];
+          if (id == 'fine') removed.add(id as String);
+          // The server answers false while the file is still in Storage.
+          return _json(id == 'fine');
+        default:
+          fail('Unexpected request: ${request.url}');
+      }
+    });
+
+    await expectLater(
+      service.flushRecordingCleanup(productionId: productionId, userId: 'u'),
+      throwsStateError,
+    );
+    expect(removed, ['fine']);
   });
 
   test('voice preset update requires an acknowledged production row', () async {

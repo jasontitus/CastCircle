@@ -22,6 +22,23 @@ import 'perf_service.dart';
 import 'paddle_ocr_channel.dart';
 import 'vision_ocr_channel.dart';
 
+/// Reading the PDF worked, but there was nothing on its pages to read.
+class NoTextInPdfException implements Exception {
+  const NoTextInPdfException();
+
+  @override
+  String toString() => 'No text found in the PDF';
+}
+
+/// One run of [ScriptImportService.importFromPdf].
+class _PdfImport {
+  bool cancelled = false;
+
+  void throwIfCancelled() {
+    if (cancelled) throw const OcrCancelledException('import');
+  }
+}
+
 /// Service to import scripts from PDF or text files.
 class ScriptImportService {
   ScriptImportService();
@@ -38,10 +55,14 @@ class ScriptImportService {
   String? _activeOcrRequestId;
   Future<void> Function()? _cancelActiveOcr;
 
-  /// Cancel the native whole-PDF OCR request currently owned by this service.
-  /// A completed/no-op request is harmless; cancellation never starts a
-  /// fallback engine.
+  _PdfImport? _activeImport;
+
+  /// Stop the PDF import that is running. Its [importFromPdf] then throws
+  /// [OcrCancelledException], and no further page is read, whichever engine
+  /// was at work. Cancelling when nothing runs is harmless; cancellation
+  /// never starts a fallback engine.
   Future<void> cancelActiveOcr() async {
+    _activeImport?.cancelled = true;
     await _cancelActiveOcr?.call();
   }
 
@@ -140,18 +161,25 @@ class ScriptImportService {
       throw ArgumentError('Provide at most one completed PDF OCR result');
     }
     lastImportFailedPages = 0;
-    return PerfService.instance.measure(
-      'pdf_import',
-      () => _importFromPdfInner(
-        pdfPath,
-        completedPaddleOcr: completedPaddleOcr,
-        completedVisionOcr: completedVisionOcr,
-      ),
-    );
+    final run = _activeImport = _PdfImport();
+    return PerfService.instance
+        .measure(
+          'pdf_import',
+          () => _importFromPdfInner(
+            pdfPath,
+            run,
+            completedPaddleOcr: completedPaddleOcr,
+            completedVisionOcr: completedVisionOcr,
+          ),
+        )
+        .whenComplete(() {
+          if (identical(_activeImport, run)) _activeImport = null;
+        });
   }
 
   Future<ParsedScript> _importFromPdfInner(
-    String pdfPath, {
+    String pdfPath,
+    _PdfImport run, {
     PaddlePdfResult? completedPaddleOcr,
     VisionPdfResult? completedVisionOcr,
   }) async {
@@ -180,6 +208,7 @@ class ScriptImportService {
               () => _parsePdfKitPages(perPage, title),
             );
 
+            run.throwIfCancelled();
             if (_isGoodParse(nativeResult)) {
               debugPrint(
                 'PDF import: Using PDFKit result '
@@ -196,18 +225,23 @@ class ScriptImportService {
             );
           }
         }
+      } on OcrCancelledException {
+        rethrow;
       } catch (e) {
         debugPrint('PDF import: PDFKit extraction failed ($e), trying OCR...');
       }
+      run.throwIfCancelled();
     }
 
     // Strategy 2: OCR pipeline (or mapping of a supplied completed result).
     final ocrResult = await _importFromPdfOcr(
       pdfPath,
+      run,
       title: title,
       completedPaddleOcr: completedPaddleOcr,
       completedVisionOcr: completedVisionOcr,
     );
+    run.throwIfCancelled();
     return await _scoreConfidence(ocrResult);
   }
 
@@ -315,35 +349,84 @@ class ScriptImportService {
     return t.replaceAll(RegExp(r'\s+'), ' ').trim();
   }
 
-  /// Detect running headers/footers across an OCR'd document: text that
+  static final _pageNumberRe = RegExp(r'^\W*\d+\W*$');
+
+  /// The indexes of the lines with text, without page numbers that stand alone.
+  static List<int> _textLines(List<PaddleTextBlock> lines) => [
+    for (final (i, line) in lines.indexed)
+      if (line.text.trim().isNotEmpty && !_pageNumberRe.hasMatch(line.text)) i,
+  ];
+
+  static bool _isInCapitals(String text) =>
+      text == text.toUpperCase() && text != text.toLowerCase();
+
+  /// Whether the header at [at] has the number of the page in it or beside it.
+  static bool _hasPageNumber(List<PaddleTextBlock> lines, int at) =>
+      RegExp(r'^\s*\d+\s|\s\d+\s*$').hasMatch(lines[at].text) ||
+      (at > 0 && _pageNumberRe.hasMatch(lines[at - 1].text)) ||
+      (at + 1 < lines.length && _pageNumberRe.hasMatch(lines[at + 1].text));
+
+  /// Find running headers/footers across an OCR'd document: text that
   /// consistently occupies the FIRST or LAST line slot on at least half the
   /// pages (e.g. a repeated "Jon Jory" credit or the play title). Character cues
   /// don't reliably land in the same boundary slot across pages, so they're not
-  /// flagged. Returns the set of furniture keys to strip. No-op for <3 pages.
-  static Set<String> _detectRunningFurniture(List<PaddlePage> pages) {
-    if (pages.length < 3) return {};
-    final firstCounts = <String, int>{};
-    final lastCounts = <String, int>{};
-    for (final page in pages) {
-      final texts = page.lines
-          .map((l) => l.text.trim())
-          .where((t) => t.isNotEmpty)
-          .toList();
-      if (texts.isEmpty) continue;
-      final fk = _furnitureKey(texts.first);
-      final lk = _furnitureKey(texts.last);
-      if (fk.length >= 3) firstCounts[fk] = (firstCounts[fk] ?? 0) + 1;
-      if (lk.length >= 3) lastCounts[lk] = (lastCounts[lk] ?? 0) + 1;
-    }
+  /// flagged. No-op for <3 pages.
+  ///
+  /// Returns the lines to drop on each page. Text that stands inside the pages
+  /// too, like the name in a play called "HAMLET", is a cue there, so it is
+  /// only dropped in that slot, and only with a page number where the header
+  /// has one. Other headers can have a speck or a note above them.
+  static List<Set<int>> _runningFurniture(List<List<PaddleTextBlock>> pages) {
+    final result = [for (final _ in pages) <int>{}];
+    if (pages.length < 3) return result;
     final threshold = (pages.length * 0.5).ceil().clamp(3, pages.length);
-    final furniture = <String>{};
-    firstCounts.forEach((k, v) {
-      if (v >= threshold) furniture.add(k);
-    });
-    lastCounts.forEach((k, v) {
-      if (v >= threshold) furniture.add(k);
-    });
-    return furniture;
+    final texts = [for (final lines in pages) _textLines(lines)];
+    const reach = 3;
+
+    for (final isHeader in [true, false]) {
+      // From the edge of the page inwards.
+      final slots = [for (final t in texts) isHeader ? t : t.reversed.toList()];
+      final onEdge = <String, List<(int page, int line)>>{};
+      for (final (page, slot) in slots.indexed) {
+        if (slot.isEmpty) continue;
+        final key = _furnitureKey(pages[page][slot.first].text);
+        if (key.length < 3) continue;
+        (onEdge[key] ??= []).add((page, slot.first));
+      }
+      for (final MapEntry(:key, value: places) in onEdge.entries) {
+        // "ACT 1" and "ACT 2" have the same key, and one of them starts the
+        // act. The parser knows a heading that is only printed again.
+        if (places.length < threshold ||
+            RegExp(r'^(?:act|scene)\b').hasMatch(key)) {
+          continue;
+        }
+        final capitals = places
+            .where((p) => _isInCapitals(pages[p.$1][p.$2].text))
+            .length;
+        bool isSame(String text) =>
+            _furnitureKey(text) == key &&
+            _isInCapitals(text) == (capitals * 2 > places.length);
+        final isAlsoInside = [
+          for (final (page, slot) in slots.indexed)
+            for (final line in slot.skip(reach))
+              if (isSame(pages[page][line].text)) line,
+        ].isNotEmpty;
+        final isNumbered =
+            places.where((p) => _hasPageNumber(pages[p.$1], p.$2)).length * 5 >=
+            places.length * 4;
+        for (final (page, slot) in slots.indexed) {
+          for (final line in slot.take(isAlsoInside ? 1 : reach)) {
+            final lines = pages[page];
+            if (!isSame(lines[line].text)) continue;
+            if (isAlsoInside && isNumbered && !_hasPageNumber(lines, line)) {
+              continue;
+            }
+            result[page].add(line);
+          }
+        }
+      }
+    }
+    return result;
   }
 
   /// If the page has a distinct, tightly-clustered narrow far-left column
@@ -373,11 +456,62 @@ class ScriptImportService {
     return cutoff;
   }
 
+  static bool _isInMargin(PaddleTextBlock line, double? cutoff) =>
+      cutoff != null && line.width < 0.30 && line.left < cutoff;
+
+  /// Whether the narrow column at the left edge holds the names of the
+  /// speakers, with their speeches beside it, and no notes or line numbers:
+  /// they are in capitals, or the same few come back all the time.
+  ///
+  /// So are "PAUSE" and "X DL" in a marked-up copy, but there the [body] has
+  /// the names: "ANNA. Good day." or "ANNA" on a line of its own.
+  static bool _isNameColumn(Iterable<String> column, Iterable<String> body) {
+    final texts = [
+      for (final t in column)
+        if (_isMarginText(t))
+          t.trim().toLowerCase().replaceFirst(RegExp(r'[.:]$'), ''),
+    ];
+    if (texts.length < 4) return false;
+    final named = <String, int>{};
+    final nameRe = RegExp(
+      r"^(\p{Lu}[\p{L}\p{M}\d.'’\-]*(?: \p{Lu}[\p{L}\p{M}\d.'’\-]*){0,3}?)"
+      r'\s*(?:\([^)]*\)?)?(?:[.:]\s|[.:]?$)',
+      unicode: true,
+    );
+    for (final line in body) {
+      final name = nameRe.firstMatch(line.trim())?.group(1)?.toLowerCase();
+      if (name != null) named[name] = (named[name] ?? 0) + 1;
+    }
+    final cues = named.values.where((n) => n > 2).fold(0, (a, b) => a + b);
+    if (cues * 2 >= texts.length) return false;
+    final counts = <String, int>{};
+    for (final t in texts) {
+      counts[t] = (counts[t] ?? 0) + 1;
+    }
+    final repeated = texts.where((t) => counts[t]! > 2).length;
+    final inCapitals = column
+        .where(_isMarginText)
+        .where(
+          (t) => RegExp(
+            r"^\p{Lu}[\p{Lu}\p{M} .,'’‘\-]{2,}:?$",
+            unicode: true,
+          ).hasMatch(t.trim()),
+        )
+        .length;
+    return repeated * 2 >= texts.length || inCapitals >= texts.length * 0.8;
+  }
+
+  /// Letters, and not Folger's "FTLN 0123".
+  static bool _isMarginText(String text) =>
+      RegExp(r'\p{L}{2}', unicode: true).hasMatch(text) &&
+      !RegExp(r'^\W*FTLN\b').hasMatch(text);
+
   /// OCR-based PDF import pipeline.
   /// Renders each page to an image, runs text recognition,
   /// and maps per-line OCR confidence back onto parsed ScriptLines.
   Future<ParsedScript> _importFromPdfOcr(
-    String pdfPath, {
+    String pdfPath,
+    _PdfImport run, {
     required String title,
     PaddlePdfResult? completedPaddleOcr,
     VisionPdfResult? completedVisionOcr,
@@ -416,31 +550,54 @@ class ScriptImportService {
       } finally {
         finishPaddle();
       }
+      // Also when the engine was missing or finished just before the cancel.
+      run.throwIfCancelled();
     }
 
     if (paddleResult != null) {
       failedPages = paddleResult.failedPages;
+      // Left-margin handwritten annotations (a marked-up script's director
+      // notes) sit in a narrow column well left of the dialogue body — drop
+      // them so they don't interleave line-by-line with the dialogue. Only
+      // where one is clearly detected on the page, so scripts without one lose
+      // nothing, and not when the column is the names of the speakers.
+      final cutoffs = [
+        for (final page in paddleResult.pages) _marginCutoff(page.lines),
+      ];
+      final hasNameColumn = _isNameColumn(
+        [
+          for (final (i, page) in paddleResult.pages.indexed)
+            for (final line in page.lines)
+              if (_isInMargin(line, cutoffs[i])) line.text,
+        ],
+        [
+          for (final (i, page) in paddleResult.pages.indexed)
+            for (final line in page.lines)
+              if (!_isInMargin(line, cutoffs[i])) line.text,
+        ],
+      );
+      final pages = [
+        for (final (i, page) in paddleResult.pages.indexed)
+          [
+            for (final line in page.lines)
+              if (!_isInMargin(line, cutoffs[i]) ||
+                  (hasNameColumn && _isMarginText(line.text)))
+                line,
+          ],
+      ];
       // Running headers/footers (e.g. a "Jon Jory" credit or the title repeated
       // at the bottom/top of every page) otherwise leak in as bogus lines — the
       // parser's noise patterns only catch the ones that include a page number.
-      final furniture = _detectRunningFurniture(paddleResult.pages);
+      final furniture = _runningFurniture(pages);
+      final furnitureTexts = <String>{};
       var strippedFurniture = 0;
       var strippedMargin = 0;
-      for (final page in paddleResult.pages) {
-        // Only strip a margin column when one is clearly detected on this page,
-        // so scripts without one lose nothing.
-        final marginCutoff = _marginCutoff(page.lines);
-        for (final line in page.lines) {
-          // Left-margin handwritten annotations (a marked-up script's director
-          // notes) sit in a narrow column well left of the dialogue body — drop
-          // them so they don't interleave line-by-line with the dialogue.
-          if (marginCutoff != null &&
-              line.width < 0.30 &&
-              line.left < marginCutoff) {
-            strippedMargin++;
-            continue;
-          }
-          if (furniture.contains(_furnitureKey(line.text))) {
+      for (final (i, page) in paddleResult.pages.indexed) {
+        final lines = pages[i];
+        strippedMargin += page.lines.length - lines.length;
+        for (final (at, line) in lines.indexed) {
+          if (furniture[i].contains(at)) {
+            furnitureTexts.add(_furnitureKey(line.text));
             strippedFurniture++;
             continue; // drop running header/footer
           }
@@ -461,7 +618,8 @@ class ScriptImportService {
         'stripped $strippedMargin margin notes + $strippedFurniture running '
         // Count only: the lines themselves are the play's title and
         // licensee text.
-        'header/footer lines (${furniture.length} distinct)',
+        'header/footer lines (${furnitureTexts.length} distinct)'
+        '${hasNameColumn ? ', kept a column of names' : ''}',
       );
     } else if (completedVisionOcr != null || Platform.isMacOS) {
       VisionPdfResult? pdfResult = completedVisionOcr;
@@ -478,6 +636,7 @@ class ScriptImportService {
         } finally {
           finishVision();
         }
+        run.throwIfCancelled();
         if (pdfResult == null) {
           throw Exception('PaddleOCR and Vision OCR plugins both unavailable');
         }
@@ -511,9 +670,14 @@ class ScriptImportService {
       // One platform-channel round-trip, not one per page.
       final tempDir = await getTemporaryDirectory();
       final tempFile = File(p.join(tempDir.path, 'ocr_page.png'));
+      final progress = ValueNotifier<OcrProgress?>((page: 0, total: pageCount));
+      // Nothing native to stop: the loop below looks at [run] between pages.
+      final finishMlKit = _trackOcrJob('mlkit', progress, () async {});
 
       try {
         for (var i = 1; i <= pageCount; i++) {
+          run.throwIfCancelled();
+          progress.value = (page: i, total: pageCount);
           try {
             final page = doc.pages[i - 1];
             // ML Kit accuracy depends heavily on input resolution: the old
@@ -592,6 +756,7 @@ class ScriptImportService {
           }
         }
       } finally {
+        finishMlKit();
         textRecognizer.close();
         await doc.dispose();
         // The single reused page image is deleted once, not per page.
@@ -614,9 +779,7 @@ class ScriptImportService {
 
     final rawText = buffer.toString();
     if (rawText.trim().isEmpty) {
-      throw Exception(
-        'No text found in PDF. The file may be image-only or corrupted.',
-      );
+      throw const NoTextInPdfException();
     }
 
     // Parse + confidence/page mapping run in a worker isolate: for a big

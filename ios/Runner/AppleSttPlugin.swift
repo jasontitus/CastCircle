@@ -390,7 +390,13 @@ class AppleSttPlugin: NSObject {
     private var authorized = false
     private var recordingStartTime: Date?
     private var recordingPath: String?
+    /// Dart's id for the open capture. It outlives the recognition session it
+    /// was started in, which can restart while the actor is speaking.
+    private var recordingSessionId: Int?
     private var tapFormat: AVAudioFormat?
+    /// Bumped by every listen/stop, so a listen that had to wait for an open
+    /// capture to close does not turn the microphone on after a stop.
+    private var listenRequest: UInt64 = 0
 
     init(messenger: FlutterBinaryMessenger) {
         channel = FlutterMethodChannel(
@@ -413,6 +419,23 @@ class AppleSttPlugin: NSObject {
             self, selector: #selector(handleRouteChange(_:)),
             name: AVAudioSession.routeChangeNotification, object: nil)
         #endif
+        // The engine stops itself when the input changes, for example when
+        // headphones are connected. Nothing else reports that.
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(handleEngineConfigurationChange(_:)),
+            name: .AVAudioEngineConfigurationChange, object: audioEngine)
+    }
+
+    /// End the session, so Dart starts the next one on the new input. Our own
+    /// stop has no session any more, and after our own start the engine runs.
+    @objc private func handleEngineConfigurationChange(_ notification: Notification) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self,
+                  let session = self.activeSession,
+                  !self.audioEngine.isRunning else { return }
+            NSLog("AppleStt: audio input changed, ending the session")
+            self.finish(session: session, error: nil)
+        }
     }
 
     #if os(iOS)
@@ -466,7 +489,11 @@ class AppleSttPlugin: NSObject {
         case "initialize":
             let args = call.arguments as? [String: Any] ?? [:]
             let locale = args["locale"] as? String ?? "en-US"
-            initialize(locale: locale, result: result)
+            initialize(
+                locale: locale,
+                microphone: args["microphone"] as? Bool ?? false,
+                result: result
+            )
         case "listen":
             let args = call.arguments as? [String: Any] ?? [:]
             let hints = args["contextualStrings"] as? [String] ?? []
@@ -487,11 +514,17 @@ class AppleSttPlugin: NSObject {
         case "startRecording":
             let args = call.arguments as? [String: Any] ?? [:]
             let path = args["path"] as? String ?? ""
-            startRecording(path: path, result: result)
+            startRecording(
+                path: path,
+                sessionId: args["sessionId"] as? Int,
+                result: result
+            )
         case "stopRecording":
             stopRecording(result: result)
         case "isAvailable":
             result(recognizer?.isAvailable ?? false)
+        case "openAppSettings":
+            openAppSettings(result: result)
         case "dispose":
             stopListening(result: result)
         default:
@@ -499,18 +532,13 @@ class AppleSttPlugin: NSObject {
         }
     }
 
-    private func initialize(locale: String, result: @escaping FlutterResult) {
+    private func initialize(
+        locale: String,
+        microphone: Bool,
+        result: @escaping FlutterResult
+    ) {
         recognizer = SFSpeechRecognizer(locale: Locale(identifier: locale))
         NSLog("AppleStt: Initialized with locale: \(locale)")
-
-        #if os(macOS)
-        // macOS gates mic access separately from speech recognition. Trigger the
-        // microphone TCC prompt now (NSMicrophoneUsageDescription) so the
-        // AVAudioEngine input tap isn't fed silence on first listen.
-        AVCaptureDevice.requestAccess(for: .audio) { granted in
-            NSLog("AppleStt: macOS mic access granted=\(granted)")
-        }
-        #endif
 
         SFSpeechRecognizer.requestAuthorization { [weak self] status in
             DispatchQueue.main.async {
@@ -518,7 +546,24 @@ class AppleSttPlugin: NSObject {
                 case .authorized:
                     self?.authorized = true
                     NSLog("AppleStt: Authorized")
-                    result(true)
+                    guard microphone else {
+                        result(true)
+                        return
+                    }
+                    // A separate permission. Without it the engine runs and
+                    // delivers silence, with no error at all.
+                    Self.requestMicrophone { granted in
+                        NSLog("AppleStt: microphone granted=\(granted)")
+                        if granted {
+                            result(true)
+                        } else {
+                            result(FlutterError(
+                                code: "DENIED",
+                                message: "Microphone denied",
+                                details: nil
+                            ))
+                        }
+                    }
                 case .denied:
                     NSLog("AppleStt: Denied")
                     result(FlutterError(code: "DENIED", message: "Speech recognition denied", details: nil))
@@ -535,6 +580,16 @@ class AppleSttPlugin: NSObject {
         }
     }
 
+    /// Asks the first time, then answers from what the user chose. Calls
+    /// [completion] on the main queue.
+    private static func requestMicrophone(
+        _ completion: @escaping (Bool) -> Void
+    ) {
+        AVCaptureDevice.requestAccess(for: .audio) { granted in
+            DispatchQueue.main.async { completion(granted) }
+        }
+    }
+
     private func listen(
         contextualStrings: [String],
         onDevice: Bool,
@@ -543,6 +598,8 @@ class AppleSttPlugin: NSObject {
         result: @escaping FlutterResult
     ) {
         stopCurrentSession()
+        listenRequest &+= 1
+        let thisRequest = listenRequest
 
         if let locale = locale,
            let newRecognizer = SFSpeechRecognizer(
@@ -610,10 +667,48 @@ class AppleSttPlugin: NSObject {
         inputNode.removeTap(onBus: 0)
 
         let recordingFormat = inputNode.outputFormat(forBus: 0)
+        #if os(macOS)
+        // Without a microphone installTap raises, which Swift cannot catch.
+        guard recordingFormat.sampleRate > 0,
+              recordingFormat.channelCount > 0 else {
+            result(FlutterError(
+                code: "NO_INPUT",
+                message: "No microphone available",
+                details: nil
+            ))
+            return
+        }
+        #endif
         guard recordingPipeline.prepare(
             format: recordingFormat,
             frameCapacity: 4_096
         ) else {
+            // The input format changed (AirPods connected) under an open
+            // capture. One file cannot hold two formats: give up that take so
+            // the actor can still be heard, say so, then try once more.
+            if recordingPath != nil {
+                NSLog("AppleStt: input format changed, discarding open capture")
+                if let lostSessionId = recordingSessionId {
+                    channel.invokeMethod("onRecordingLost", arguments: [
+                        "sessionId": lostSessionId,
+                    ])
+                }
+                discardOpenCapture { [weak self] in
+                    guard let self = self,
+                          self.listenRequest == thisRequest else {
+                        result(false)
+                        return
+                    }
+                    self.listen(
+                        contextualStrings: contextualStrings,
+                        onDevice: onDevice,
+                        locale: nil,
+                        sessionId: sessionId,
+                        result: result
+                    )
+                }
+                return
+            }
             result(FlutterError(
                 code: "RECORDING_BUSY",
                 message: "Active recording format cannot be replaced",
@@ -753,29 +848,65 @@ class AppleSttPlugin: NSObject {
                 session.generation,
                 error.localizedDescription
             )
-            channel.invokeMethod(
-                "onError",
-                arguments: [
-                    "sessionId": session.sessionId,
-                    "error": error.localizedDescription,
-                ]
-            )
+            // Nobody has spoken yet: a normal end, not a failure. Android
+            // makes the same difference.
+            if !Self.isNoSpeechError(error) {
+                channel.invokeMethod(
+                    "onError",
+                    arguments: [
+                        "sessionId": session.sessionId,
+                        "error": error.localizedDescription,
+                    ]
+                )
+            }
         }
         channel.invokeMethod("onDone", arguments: [
             "sessionId": session.sessionId,
         ])
     }
 
+    /// "No speech detected".
+    private static func isNoSpeechError(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        return nsError.domain == "kAFAssistantErrorDomain"
+            && nsError.code == 1110
+    }
+
+    /// The public stop. It also discards a capture nobody finished: Dart
+    /// calls `stopRecording` first when it wants to keep one. This must not
+    /// move into `stopCurrentSession`, which also runs when the recognizer
+    /// restarts itself mid-line and the capture has to continue across that.
     private func stopListening(result: @escaping FlutterResult) {
+        listenRequest &+= 1
         stopCurrentSession()
+        discardOpenCapture()
         result(nil)
+    }
+
+    /// Opens this app's page in Settings (microphone and speech permissions).
+    private func openAppSettings(result: @escaping FlutterResult) {
+        #if os(iOS)
+        guard let url = URL(string: UIApplication.openSettingsURLString) else {
+            result(false)
+            return
+        }
+        UIApplication.shared.open(url, options: [:]) { opened in
+            result(opened)
+        }
+        #else
+        result(false)
+        #endif
     }
 
     // MARK: - Concurrent Recording
 
     /// Start recording audio to a file alongside STT.
     /// The audio is captured from the same AVAudioEngine tap.
-    private func startRecording(path: String, result: @escaping FlutterResult) {
+    private func startRecording(
+        path: String,
+        sessionId: Int?,
+        result: @escaping FlutterResult
+    ) {
         guard audioEngine.isRunning, activeSession != nil,
               let format = tapFormat else {
             NSLog(
@@ -795,6 +926,23 @@ class AppleSttPlugin: NSObject {
             return
         }
 
+        // A capture that was never finished must not block this one, or every
+        // later line would go unrecorded until the app is relaunched.
+        if recordingPath != nil {
+            NSLog("AppleStt: startRecording discarding a leftover capture")
+            discardOpenCapture { [weak self] in
+                guard let self = self else {
+                    result(false)
+                    return
+                }
+                self.startRecording(
+                    path: path,
+                    sessionId: sessionId,
+                    result: result
+                )
+            }
+            return
+        }
 
         let destinationURL = URL(fileURLWithPath: path)
         let cafURL = destinationURL
@@ -820,6 +968,7 @@ class AppleSttPlugin: NSObject {
                 return
             }
             recordingPath = path
+            recordingSessionId = sessionId
             recordingStartTime = Date()
             NSLog(
                 "AppleStt: Recording started (PCM %.0fHz %uch)",
@@ -834,6 +983,26 @@ class AppleSttPlugin: NSObject {
                 message: error.localizedDescription,
                 details: nil
             ))
+        }
+    }
+
+    /// Closes an open capture and deletes its audio. Does nothing when none is
+    /// open, including while a finished one is still being converted.
+    /// [completion] runs on the main queue once the writer is free again.
+    private func discardOpenCapture(completion: (() -> Void)? = nil) {
+        guard recordingPath != nil else {
+            completion?()
+            return
+        }
+        recordingPath = nil
+        recordingSessionId = nil
+        recordingStartTime = nil
+        let closing = recordingPipeline.finish { capture in
+            try? FileManager.default.removeItem(at: capture.cafURL)
+            completion?()
+        }
+        if !closing {
+            completion?()
         }
     }
 
@@ -874,6 +1043,7 @@ class AppleSttPlugin: NSObject {
         }
 
         recordingPath = nil
+        recordingSessionId = nil
         recordingStartTime = nil
     }
 

@@ -60,5 +60,10 @@ Gemfile.lock
 # The curated PUBLIC-DOMAIN OCR corpus under sample-scripts/ocr-test-set/ IS
 # committed (all pre-1929 editions). Sources: docs/ocr-test-set.md
 sample-scripts/*.pdf
+# Licensed scripts used for local testing
+scripts/*.pdf
 android/.kotlin/
 .asr-eval/
+
+# Firebase CLI: written by every deploy
+.firebase/

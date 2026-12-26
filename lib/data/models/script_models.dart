@@ -267,6 +267,10 @@ class Recording {
   final int durationMs;
   final DateTime recordedAt;
 
+  /// Not shared, because the cast has a later take of the actor's own that was
+  /// made on another device.
+  final bool superseded;
+
   const Recording({
     required this.id,
     required this.scriptLineId,
@@ -275,6 +279,7 @@ class Recording {
     this.remoteUrl,
     required this.durationMs,
     required this.recordedAt,
+    this.superseded = false,
   });
 
   Recording copyWith({
@@ -285,6 +290,7 @@ class Recording {
     String? remoteUrl,
     int? durationMs,
     DateTime? recordedAt,
+    bool? superseded,
   }) {
     return Recording(
       id: id ?? this.id,
@@ -294,6 +300,7 @@ class Recording {
       remoteUrl: remoteUrl ?? this.remoteUrl,
       durationMs: durationMs ?? this.durationMs,
       recordedAt: recordedAt ?? this.recordedAt,
+      superseded: superseded ?? this.superseded,
     );
   }
 }
@@ -326,6 +333,10 @@ class ParsedScript {
   /// order in rehearsal, but the script is fine" after an OCR review pass
   /// removed not-script lines.
   ///
+  /// Each line is first given a scene, and the ranges follow from that:
+  /// a new line joins the scene of the line before it, and a moved line joins
+  /// the scene it was dropped into. The result is ordered and never overlaps.
+  ///
   /// Scene identity (id, name, location) is preserved; a scene whose lines
   /// were all removed is dropped.
   static List<ScriptScene> remapScenes(
@@ -333,25 +344,211 @@ class ParsedScript {
     List<ScriptLine> oldLines,
     List<ScriptLine> newLines,
   ) {
-    final newIndexById = <String, int>{
-      for (var i = 0; i < newLines.length; i++) newLines[i].id: i,
-    };
-    final remapped = <ScriptScene>[];
-    for (final scene in scenes) {
-      int? start;
-      int? end;
-      final from = scene.startLineIndex.clamp(0, oldLines.length);
-      final to = (scene.endLineIndex + 1).clamp(from, oldLines.length);
+    const outside = -1;
+    const undecided = -2;
+
+    // Which scene each old line was in. Where ranges overlap (data saved by
+    // older builds), the narrowest one is the real one.
+    final oldOwner = List.filled(oldLines.length, outside);
+    final oldWidth = List.filled(oldLines.length, oldLines.length + 1);
+    for (var s = 0; s < scenes.length; s++) {
+      final from = scenes[s].startLineIndex.clamp(0, oldLines.length);
+      final to = (scenes[s].endLineIndex + 1).clamp(from, oldLines.length);
       for (var i = from; i < to; i++) {
-        final idx = newIndexById[oldLines[i].id];
-        if (idx == null) continue; // line was removed
-        if (start == null || idx < start) start = idx;
-        if (end == null || idx > end) end = idx;
+        if (to - from < oldWidth[i]) {
+          oldOwner[i] = s;
+          oldWidth[i] = to - from;
+        }
       }
-      if (start == null || end == null) continue; // scene fully removed
-      remapped.add(scene.copyWith(startLineIndex: start, endLineIndex: end));
     }
+    final oldIndexById = <String, int>{
+      for (var i = 0; i < oldLines.length; i++) oldLines[i].id: i,
+    };
+    final oldIndex = [for (final l in newLines) oldIndexById[l.id] ?? -1];
+    final stayed = _linesInOriginalOrder(oldIndex);
+
+    final owner = [
+      for (var i = 0; i < newLines.length; i++)
+        stayed.contains(i) ? oldOwner[oldIndex[i]] : undecided,
+    ];
+    _keepScenesMovedAsBlocks(owner, oldIndex, oldOwner);
+
+    for (var i = 0; i < owner.length; i++) {
+      if (owner[i] != undecided) continue;
+      final before = i == 0 ? outside : owner[i - 1];
+      var after = outside;
+      for (var j = i + 1; j < owner.length; j++) {
+        if (owner[j] == undecided) continue;
+        after = owner[j];
+        break;
+      }
+      final own = oldIndex[i] < 0 ? outside : oldOwner[oldIndex[i]];
+      owner[i] = own != outside && (own == before || own == after)
+          ? own
+          : before != outside
+          ? before
+          : after;
+    }
+    _joinSplitScenes(owner);
+
+    final remapped = <ScriptScene>[];
+    var start = 0;
+    while (start < owner.length) {
+      var end = start;
+      while (end + 1 < owner.length && owner[end + 1] == owner[start]) {
+        end++;
+      }
+      if (owner[start] != outside) {
+        final scene = scenes[owner[start]];
+        remapped.add(
+          scene.copyWith(
+            startLineIndex: start,
+            endLineIndex: end,
+            characters: _updatedSpeakers(
+              scene.characters,
+              before: [
+                for (var i = 0; i < oldLines.length; i++)
+                  if (oldOwner[i] == owner[start]) oldLines[i],
+              ],
+              after: newLines.sublist(start, end + 1),
+            ),
+          ),
+        );
+      }
+      start = end + 1;
+    }
+    assert(scenesAreOrdered(remapped, newLines.length));
     return remapped;
+  }
+
+  /// Whether [scenes] are in order, inside the script and free of overlaps.
+  static bool scenesAreOrdered(List<ScriptScene> scenes, int lineCount) {
+    var next = 0;
+    for (final scene in scenes) {
+      if (scene.startLineIndex < next ||
+          scene.endLineIndex < scene.startLineIndex) {
+        return false;
+      }
+      next = scene.endLineIndex + 1;
+    }
+    return next <= lineCount;
+  }
+
+  /// Positions of the largest set of lines still in their original relative
+  /// order; every other surviving line was moved.
+  static Set<int> _linesInOriginalOrder(List<int> oldIndex) {
+    final tails = <int>[]; // position ending the best run of each length
+    final previous = List.filled(oldIndex.length, -1);
+    for (var i = 0; i < oldIndex.length; i++) {
+      if (oldIndex[i] < 0) continue;
+      var low = 0;
+      var high = tails.length;
+      while (low < high) {
+        final mid = (low + high) ~/ 2;
+        if (oldIndex[tails[mid]] < oldIndex[i]) {
+          low = mid + 1;
+        } else {
+          high = mid;
+        }
+      }
+      if (low > 0) previous[i] = tails[low - 1];
+      if (low == tails.length) {
+        tails.add(i);
+      } else {
+        tails[low] = i;
+      }
+    }
+    final result = <int>{};
+    for (var i = tails.isEmpty ? -1 : tails.last; i >= 0; i = previous[i]) {
+      result.add(i);
+    }
+    return result;
+  }
+
+  /// A whole scene moved to a scene boundary stays one scene, rather than
+  /// being absorbed by its new neighbour.
+  static void _keepScenesMovedAsBlocks(
+    List<int> owner,
+    List<int> oldIndex,
+    List<int> oldOwner,
+  ) {
+    int originalScene(int i) => oldIndex[i] < 0 ? -1 : oldOwner[oldIndex[i]];
+    final positions = <int, List<int>>{};
+    for (var i = 0; i < owner.length; i++) {
+      final scene = originalScene(i);
+      if (scene >= 0) (positions[scene] ??= []).add(i);
+    }
+    for (final MapEntry(key: scene, value: lines) in positions.entries) {
+      if (lines.any((i) => owner[i] >= 0)) continue;
+      if (lines.last - lines.first + 1 != lines.length) continue;
+      final before = lines.first == 0 ? -1 : originalScene(lines.first - 1);
+      final after = lines.last + 1 == owner.length
+          ? -1
+          : originalScene(lines.last + 1);
+      if (before >= 0 && before == after) continue;
+      for (final i in lines) {
+        owner[i] = scene;
+      }
+    }
+  }
+
+  /// A scene must be one range. Keep its longest stretch and give the rest to
+  /// the scene before it.
+  static void _joinSplitScenes(List<int> owner) {
+    while (true) {
+      final runs = <({int scene, int start, int end})>[];
+      for (var i = 0; i < owner.length; i++) {
+        if (runs.isNotEmpty && runs.last.scene == owner[i]) {
+          final last = runs.removeLast();
+          runs.add((scene: last.scene, start: last.start, end: i));
+        } else {
+          runs.add((scene: owner[i], start: i, end: i));
+        }
+      }
+      final longest = <int, int>{};
+      int length(int r) => runs[r].end - runs[r].start;
+      for (var r = 0; r < runs.length; r++) {
+        final best = longest[runs[r].scene];
+        if (best == null || length(r) > length(best)) {
+          longest[runs[r].scene] = r;
+        }
+      }
+      final stray = [
+        for (var r = 0; r < runs.length; r++)
+          if (runs[r].scene >= 0 && longest[runs[r].scene] != r) r,
+      ];
+      if (stray.isEmpty) return;
+      final r = stray.first;
+      final before = r > 0 ? runs[r - 1].scene : -1;
+      final after = r + 1 < runs.length ? runs[r + 1].scene : -1;
+      final scene = before >= 0 ? before : after;
+      for (var i = runs[r].start; i <= runs[r].end; i++) {
+        owner[i] = scene;
+      }
+    }
+  }
+
+  static List<String> _updatedSpeakers(
+    List<String> listed, {
+    required List<ScriptLine> before,
+    required List<ScriptLine> after,
+  }) {
+    Set<String> speakers(List<ScriptLine> lines) => {
+      for (final line in lines)
+        if (line.lineType == LineType.dialogue)
+          if (line.multiCharacters.isNotEmpty)
+            ...line.multiCharacters
+          else if (line.character.isNotEmpty)
+            line.character,
+    };
+    final spokeBefore = speakers(before);
+    final speaksNow = speakers(after);
+    return [
+      for (final name in listed)
+        if (speaksNow.contains(name) || !spokeBefore.contains(name)) name,
+      for (final name in speaksNow)
+        if (!listed.contains(name)) name,
+    ];
   }
 
   /// Get all lines for a specific character, including multi-character lines

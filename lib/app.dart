@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:firebase_analytics/firebase_analytics.dart';
 import 'package:flutter/material.dart';
 import 'main.dart'
@@ -10,8 +11,12 @@ import 'package:go_router/go_router.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'core/theme/app_theme.dart';
 import 'core/toast.dart';
+import 'core/work_pages.dart';
+import 'data/repositories/production_repository.dart'
+    show guestAccountNamespace;
 import 'data/services/debug_log_service.dart';
 import 'data/services/deep_link_service.dart';
+import 'data/services/pending_join_store.dart';
 import 'data/services/supabase_service.dart';
 import 'features/auth/auth_screen.dart';
 import 'features/cast_manager/bulk_cast_setup_screen.dart';
@@ -76,11 +81,11 @@ const _screenNames = {
   '/rehearsal': 'Rehearsal',
   '/history': 'History',
   '/settings': 'Settings',
+  '/delete-account': 'Delete Account',
   '/ai-models': 'AI Models',
   '/setup-models': 'AI Setup',
   '/debug-log': 'Debug Log',
   '/feedback': 'Send Feedback',
-  '/delete-account': 'Delete Account',
   '/kokoro-debug': 'Kokoro Debug',
 };
 
@@ -90,7 +95,7 @@ bool isOpenRoute(String path) => path == '/feedback';
 
 GoRouter _buildRouter(Ref ref) => GoRouter(
   initialLocation: '/',
-  observers: [AnalyticsRouteObserver()],
+  observers: [AnalyticsRouteObserver(), rehearsalCoveredObserver],
   redirect: (context, state) {
     final authed = ref.read(authGatePassedProvider);
     final onAuth = state.uri.toString() == '/auth';
@@ -122,6 +127,11 @@ GoRouter _buildRouter(Ref ref) => GoRouter(
       name: '/settings',
       path: '/settings',
       builder: (context, state) => const SettingsScreen(),
+    ),
+    GoRoute(
+      name: '/delete-account',
+      path: '/delete-account',
+      builder: (context, state) => const DeleteAccountScreen(),
     ),
     GoRoute(
       name: '/production',
@@ -218,11 +228,6 @@ GoRouter _buildRouter(Ref ref) => GoRouter(
       path: '/feedback',
       builder: (context, state) => const FeedbackScreen(),
     ),
-    GoRoute(
-      name: '/delete-account',
-      path: '/delete-account',
-      builder: (context, state) => const DeleteAccountScreen(),
-    ),
   ],
 );
 
@@ -235,17 +240,54 @@ class CastCircleApp extends ConsumerStatefulWidget {
   ConsumerState<CastCircleApp> createState() => _CastCircleAppState();
 }
 
-class _CastCircleAppState extends ConsumerState<CastCircleApp> {
+class _CastCircleAppState extends ConsumerState<CastCircleApp>
+    with WidgetsBindingObserver {
   StreamSubscription<PendingJoin>? _deepLinkSub;
   StreamSubscription<AuthState>? _authSub;
+
+  /// Whose session it was, known before that account's data has been read.
+  String? _sessionUserId;
   String? _routedUserId;
   String? _restoringUserId;
   String? _restoredUserId;
   int _productionEpoch = 0;
 
+  /// The production whose recordings are being synced, as its epoch.
+  int? _syncingEpoch;
+  bool _syncAgain = false;
+
+  /// The app was away or offline since the last sync began.
+  bool _missedEvents = false;
+  DateTime? _syncedAt;
+  static const _syncStaysFresh = Duration(seconds: 30);
+  bool _wasAway = false;
+  StreamSubscription<List<ConnectivityResult>>? _networkSub;
+
+  /// The server ended the session and the app has not left the account yet.
+  bool _sessionEnded = false;
+
+  /// The restored session's account has not been applied yet, so the active
+  /// namespace says nothing about who was signed in.
+  bool _settlingDeletion = false;
+  Timer? _leaveAccountTimer;
+  late final GoRouterDelegate _pages;
+
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _networkSub = ref
+        .read(connectivityChangesProvider)
+        .listen(_onNetworkChanged);
+    _pages = ref.read(_routerProvider).routerDelegate
+      ..addListener(_leaveEndedSessionSoon);
+    ref.listenManual(pendingJoinProvider, (_, next) {
+      final prefs = ref.read(sharedPreferencesProvider);
+      unawaited(PendingJoinStore(prefs).save(next));
+    });
+    ref.listenManual(deletingAccountProvider, (_, _) {
+      _leaveEndedSessionSoon();
+    });
     _setupDeepLinks();
     unawaited(_watchSupabaseAuth());
   }
@@ -263,12 +305,44 @@ class _CastCircleAppState extends ConsumerState<CastCircleApp> {
 
     // Subscribe before sampling currentUser so an auth event cannot slip
     // between the restored-session check and listener installation.
-    _authSub = supabase.authStateChanges.listen((state) {
-      unawaited(_applyAccountIdentity(state.session?.user.id));
-    });
-    await _settlePendingAccountDeletion();
-    if (!mounted) return;
-    await _applyAccountIdentity(supabase.currentUser?.id);
+    _authSub = supabase.authStateChanges.listen(
+      (state) {
+        final userId = state.session?.user.id;
+        final hadSession = _sessionUserId != null;
+        _sessionUserId = userId;
+        if (userId == null && hadSession && !ref.read(signingOutProvider)) {
+          _onSessionEnded();
+          return;
+        }
+        if (userId != null) _sessionEnded = false;
+        if (!_sessionEnded) unawaited(_applyAccountIdentity(userId));
+      },
+      // A failed token refresh or a stale email link arrives here. It does not
+      // end the session: when the session really is gone, a signed-out event
+      // follows.
+      onError: (Object error, StackTrace stack) =>
+          DebugLogService.instance.logError(
+            LogCategory.network,
+            'Sign-in state stream reported an error',
+            error,
+            stack,
+          ),
+    );
+    _sessionUserId ??= supabase.currentUser?.id;
+    _settlingDeletion = true;
+    try {
+      await _settlePendingAccountDeletion();
+    } finally {
+      _settlingDeletion = false;
+    }
+    // While that asked the server, the session may have ended with work open;
+    // _leaveEndedSession then decides when the account is left.
+    if (!mounted || _sessionEnded) return;
+    final userId = supabase.currentUser?.id;
+    // Ended just now: the event that says so is on its way and does the rest.
+    // Switching to the guest here would make it look like a chosen sign-out.
+    if (userId == null && _sessionUserId != null) return;
+    await _applyAccountIdentity(userId);
   }
 
   /// If an account deletion was started on this device and never seen to
@@ -299,9 +373,74 @@ class _CastCircleAppState extends ConsumerState<CastCircleApp> {
     ref.read(_routerProvider).go('/auth');
   }
 
+  /// The refresh token was refused, for example after a password reset on
+  /// another device. Everything stays as it is until no work is open.
+  void _onSessionEnded() {
+    DebugLogService.instance.log(
+      LogCategory.network,
+      'The server ended the session',
+    );
+    _sessionEnded = true;
+    _routedUserId = null;
+    _restoredUserId = null;
+    ref.read(authStateProvider.notifier).state = false;
+    _leaveEndedSession();
+  }
+
+  /// A page that closes may still be saving its last take.
+  void _leaveEndedSessionSoon() {
+    if (!_sessionEnded) return;
+    _leaveAccountTimer?.cancel();
+    _leaveAccountTimer = Timer(const Duration(seconds: 1), _leaveEndedSession);
+  }
+
+  void _leaveEndedSession() {
+    if (!mounted || !_sessionEnded) return;
+    if (_settlingDeletion) {
+      // Asking about an earlier deletion will get no answer now, so the
+      // sign-in screen must not promise that everything is still here.
+      final pending = ref
+          .read(sharedPreferencesProvider)
+          .containsKey(accountDeletionMarkerKey);
+      if (pending) ref.read(deletionUnconfirmedProvider.notifier).state = true;
+    } else if (ref.read(activeAccountNamespaceProvider) ==
+        guestAccountNamespace) {
+      _sessionEnded = false; // signed out on purpose in the meantime
+      return;
+    }
+    if (ref.read(deletingAccountProvider) || openWorkPage(_pages) != null) {
+      return;
+    }
+    _sessionEnded = false;
+    final invite = ref.read(pendingJoinProvider);
+    ref.read(sessionEndedProvider.notifier).state = true;
+    ref.read(authGatePassedProvider.notifier).state = false;
+    ref.read(_routerProvider).go('/auth');
+    // Clears the screens only. What is unsent stays stored for the account.
+    unawaited(
+      teardownAccountState(
+        ProviderScope.containerOf(context, listen: false),
+      ).catchError(
+        (Object error, StackTrace stack) => DebugLogService.instance.logError(
+          LogCategory.error,
+          'Account teardown did not fully complete',
+          error,
+          stack,
+        ),
+      ),
+    );
+    ref.read(pendingJoinProvider.notifier).state = invite;
+  }
+
   Future<void> _applyAccountIdentity(String? userId) async {
     try {
       await setAccountIdentity(ref, userId);
+      if (!mounted) return;
+      if (userId != null) {
+        // Productions made before signing in belong to the account only once
+        // the call above has finished, so read the list again.
+        await ref.read(productionsProvider.notifier).addAll(const []);
+      }
     } catch (e, stack) {
       DebugLogService.instance.logError(
         LogCategory.error,
@@ -364,9 +503,16 @@ class _CastCircleAppState extends ConsumerState<CastCircleApp> {
     if (!wasPassed) {
       ref.read(authGatePassedProvider.notifier).state = true;
     }
+    ref.read(sessionEndedProvider.notifier).state = false;
+    ref.read(deletionUnconfirmedProvider.notifier).state = false;
 
     final router = ref.read(_routerProvider);
     if (ref.read(pendingJoinProvider) != null) {
+      // Going there would close the work of a guest whose session arrives late.
+      if (wasPassed && openWorkPage(_pages) != null) {
+        _openJoin();
+        return;
+      }
       // Restored sessions and email-confirmation auth events do not pass
       // through AuthScreen's submit handler, but must honor the same pending
       // deep link instead of falling back to Home.
@@ -375,6 +521,75 @@ class _CastCircleAppState extends ConsumerState<CastCircleApp> {
       // GoRouter's redirect reads Riverpod state, so explicitly refresh it
       // when late Supabase initialization restores a persisted session.
       router.refresh();
+    }
+  }
+
+  /// Realtime events that arrive while the app is suspended or offline are
+  /// lost, so afterwards the whole list has to be compared again.
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.paused) {
+      _wasAway = true;
+    } else if (state == AppLifecycleState.resumed && _wasAway) {
+      _wasAway = false;
+      _missedEvents = true;
+      unawaited(_syncRecordings(quiet: true));
+    }
+  }
+
+  void _onNetworkChanged(List<ConnectivityResult> results) {
+    if (results.every((result) => result == ConnectivityResult.none)) {
+      _missedEvents = true;
+    } else {
+      unawaited(_syncRecordings(quiet: true));
+    }
+  }
+
+  /// Sync the recordings of the open production, unless that was done just
+  /// now. While it is going on, a second wish means: again, if this one fails
+  /// or may have read the list too early.
+  Future<void> _syncRecordings({bool quiet = false}) async {
+    final id = ref.read(currentProductionProvider)?.id;
+    if (id == null) return;
+    final epoch = _productionEpoch;
+    if (_syncingEpoch == epoch) {
+      _syncAgain = true;
+      return;
+    }
+    final last = _syncedAt;
+    if (last != null &&
+        !_missedEvents &&
+        DateTime.now().difference(last) < _syncStaysFresh) {
+      return;
+    }
+    _syncingEpoch = epoch;
+    _syncAgain = false;
+    _missedEvents = false;
+    final runToken = activateRecordingProduction(id);
+    var complete = false;
+    // Load this production's local recordings BEFORE the cloud sync runs, or
+    // the sync mistakes not-yet-loaded recordings for missing ones (re-
+    // downloading them and skipping their uploads).
+    try {
+      await ref.read(recordingsProvider.notifier).loadForProduction(id);
+      // A rapid switch may finish an older database read after the newer
+      // selection. Only the latest transition may install global callbacks
+      // or launch reconciliation for its production.
+      if (!mounted || epoch != _productionEpoch) return;
+      complete = await launchRecordingSync(ref, id, runToken, quiet: quiet);
+    } catch (e) {
+      DebugLogService.instance.logError(
+        LogCategory.error,
+        'Loading local recordings for $id failed',
+        e,
+      );
+    }
+    if (!mounted || epoch != _productionEpoch) return;
+    _syncingEpoch = null;
+    _syncedAt = complete ? DateTime.now() : null;
+    if (_syncAgain && (_missedEvents || !complete)) {
+      unawaited(_syncRecordings(quiet: true));
     }
   }
 
@@ -403,17 +618,25 @@ class _CastCircleAppState extends ConsumerState<CastCircleApp> {
 
   void _handlePendingJoin(PendingJoin pending) {
     ref.read(pendingJoinProvider.notifier).state = pending;
-    final router = ref.read(_routerProvider);
-    // If already authed, navigate to join. Otherwise auth screen will pick it up.
-    if (ref.read(authGatePassedProvider)) {
-      router.push('/join');
-    }
-    // If not authed, the auth screen will see the pending join and
-    // show a banner, then navigate after sign-in.
+    // If already authed, navigate to join. Otherwise the auth screen will see
+    // the pending join and show a banner, then navigate after sign-in.
+    if (ref.read(authGatePassedProvider)) _openJoin();
+  }
+
+  /// Show the join screen above what is open. One that is already open picks a
+  /// new invite up itself.
+  void _openJoin() {
+    final pages = _pages.currentConfiguration;
+    if (pages.isNotEmpty && pages.last.matchedLocation == '/join') return;
+    ref.read(_routerProvider).push('/join');
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _networkSub?.cancel();
+    _pages.removeListener(_leaveEndedSessionSoon);
+    _leaveAccountTimer?.cancel();
     _deepLinkSub?.cancel();
     _authSub?.cancel();
     super.dispose();
@@ -426,44 +649,27 @@ class _CastCircleAppState extends ConsumerState<CastCircleApp> {
     // app-root ref (stable for the app's lifetime, so the global sync callbacks
     // never capture a disposed widget ref). Loads this production's local
     // recordings and clears the previous production's downloaded cache first.
+    // Opening the open one again, from Home, asks through the provider below.
     ref.listen(currentProductionProvider, (prev, next) {
-      if (next?.id == prev?.id) return;
+      final isOpen = next?.id == prev?.id;
+      // Sharing a production changes its organizer. Only then is there a cloud
+      // copy whose recordings to follow.
+      if (isOpen && next?.organizerId == prev?.organizerId) return;
 
-      final epoch = ++_productionEpoch;
+      _productionEpoch++;
+      _syncingEpoch = null;
+      _syncedAt = null;
       // Invalidate callbacks and work from the previous production
       // immediately; waiting for the new production's Drift load would leave
       // the old run active throughout a slow database read.
-      final runToken = activateRecordingProduction(next?.id);
+      activateRecordingProduction(next?.id);
       if (next == null) return;
 
-      ref.read(understudyRecordingsProvider.notifier).clear();
-      // Load this production's local recordings BEFORE the cloud sync runs, or
-      // the sync mistakes not-yet-loaded recordings for missing ones (re-
-      // downloading them and skipping their uploads).
-      unawaited(() async {
-        try {
-          await ref
-              .read(recordingsProvider.notifier)
-              .loadForProduction(next.id);
-        } catch (e) {
-          DebugLogService.instance.logError(
-            LogCategory.error,
-            'Loading local recordings for ${next.id} failed',
-            e,
-          );
-          return;
-        }
-
-        // A rapid switch may finish an older database read after the newer
-        // selection. Only the latest transition may install global callbacks
-        // or launch reconciliation for its production.
-        if (!mounted ||
-            epoch != _productionEpoch ||
-            ref.read(currentProductionProvider)?.id != next.id) {
-          return;
-        }
-        launchRecordingSync(ref, next.id, runToken);
-      }());
+      if (!isOpen) ref.read(understudyRecordingsProvider.notifier).clear();
+      unawaited(_syncRecordings());
+    });
+    ref.listen(recordingSyncRequestsProvider, (_, _) {
+      unawaited(_syncRecordings());
     });
 
     final router = ref.watch(_routerProvider);

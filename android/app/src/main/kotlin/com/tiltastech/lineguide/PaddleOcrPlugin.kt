@@ -85,22 +85,20 @@ class PaddleOcrPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         this.binding = binding
         channel = MethodChannel(binding.binaryMessenger, "com.lineguide/paddle_ocr")
         channel.setMethodCallHandler(this)
-        val currentGeneration: Int
         val executor = Executors.newSingleThreadExecutor { runnable ->
             Thread(runnable, "paddle-ocr-worker")
         }
         synchronized(lifecycleLock) {
             generation++
-            currentGeneration = generation
             worker = executor
             ready = false
-            loading = true
+            loading = false
         }
-        executor.execute { loadModels(binding, currentGeneration) }
     }
 
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         channel.setMethodCallHandler(null)
+        mainHandler.removeCallbacks(idleRelease)
         val oldWorker: ExecutorService?
         val oldDet: OrtSession?
         val oldRec: OrtSession?
@@ -140,6 +138,52 @@ class PaddleOcrPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         }
     }
 
+    // The models load with the first call and are given back after a minute
+    // without work: idle, they hold about 300 MB, and most people import a
+    // script once. Loading, OCR and releasing all run on the single worker
+    // thread, so a release never lands in the middle of a document.
+    private val idleRelease = Runnable { requestRelease() }
+
+    private fun scheduleIdleRelease() {
+        mainHandler.removeCallbacks(idleRelease)
+        mainHandler.postDelayed(idleRelease, IDLE_RELEASE_MS)
+    }
+
+    private fun requestRelease() {
+        val executor: ExecutorService?
+        val currentGeneration: Int
+        synchronized(lifecycleLock) {
+            executor = worker
+            currentGeneration = generation
+        }
+        try {
+            executor?.execute { releaseModels(currentGeneration) }
+        } catch (_: RejectedExecutionException) {
+            // Detached, which closes the models itself.
+        }
+    }
+
+    /** Worker thread only. */
+    private fun releaseModels(callGeneration: Int) {
+        val oldDet: OrtSession?
+        val oldRec: OrtSession?
+        synchronized(lifecycleLock) {
+            // After a detach the models are closed there. Calls still waiting
+            // for them are about to run, and schedule the next release.
+            if (generation != callGeneration || pendingCalls.isNotEmpty()) return
+            ready = false
+            oldDet = detSession
+            oldRec = recSession
+            detSession = null
+            recSession = null
+        }
+        if (oldDet == null && oldRec == null) return
+        try { oldDet?.close() } catch (_: Exception) {}
+        try { oldRec?.close() } catch (_: Exception) {}
+        Log.i(TAG, "models released")
+    }
+
+    /** Worker thread only. Answers the calls that were waiting for the models. */
     private fun loadModels(
         binding: FlutterPlugin.FlutterPluginBinding,
         loadGeneration: Int,
@@ -147,6 +191,7 @@ class PaddleOcrPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         var loadedDet: OrtSession? = null
         var loadedRec: OrtSession? = null
         try {
+            if (ready) return // loaded by a call that ran in the meantime
             val t0 = System.currentTimeMillis()
             val assets = binding.applicationContext.assets
             val fa = binding.flutterAssets
@@ -200,6 +245,7 @@ class PaddleOcrPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 if (generation == loadGeneration) loading = false
             }
             mainHandler.post { finishPendingCalls(loadGeneration) }
+            if (isActive(loadGeneration)) scheduleIdleRelease()
         }
     }
 
@@ -210,11 +256,22 @@ class PaddleOcrPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             cancelPdf(call, result)
             return
         }
+        if (call.method == "releaseModels") {
+            requestRelease()
+            result.success(null)
+            return
+        }
         val currentGeneration: Int
         synchronized(lifecycleLock) {
             currentGeneration = generation
             if (!ready) {
-                if (loading && binding != null) {
+                val currentBinding = binding
+                val executor = worker
+                if (currentBinding != null && executor != null) {
+                    if (!loading) {
+                        loading = true
+                        executor.execute { loadModels(currentBinding, currentGeneration) }
+                    }
                     val pending = PendingCall(call, result, currentGeneration)
                     pendingCalls.add(pending)
                     mainHandler.postDelayed({
@@ -305,15 +362,17 @@ class PaddleOcrPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     result.error("INVALID_ARGS", "Duplicate OCR requestId", requestId)
                     return
                 }
-                val scheduled = execute(callGeneration, result) {
-                    ocrPdf(path, scale, requestId, result, callGeneration)
-                }
-                if (!scheduled) {
+                val forget = {
                     synchronized(lifecycleLock) {
                         activePdfRequests.remove(requestId)
                         cancelledPdfRequests.remove(requestId)
                     }
+                    Unit
                 }
+                val scheduled = execute(callGeneration, result, onNotReady = forget) {
+                    ocrPdf(path, scale, requestId, result, callGeneration)
+                }
+                if (!scheduled) forget()
             }
             "ocrPdfPage" -> {
                 val path = call.argument<String>("path")
@@ -360,26 +419,46 @@ class PaddleOcrPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
     private fun execute(
         callGeneration: Int,
         result: MethodChannel.Result,
+        onNotReady: () -> Unit = {},
         task: () -> Unit,
     ): Boolean {
-        val executor = synchronized(lifecycleLock) {
-            worker.takeIf { generation == callGeneration }
+        val executor: ExecutorService?
+        val currentBinding: FlutterPlugin.FlutterPluginBinding?
+        synchronized(lifecycleLock) {
+            executor = worker.takeIf { generation == callGeneration }
+            currentBinding = binding
         }
-        if (executor == null) {
+        if (executor == null || currentBinding == null) {
             result.error("DETACHED", "PaddleOCR plugin detached", null)
             return false
         }
         return try {
             executor.execute {
-                if (isActive(callGeneration)) {
-                    task()
-                } else {
+                mainHandler.removeCallbacks(idleRelease)
+                // They were there when this was queued, but a release can have
+                // been ahead of it.
+                if (!ready && isActive(callGeneration)) {
+                    loadModels(currentBinding, callGeneration)
+                    mainHandler.removeCallbacks(idleRelease)
+                }
+                if (!isActive(callGeneration)) {
                     postError(
                         callGeneration,
                         result,
                         "DETACHED",
                         "PaddleOCR plugin detached",
                     )
+                } else if (!ready) {
+                    onNotReady()
+                    postError(
+                        callGeneration,
+                        result,
+                        "NOT_READY",
+                        "PaddleOCR models not loaded",
+                    )
+                } else {
+                    task()
+                    if (isActive(callGeneration)) scheduleIdleRelease()
                 }
             }
             true
@@ -1016,7 +1095,8 @@ class PaddleOcrPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
 
     companion object {
         private const val TAG = "PaddleOCR"
-        private const val MODEL_LOAD_TIMEOUT_MS = 15_000L
+        private const val MODEL_LOAD_TIMEOUT_MS = 30_000L
+        private const val IDLE_RELEASE_MS = 60_000L
         private const val MAX_PDF_PAGES = 500
         private const val MAX_IMAGE_DECODE_DIMENSION = 1920
         private const val MAX_IMAGE_DECODE_PIXELS = 4_000_000L

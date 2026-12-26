@@ -1,0 +1,4 @@
+# Evidence for the review, not app code: copied into test/ to run.
+analyzer:
+  exclude:
+    - "**"

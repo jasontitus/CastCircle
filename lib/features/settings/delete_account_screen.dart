@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_riverpod/legacy.dart' show StateProvider;
 import 'package:go_router/go_router.dart';
 
 import '../../core/responsive.dart';
@@ -9,7 +10,11 @@ import '../../data/services/analytics_service.dart';
 import '../../data/services/supabase_service.dart';
 import '../../main.dart';
 import '../../providers/production_providers.dart';
+import '../auth/auth_screen.dart' show deletionUnconfirmedProvider;
 import 'account_deletion_flow.dart';
+
+/// A deletion is running, so the app must not leave the account by itself.
+final deletingAccountProvider = StateProvider<bool>((ref) => false);
 
 /// Clears the device once the server has deleted the account. Returns false
 /// when some local data could not be removed.
@@ -161,6 +166,18 @@ class _DeleteAccountScreenState extends ConsumerState<DeleteAccountScreen> {
 
   Future<void> _delete() async {
     if (!_canDelete) return;
+    // Held by the notifiers, not `ref`: this screen may be gone by the end.
+    final running = ref.read(deletingAccountProvider.notifier);
+    ref.read(deletionUnconfirmedProvider.notifier).state = false;
+    running.state = true;
+    try {
+      await _deleteAccount();
+    } finally {
+      if (running.mounted) running.state = false;
+    }
+  }
+
+  Future<void> _deleteAccount() async {
     final userId = _service.userId;
     if (userId == null) {
       setState(() {
@@ -179,6 +196,7 @@ class _DeleteAccountScreenState extends ConsumerState<DeleteAccountScreen> {
     final messenger = ScaffoldMessenger.of(context);
     final preferences = ref.read(sharedPreferencesProvider);
     final finalize = widget.finalize ?? finalizeDeletedAccount;
+    final unconfirmed = ref.read(deletionUnconfirmedProvider.notifier);
 
     setState(() {
       _deleting = true;
@@ -222,6 +240,10 @@ class _DeleteAccountScreenState extends ConsumerState<DeleteAccountScreen> {
       // next launch will find out. Anything else means the account exists.
       if (e.failure != AccountDeletionFailure.unconfirmed) {
         await preferences.remove(accountDeletionMarkerKey);
+      } else if (unconfirmed.mounted) {
+        // Should the session end too, the sign-in screen must not claim that
+        // everything is still here.
+        unconfirmed.state = true;
       }
       if (!mounted) return;
       setState(() {

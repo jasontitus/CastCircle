@@ -104,6 +104,27 @@ void main() {
     expect(dialogue.length, lessThan(1350));
   });
 
+  test('no speech is in the script twice around a scene shift', () {
+    final twice = [
+      for (var i = 1; i < dialogue.length; i++)
+        if (dialogue[i].character == dialogue[i - 1].character &&
+            dialogue[i].text == dialogue[i - 1].text)
+          dialogue[i].text,
+    ];
+    expect(twice, isEmpty);
+  });
+
+  test('ELIZABETH keeps telling her story after a scene shift', () {
+    for (final (probe, scene) in [
+      ("Every object in my next day's journey", "Collins' Parsonage"),
+      ('Colonel Fitzwilliam came because he took', "Lady Catherine's"),
+    ]) {
+      final l = lineContaining(probe);
+      expect(l?.character, 'ELIZABETH', reason: probe);
+      expect(l?.scene, isNot(isEmpty), reason: '$probe in $scene');
+    }
+  });
+
   test('running page header is never glued onto a line (print p11, p13, ...)', () {
     // The title sits at the top of every page; OCR emits it as its own line and
     // the parser used to append it to the PRECEDING speech, producing lines like

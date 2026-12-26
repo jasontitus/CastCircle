@@ -6,7 +6,7 @@ import 'package:pdfrx/pdfrx.dart';
 
 import '../../data/services/debug_log_service.dart';
 import '../../data/services/ocr_highlight_matcher.dart';
-import '../../data/services/paddle_ocr_channel.dart';
+import '../../data/services/ocr_page_cache.dart';
 
 /// Renders a single PDF page as an image with pinch-to-zoom,
 /// initially zoomed to the quadrant where the script line is.
@@ -64,9 +64,9 @@ class _PdfPageViewState extends State<PdfPageView> {
   List<Rect>? _highlightRects;
   bool _locating = false;
 
-  /// Per-page OCR cache so flipping back doesn't re-OCR (small: the sheet
-  /// lives per line).
-  final _pageOcrCache = <int, List<OcrPageLine>>{};
+  /// Bumped on every [_locateHighlight] call, so that a slow lookup for the
+  /// line before cannot land on top of the current one.
+  int _locateGeneration = 0;
 
   /// Last layout size, for the auto-scroll transform.
   Size _lastViewSize = Size.zero;
@@ -94,6 +94,16 @@ class _PdfPageViewState extends State<PdfPageView> {
         oldWidget.pageNumber != widget.pageNumber) {
       _currentPage = widget.pageNumber;
       _renderPage();
+    } else if (oldWidget.highlightText != widget.highlightText ||
+        oldWidget.lineOnPage != widget.lineOnPage) {
+      // Another line on the same page.
+      if (_currentPage != widget.pageNumber) {
+        _currentPage = widget.pageNumber; // the user had paged away
+        _renderPage();
+      } else if (!_loading && _pageImage != null) {
+        _locateHighlight(_currentPage);
+      }
+      // Otherwise the page is still rendering, and looks the line up after.
     }
   }
 
@@ -244,15 +254,20 @@ class _PdfPageViewState extends State<PdfPageView> {
     }
   }
 
-  /// Re-OCR [page] (cached) and highlight where [widget.highlightText]
+  /// Read [page] (see [OcrPageCache]) and highlight where [widget.highlightText]
   /// sits. Only meaningful on the flagged line's own page — paging away
   /// clears the highlight rather than matching the text against the wrong
   /// page.
   Future<void> _locateHighlight(int page) async {
+    final generation = ++_locateGeneration;
     final target = widget.highlightText;
-    if (target == null || target.trim().isEmpty) return;
-    if (page != widget.pageNumber) {
-      if (mounted) setState(() => _highlightRects = const []);
+    if (target == null || target.trim().isEmpty || page != widget.pageNumber) {
+      if (mounted) {
+        setState(() {
+          _locating = false;
+          _highlightRects = const [];
+        });
+      }
       return;
     }
     setState(() {
@@ -260,10 +275,8 @@ class _PdfPageViewState extends State<PdfPageView> {
       _highlightRects = null;
     });
     try {
-      final lines =
-          _pageOcrCache[page] ??
-          await PaddleOcrChannel.ocrPage(widget.pdfPath, page);
-      if (!mounted) return;
+      final lines = await OcrPageCache.instance.linesOn(widget.pdfPath, page);
+      if (!mounted || generation != _locateGeneration) return;
       if (_currentPage != page) {
         // Paged away mid-lookup. Clearing _locating matters: leaving it
         // true pinned "Locating line…" on screen forever.
@@ -282,7 +295,6 @@ class _PdfPageViewState extends State<PdfPageView> {
         });
         return;
       }
-      _pageOcrCache[page] = lines;
       final rects = OcrHighlightMatcher.locate(target, lines);
       // Persist only structural diagnostics. The target is private/licensed
       // script dialogue and must never enter the support log.
@@ -304,7 +316,7 @@ class _PdfPageViewState extends State<PdfPageView> {
         'Page highlight lookup failed',
         e,
       );
-      if (mounted) {
+      if (mounted && generation == _locateGeneration) {
         setState(() {
           _locating = false;
           _highlightRects = const [];
@@ -364,10 +376,10 @@ class _PdfPageViewState extends State<PdfPageView> {
           children: [
             IconButton(
               icon: const Icon(Icons.chevron_left, size: 20),
+              tooltip: 'Previous page',
               onPressed: _currentPage > 1
                   ? () => _goToPage(_currentPage - 1)
                   : null,
-              visualDensity: VisualDensity.compact,
             ),
             Text(
               'Page $_currentPage${_totalPages > 0 ? '/$_totalPages' : ''}',
@@ -377,19 +389,17 @@ class _PdfPageViewState extends State<PdfPageView> {
             ),
             IconButton(
               icon: const Icon(Icons.chevron_right, size: 20),
+              tooltip: 'Next page',
               onPressed: _currentPage < _totalPages
                   ? () => _goToPage(_currentPage + 1)
                   : null,
-              visualDensity: VisualDensity.compact,
             ),
           ],
         ),
         Text(
           'Drag to pan · pinch to zoom',
           style: Theme.of(context).textTheme.labelSmall?.copyWith(
-            color: Theme.of(
-              context,
-            ).colorScheme.onSurface.withValues(alpha: 0.45),
+            color: Theme.of(context).colorScheme.onSurfaceVariant,
           ),
         ),
         const SizedBox(height: 4),
@@ -524,10 +534,12 @@ class _PdfPageViewState extends State<PdfPageView> {
               ),
               const SizedBox(width: 8),
             ],
-            Text(
-              label,
-              style: theme.textTheme.labelSmall?.copyWith(
-                color: theme.colorScheme.onInverseSurface,
+            Flexible(
+              child: Text(
+                label,
+                style: theme.textTheme.labelSmall?.copyWith(
+                  color: theme.colorScheme.onInverseSurface,
+                ),
               ),
             ),
           ],

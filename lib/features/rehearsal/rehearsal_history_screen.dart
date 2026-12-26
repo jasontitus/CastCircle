@@ -11,6 +11,7 @@ import '../../core/responsive.dart';
 import '../../data/models/rehearsal_models.dart';
 import '../../data/services/debug_log_service.dart';
 import '../../providers/production_providers.dart';
+import 'rehearsal_labels.dart';
 
 /// User-scoped, locally persisted rehearsal session history.
 final rehearsalHistoryProvider =
@@ -108,6 +109,8 @@ class RehearsalHistoryNotifier extends StateNotifier<List<RehearsalSession>> {
     'completedLines': session.completedLines,
     'averageMatchScore': session.averageMatchScore,
     'rehearsalMode': session.rehearsalMode,
+    'stoppedAtLine': session.stoppedAtLine,
+    'sceneLineCount': session.sceneLineCount,
     'lineAttempts': session.lineAttempts
         .map(
           (attempt) => {
@@ -116,6 +119,8 @@ class RehearsalHistoryNotifier extends StateNotifier<List<RehearsalSession>> {
             'attemptCount': attempt.attemptCount,
             'bestScore': attempt.bestScore,
             'skipped': attempt.skipped,
+            'prompted': attempt.prompted,
+            'scored': attempt.scored,
           },
         )
         .toList(),
@@ -132,6 +137,9 @@ class RehearsalHistoryNotifier extends StateNotifier<List<RehearsalSession>> {
         attemptCount: attempt['attemptCount'] as int,
         bestScore: (attempt['bestScore'] as num).toDouble(),
         skipped: attempt['skipped'] as bool,
+        // Absent in sessions saved before these existed.
+        prompted: attempt['prompted'] as bool? ?? false,
+        scored: attempt['scored'] as bool? ?? true,
       );
     }).toList();
     return RehearsalSession(
@@ -147,6 +155,8 @@ class RehearsalHistoryNotifier extends StateNotifier<List<RehearsalSession>> {
       averageMatchScore: (json['averageMatchScore'] as num).toDouble(),
       lineAttempts: attempts,
       rehearsalMode: json['rehearsalMode'] as String,
+      stoppedAtLine: json['stoppedAtLine'] as int?,
+      sceneLineCount: json['sceneLineCount'] as int?,
     );
   }
 }
@@ -214,7 +224,7 @@ class RehearsalHistoryScreen extends ConsumerWidget {
       (sum, s) => sum + s.duration,
     );
     final scoredSessions = sessions
-        .where((session) => session.lineAttempts.isNotEmpty)
+        .where((session) => session.isScored)
         .toList();
     final avgScore = scoredSessions.isEmpty
         ? null
@@ -298,9 +308,7 @@ class RehearsalHistoryScreen extends ConsumerWidget {
                     borderRadius: BorderRadius.circular(4),
                   ),
                   child: Text(
-                    session.rehearsalMode == 'cuePractice'
-                        ? 'Cue Practice'
-                        : 'Readthrough',
+                    _modeLabel(session.rehearsalMode),
                     style: TextStyle(
                       fontSize: 10,
                       color: session.rehearsalMode == 'cuePractice'
@@ -318,17 +326,30 @@ class RehearsalHistoryScreen extends ConsumerWidget {
                   : 'as ${session.character}',
               style: Theme.of(context).textTheme.bodySmall,
             ),
+            if ((session.stoppedAtLine, session.sceneLineCount) case (
+              final line?,
+              final total?,
+            ))
+              Text(
+                'Stopped at line $line of $total',
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
             const SizedBox(height: 8),
             Row(
               children: [
-                // Completion
-                _miniStat(
-                  Icons.check_circle_outline,
-                  '${session.completedLines}/${session.totalLines}',
-                  Colors.grey,
-                ),
+                // Completion: only means something if lines were checked
+                if (session.isScored)
+                  _miniStat(
+                    Icons.check_circle_outline,
+                    '${session.completedLines}/${session.totalLines}',
+                    Colors.grey,
+                  )
+                else if (session.lineAttempts.isNotEmpty)
+                  _miniStat(Icons.mic_off, 'Not scored', Colors.grey)
+                else
+                  _miniStat(Icons.headphones, 'Listened', Colors.grey),
                 const SizedBox(width: 16),
-                if (session.lineAttempts.isNotEmpty)
+                if (session.isScored)
                   _miniStat(
                     Icons.star_outline,
                     '${(session.averageMatchScore * 100).toInt()}%',
@@ -380,6 +401,14 @@ class RehearsalHistoryScreen extends ConsumerWidget {
         ),
       ),
     );
+  }
+
+  /// The mode is stored by name. An unknown one is shown as stored.
+  static String _modeLabel(String stored) {
+    for (final mode in RehearsalMode.values) {
+      if (mode.name == stored) return rehearsalModeLabel(mode);
+    }
+    return stored;
   }
 
   Widget _miniStat(IconData icon, String text, Color color) {

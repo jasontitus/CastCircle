@@ -9,20 +9,19 @@ import 'package:go_router/go_router.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-import '../../app.dart';
 import '../../core/app_version.dart';
 import '../../core/constants.dart';
 import '../../core/responsive.dart';
 import '../../core/share_origin.dart';
 import '../../core/toast.dart';
-import '../../data/services/account_deletion_service.dart';
 import '../../data/services/debug_log_service.dart';
 import '../../data/services/supabase_service.dart';
 import '../../data/services/tts_service.dart';
-import '../../main.dart';
-import '../../providers/production_providers.dart';
+import '../../main.dart' show sharedPreferencesProvider;
 import '../auth/auth_screen.dart';
 import 'account_deletion_flow.dart';
+import '../rehearsal/rehearsal_settings.dart';
+import 'sign_out.dart';
 
 const _rehearsalSettingsKey = 'rehearsal_settings_v1';
 
@@ -30,14 +29,11 @@ class RehearsalSettingController<T> extends StateNotifier<T> {
   RehearsalSettingController(
     this._preferences,
     this._settingKey,
-    T initialState, {
-    Object? Function(T value)? encode,
-  }) : _encode = encode ?? ((value) => value),
-       super(initialState);
+    super.initialState,
+  );
 
   final SharedPreferences _preferences;
   final String _settingKey;
-  final Object? Function(T value) _encode;
 
   @override
   set state(T value) {
@@ -45,7 +41,7 @@ class RehearsalSettingController<T> extends StateNotifier<T> {
     super.state = value;
 
     final settings = _readRehearsalSettings(_preferences);
-    settings[_settingKey] = _encode(value);
+    settings[_settingKey] = value;
     unawaited(
       _preferences
           .setString(
@@ -95,20 +91,14 @@ T _settingValue<T>(Object? value, T fallback) {
 }
 
 StateNotifierProvider<RehearsalSettingController<T>, T>
-_persistedRehearsalSetting<T>(
-  String key,
-  T fallback, {
-  T Function(Object? value)? decode,
-  Object? Function(T value)? encode,
-}) {
+_persistedRehearsalSetting<T>(String key, T fallback) {
   return StateNotifierProvider<RehearsalSettingController<T>, T>((ref) {
     final preferences = ref.watch(sharedPreferencesProvider);
     final saved = _readRehearsalSettings(preferences)[key];
     return RehearsalSettingController<T>(
       preferences,
       key,
-      decode?.call(saved) ?? _settingValue(saved, fallback),
-      encode: encode,
+      _settingValue(saved, fallback),
     );
   });
 }
@@ -131,19 +121,6 @@ final matchThresholdProvider = _persistedRehearsalSetting(
 final rehearsalAdvanceSilenceMsProvider = _persistedRehearsalSetting(
   'advanceSilenceMs',
   500,
-);
-
-enum JumpBackTrigger { shake, doubleTap, swipeLeft, keyword }
-
-final jumpBackTriggerProvider = _persistedRehearsalSetting(
-  'jumpBackTrigger',
-  JumpBackTrigger.doubleTap,
-  decode: (value) =>
-      JumpBackTrigger.values
-          .where((trigger) => trigger.name == value)
-          .firstOrNull ??
-      JumpBackTrigger.doubleTap,
-  encode: (value) => value.name,
 );
 
 /// Speed multiplier used when fast mode is active.
@@ -188,18 +165,20 @@ class SettingsScreen extends ConsumerWidget {
     final jumpBackLines = ref.watch(jumpBackLinesProvider);
     final playbackSpeed = ref.watch(playbackSpeedProvider);
     final matchThreshold = ref.watch(matchThresholdProvider);
-    final jumpBackTrigger = ref.watch(jumpBackTriggerProvider);
+    // Rebuild when a session starts or ends.
+    ref.watch(authStateProvider);
+    final user = SupabaseService.instance.currentUser;
     final understudyFallback = ref.watch(understudyFallbackProvider);
     final fastModeSpeed = ref.watch(fastModeSpeedProvider);
     final lineDelay = ref.watch(lineDelayProvider);
     final fastModeLineDelay = ref.watch(fastModeLineDelayProvider);
     final advanceSilenceMs = ref.watch(rehearsalAdvanceSilenceMsProvider);
-    final signedIn = ref.watch(hasAccountProvider);
 
     return Scaffold(
       appBar: AppBar(
         leading: IconButton(
           icon: const Icon(Icons.arrow_back),
+          tooltip: 'Back',
           onPressed: () {
             if (Navigator.of(context).canPop()) {
               Navigator.of(context).pop();
@@ -235,13 +214,18 @@ class SettingsScreen extends ConsumerWidget {
             ),
             _sectionHeader(context, 'Rehearsal'),
             ListTile(
-              title: const Text('Jump-back lines'),
-              subtitle: Text('Go back $jumpBackLines lines when triggered'),
+              title: const Text('Jump back'),
+              subtitle: Text(
+                jumpBackLines == 1
+                    ? 'The jump-back button goes back 1 line'
+                    : 'The jump-back button goes back $jumpBackLines lines',
+              ),
               trailing: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   IconButton(
                     icon: const Icon(Icons.remove),
+                    tooltip: 'Fewer lines',
                     onPressed: jumpBackLines > 1
                         ? () => ref.read(jumpBackLinesProvider.notifier).state--
                         : null,
@@ -252,26 +236,12 @@ class SettingsScreen extends ConsumerWidget {
                   ),
                   IconButton(
                     icon: const Icon(Icons.add),
+                    tooltip: 'More lines',
                     onPressed: jumpBackLines < 20
                         ? () => ref.read(jumpBackLinesProvider.notifier).state++
                         : null,
                   ),
                 ],
-              ),
-            ),
-            ListTile(
-              title: const Text('Jump-back trigger'),
-              subtitle: Text(jumpBackTrigger.name),
-              trailing: DropdownButton<JumpBackTrigger>(
-                value: jumpBackTrigger,
-                onChanged: (v) {
-                  if (v != null) {
-                    ref.read(jumpBackTriggerProvider.notifier).state = v;
-                  }
-                },
-                items: JumpBackTrigger.values.map((t) {
-                  return DropdownMenuItem(value: t, child: Text(t.name));
-                }).toList(),
               ),
             ),
             ListTile(
@@ -288,20 +258,6 @@ class SettingsScreen extends ConsumerWidget {
               trailing: Text('${playbackSpeed}x'),
             ),
             ListTile(
-              title: const Text('Line delay'),
-              subtitle: Slider(
-                value: lineDelay.toDouble(),
-                min: 0,
-                max: 2000,
-                divisions: 20,
-                label: '${lineDelay}ms',
-                onChanged: (v) =>
-                    ref.read(lineDelayProvider.notifier).state = v.round(),
-              ),
-              trailing: Text('${lineDelay}ms'),
-            ),
-            _sectionHeader(context, 'Fast Mode'),
-            ListTile(
               title: const Text('Fast mode speed'),
               subtitle: Slider(
                 value: fastModeSpeed,
@@ -314,53 +270,17 @@ class SettingsScreen extends ConsumerWidget {
               ),
               trailing: Text('${fastModeSpeed}x'),
             ),
-            ListTile(
-              title: const Text('Fast mode line delay'),
-              subtitle: Slider(
-                value: fastModeLineDelay.toDouble(),
-                min: 0,
-                max: 500,
-                divisions: 10,
-                label: '${fastModeLineDelay}ms',
-                onChanged: (v) =>
-                    ref.read(fastModeLineDelayProvider.notifier).state = v
-                        .round(),
-              ),
-              trailing: Text('${fastModeLineDelay}ms'),
+            _StrictnessTile(
+              threshold: matchThreshold,
+              onChanged: (value) =>
+                  ref.read(matchThresholdProvider.notifier).state = value,
             ),
-            _sectionHeader(context, 'Speech Recognition'),
-            ListTile(
-              title: const Text('Match threshold'),
-              subtitle: Slider(
-                value: matchThreshold.toDouble(),
-                min: 30,
-                max: 100,
-                divisions: 14,
-                label: '$matchThreshold%',
-                onChanged: (v) =>
-                    ref.read(matchThresholdProvider.notifier).state = v.round(),
-              ),
-              trailing: Text('$matchThreshold%'),
-            ),
-            ListTile(
-              title: const Text('Pause before next line'),
-              subtitle: Slider(
-                value: advanceSilenceMs.toDouble(),
-                min: 200,
-                max: 1000,
-                divisions: 16,
-                label: '${advanceSilenceMs}ms',
-                onChanged: (v) =>
-                    ref.read(rehearsalAdvanceSilenceMsProvider.notifier).state =
-                        v.round(),
-              ),
-              trailing: Text('${advanceSilenceMs}ms'),
-            ),
-            _sectionHeader(context, 'AI & Voice'),
+            const QuietBehaviorTile(),
+            _sectionHeader(context, 'Voices'),
             SwitchListTile(
-              title: const Text('Understudy fallback'),
+              title: const Text('Use understudy recordings'),
               subtitle: const Text(
-                'Use understudy recordings when primary actor hasn\'t recorded',
+                'When the main actor hasn\'t recorded a line',
               ),
               value: understudyFallback,
               onChanged: (v) =>
@@ -371,11 +291,11 @@ class SettingsScreen extends ConsumerWidget {
               ValueListenableBuilder<bool>(
                 valueListenable: TtsService.instance.kokoroLoadedListenable,
                 builder: (context, loaded, _) => ListTile(
-                  title: const Text('Kokoro TTS (on-device)'),
+                  title: const Text('Character voices'),
                   subtitle: Text(
                     loaded
-                        ? 'Loaded — using on-device inference'
-                        : 'Not loaded — using system TTS',
+                        ? 'Ready'
+                        : 'Not ready yet. Using your device\'s own voice',
                   ),
                   leading: Icon(
                     loaded ? Icons.record_voice_over : Icons.voice_over_off,
@@ -389,34 +309,16 @@ class SettingsScreen extends ConsumerWidget {
                 subtitle: Text('Using voices provided by the operating system'),
                 leading: Icon(Icons.record_voice_over, color: Colors.green),
               ),
-            _sectionHeader(context, 'AI Models'),
             ListTile(
               leading: const Icon(Icons.smart_toy),
-              title: const Text('AI Models'),
+              title: const Text('Voice downloads'),
               subtitle: Text(
                 Platform.isAndroid || Platform.isIOS
-                    ? 'Download on-device AI models'
-                    : 'System voices — no model download required',
+                    ? 'Download voices so they work offline'
+                    : 'Your computer\'s own voices need no download',
               ),
               trailing: const Icon(Icons.chevron_right),
               onTap: () => context.push('/ai-models'),
-            ),
-            _sectionHeader(context, 'Diagnostics'),
-            ListTile(
-              leading: const Icon(Icons.bug_report),
-              title: const Text('Kokoro Debug'),
-              subtitle: const Text('Test TTS engine and view diagnostics'),
-              trailing: const Icon(Icons.chevron_right),
-              onTap: () => context.push('/kokoro-debug'),
-            ),
-            ListTile(
-              leading: const Icon(Icons.terminal),
-              title: const Text('Debug Log'),
-              subtitle: const Text(
-                'View system logs, memory usage, and errors',
-              ),
-              trailing: const Icon(Icons.chevron_right),
-              onTap: () => context.push('/debug-log'),
             ),
             _sectionHeader(context, 'Web Editor'),
             ListTile(
@@ -438,29 +340,35 @@ class SettingsScreen extends ConsumerWidget {
               },
             ),
             _sectionHeader(context, 'Account'),
-            ListTile(
-              leading: const Icon(Icons.logout),
-              title: const Text('Sign Out'),
-              subtitle: const Text('Sign out and return to the login screen'),
-              onTap: () => _signOut(context, ref),
-            ),
-            // Only an account can be deleted; a guest has nothing on the
-            // server.
-            if (signedIn)
+            if (user == null)
+              ListTile(
+                leading: const Icon(Icons.login),
+                title: const Text('Sign in or create an account'),
+                subtitle: const Text(
+                  'Join a cast, or share your production with one',
+                ),
+                onTap: () => openSignIn(context, ref),
+              )
+            else ...[
+              ListTile(
+                leading: const Icon(Icons.person_outline),
+                title: const Text('Signed in'),
+                subtitle: Text(user.email ?? 'Your CastCircle account'),
+              ),
+              ListTile(
+                leading: const Icon(Icons.logout),
+                title: const Text('Sign Out'),
+                onTap: () => _confirmSignOut(context, ref),
+              ),
               ListTile(
                 key: const Key('settings-delete-account'),
-                leading: Icon(
-                  Icons.delete_forever,
-                  color: Theme.of(context).colorScheme.error,
-                ),
-                title: const Text('Delete Account'),
-                subtitle: const Text(
-                  'Permanently delete your account and everything stored '
-                  'for it',
-                ),
+                leading: const Icon(Icons.delete_forever_outlined),
+                title: const Text('Delete account'),
+                subtitle: const Text('See what goes first, then decide'),
                 trailing: const Icon(Icons.chevron_right),
                 onTap: () => context.push('/delete-account'),
               ),
+            ],
             _sectionHeader(context, 'About'),
             FutureBuilder<AppVersion>(
               future: AppVersion.load(),
@@ -472,113 +380,152 @@ class SettingsScreen extends ConsumerWidget {
                 leading: const Icon(Icons.theater_comedy),
               ),
             ),
+            ExpansionTile(
+              title: const Text('Advanced'),
+              subtitle: const Text('Timing, matching and troubleshooting'),
+              children: [
+                ListTile(
+                  title: const Text('Pause between lines'),
+                  subtitle: Slider(
+                    value: lineDelay.toDouble(),
+                    min: 0,
+                    max: 2000,
+                    divisions: 20,
+                    label: '${lineDelay}ms',
+                    onChanged: (v) =>
+                        ref.read(lineDelayProvider.notifier).state = v.round(),
+                  ),
+                  trailing: Text('${lineDelay}ms'),
+                ),
+                ListTile(
+                  title: const Text('Pause between lines in fast mode'),
+                  subtitle: Slider(
+                    value: fastModeLineDelay.toDouble(),
+                    min: 0,
+                    max: 500,
+                    divisions: 10,
+                    label: '${fastModeLineDelay}ms',
+                    onChanged: (v) =>
+                        ref.read(fastModeLineDelayProvider.notifier).state = v
+                            .round(),
+                  ),
+                  trailing: Text('${fastModeLineDelay}ms'),
+                ),
+                ListTile(
+                  title: const Text('Words that must match'),
+                  subtitle: Slider(
+                    value: matchThreshold.toDouble(),
+                    min: 30,
+                    max: 100,
+                    divisions: 14,
+                    label: '$matchThreshold%',
+                    onChanged: (v) =>
+                        ref.read(matchThresholdProvider.notifier).state = v
+                            .round(),
+                  ),
+                  trailing: Text('$matchThreshold%'),
+                ),
+                ListTile(
+                  title: const Text('Wait after your line'),
+                  subtitle: Slider(
+                    value: advanceSilenceMs.toDouble(),
+                    min: 200,
+                    max: 1000,
+                    divisions: 16,
+                    label: '${advanceSilenceMs}ms',
+                    onChanged: (v) =>
+                        ref
+                            .read(rehearsalAdvanceSilenceMsProvider.notifier)
+                            .state = v
+                            .round(),
+                  ),
+                  trailing: Text('${advanceSilenceMs}ms'),
+                ),
+                ListTile(
+                  leading: const Icon(Icons.bug_report),
+                  title: const Text('Voice test'),
+                  subtitle: const Text(
+                    'Try the voices and see how they perform',
+                  ),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => context.push('/kokoro-debug'),
+                ),
+                ListTile(
+                  leading: const Icon(Icons.terminal),
+                  title: const Text('Debug log'),
+                  subtitle: const Text(
+                    'What the app has been doing, to send with a problem report',
+                  ),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => context.push('/debug-log'),
+                ),
+              ],
+            ),
           ],
         ),
       ),
     );
   }
 
-  Future<void> _signOut(BuildContext context, WidgetRef ref) async {
-    // Capture provider state before the first async gap. The settings route can
-    // be popped while remote sign-out is in flight, disposing its WidgetRef.
-    final preferences = ref.read(sharedPreferencesProvider);
-    final authState = ref.read(authStateProvider.notifier);
-    final authGate = ref.read(authGatePassedProvider.notifier);
+  Future<void> _confirmSignOut(BuildContext context, WidgetRef ref) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Sign out?'),
+        content: const Text(
+          'Your productions stay on this device and come back when you sign '
+          'in again. Recordings still waiting to upload are sent then.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Sign Out'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !context.mounted) return;
+
+    // Signing out ends the only session that can ask the server what became
+    // of a deletion the app never saw finish.
     final container = ProviderScope.containerOf(context, listen: false);
     final router = GoRouter.of(context);
     final messenger = ScaffoldMessenger.of(context);
-
-    // A deletion of this account that the app never saw finish ("couldn't
-    // confirm"). Signing out ends the only session that can ask the server
-    // what happened, so ask now: if the account is gone, this is the last
-    // chance to clear its data off the device.
-    final pendingDeletion = preferences.getString(accountDeletionMarkerKey);
-    if (pendingDeletion != null &&
-        pendingDeletion == SupabaseService.instance.currentUser?.id) {
-      final deletion = AccountDeletionService.instance;
-      if (await deletion.accountExists() == false) {
-        await deletion.removeRemainingRecordings();
-        await finalizeDeletedAccount(container, userId: pendingDeletion);
-        messenger.showAutoToast(
-          const SnackBar(
-            content: Text('Your account was deleted.'),
-            duration: Duration(seconds: 6),
-          ),
-        );
-        router.go('/auth');
-        return;
-      }
-    }
-
-    // Teardown reads everything it needs from the container, which outlives
-    // this route, so it is safe to await below.
-    final accountTeardown = teardownAccountState(container);
-
-    // Clear persisted skip-auth flag. Awaited: fire-and-forget raced the
-    // navigation, and an app kill before the flush meant next launch still
-    // read auth_skipped=true and skipped straight past sign-in.
-    await preferences.remove('auth_skipped');
-    // Nothing more can be learned about a pending deletion once the session
-    // is gone (checked above while it could be).
-    await preferences.remove(accountDeletionMarkerKey);
-
-    // Sign out of Supabase if there's an active session.
-    if (SupabaseService.instance.isInitialized &&
-        SupabaseService.instance.isSignedIn) {
-      try {
-        await SupabaseService.instance.signOut();
-      } catch (e) {
-        // An AuthException here used to be an unhandled async error: the local
-        // state was never cleared, the session token stayed on the device, and
-        // the user was told nothing. Clear locally and say the session may
-        // still be live on this device.
-        DebugLogService.instance.logError(
-          LogCategory.error,
-          'Sign-out failed',
-          e,
-        );
-        if (context.mounted) {
-          ScaffoldMessenger.of(context).showAutoToast(
-            SnackBar(
-              content: Text(
-                'Signed out on this device, but the server '
-                "couldn't be reached ($e). Sign in again to be sure the "
-                'session is closed.',
-              ),
-              duration: const Duration(seconds: 8),
-            ),
-          );
-        }
-      }
-    }
-
-    try {
-      await accountTeardown;
-    } catch (error, stack) {
-      DebugLogService.instance.logError(
-        LogCategory.error,
-        'Account teardown did not fully complete',
-        error,
-        stack,
+    if (await settleAccountDeletionBeforeSignOut(container)) {
+      messenger.showAutoToast(
+        const SnackBar(
+          content: Text('Your account was deleted.'),
+          duration: Duration(seconds: 6),
+        ),
       );
-      if (context.mounted) {
-        ScaffoldMessenger.of(context).showAutoToast(
-          const SnackBar(
-            content: Text(
-              'Signed out, but some local cached files could not be cleared.',
-            ),
-          ),
-        );
-      }
+      router.go('/auth');
+      return;
     }
+    if (!context.mounted) return;
 
-    // Reset in-memory auth state without reading a disposed WidgetRef.
-    authState.state = false;
-    authGate.state = false;
-
-    if (context.mounted) {
-      context.go('/auth');
+    final problem = await signOutOfAccount(ref);
+    if (!context.mounted) return;
+    if (problem != null) {
+      ScaffoldMessenger.of(context).showAutoToast(
+        SnackBar(
+          content: Text(switch (problem) {
+            SignOutProblem.serverUnreachable =>
+              'Signed out on this device, but the server couldn\'t be '
+                  'reached. Sign in and out again later to be sure the '
+                  'session is closed.',
+            SignOutProblem.localCleanup =>
+              'Signed out, but some files on this device could not be '
+                  'cleared.',
+          }),
+          duration: const Duration(seconds: 8),
+        ),
+      );
     }
+    context.go('/auth');
   }
 
   Widget _sectionHeader(BuildContext context, String title) {
@@ -592,4 +539,45 @@ class SettingsScreen extends ConsumerWidget {
       ),
     );
   }
+}
+
+/// How closely a spoken line has to match, in words rather than a percentage.
+class _StrictnessTile extends StatelessWidget {
+  const _StrictnessTile({required this.threshold, required this.onChanged});
+
+  final int threshold;
+  final ValueChanged<int> onChanged;
+
+  static const _levels = {
+    55: 'Relaxed',
+    AppConstants.defaultMatchThreshold: 'Normal',
+    90: 'Exact',
+  };
+
+  @override
+  Widget build(BuildContext context) => ListTile(
+    title: const Text('How strict'),
+    subtitle: Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          _levels.containsKey(threshold)
+              ? 'How closely your line has to match the script'
+              : 'Set to $threshold% in Advanced',
+        ),
+        const SizedBox(height: 4),
+        Wrap(
+          spacing: 8,
+          children: [
+            for (final MapEntry(key: value, value: label) in _levels.entries)
+              ChoiceChip(
+                label: Text(label),
+                selected: value == threshold,
+                onSelected: (_) => onChanged(value),
+              ),
+          ],
+        ),
+      ],
+    ),
+  );
 }

@@ -32,7 +32,13 @@ target 'Runner' do
 
   # On-device PaddleOCR (PP-OCRv6) runs through ONNX Runtime; the Obj-C API is
   # called from PaddleOcrPlugin.swift via the bridging header.
-  pod 'onnxruntime-objc'
+  # CASTCIRCLE_ORT_PODS is the fallback from scripts/ci/prepare-ort-pods.sh.
+  if (ort_pods = ENV['CASTCIRCLE_ORT_PODS'])
+    pod 'onnxruntime-c', :path => File.join(ort_pods, 'onnxruntime-c')
+    pod 'onnxruntime-objc', :path => File.join(ort_pods, 'onnxruntime-objc')
+  else
+    pod 'onnxruntime-objc'
+  end
 
   flutter_install_all_ios_pods File.dirname(File.realpath(__FILE__))
   target 'RunnerTests' do

@@ -9,7 +9,10 @@ already being worked on.
 
 ---
 
-## 1. Script editor: compact review view, or full editor?
+## 1. ~~Script editor: compact review view, or full editor?~~ — B shipped 2026-12-22
+
+Phone and tablet now share one full line editor. Reopen if the import's review
+sheet should look the same.
 
 **Opened:** 2026-08-14 (during the OCR walk-through work)
 
@@ -201,7 +204,10 @@ None of these are new; all were found while reviewing the beta changes and
 left alone because fixing them blind was riskier than the beta shipping
 with them.
 
-- **Deleted productions may have left audio behind.** The Storage API only
+- **Deleted productions may have left audio behind.** *(Cause fixed
+  2026-12-27 by migration `20261222120000`, kept by `20261227120000`; both
+  still have to be applied. Audio left behind before then is still there, so
+  the one-off look below is still wanted.)* The Storage API only
   removes objects the caller may also *read*; once `delete_production` has
   removed the production row, the organizer can no longer read its objects,
   so the cleanup's delete matches nothing — and the client acknowledges the

@@ -153,6 +153,14 @@ class DebugLogService {
     r'''((?:\bCode=\S+\s+)|(?:"(?:message|msg|error|error_description|hint)"\s*:\s*))?"([^"\n]*)"''',
   );
   static final _identifierOnly = RegExp(r'^[a-z0-9_.]*$');
+
+  /// SQLite errors end with the values of the statement, for example the
+  /// lines of the script being saved.
+  static final _sqlParameters = RegExp(
+    r'\bparameters: [\s\S]*',
+    caseSensitive: false,
+  );
+
   static final _contentBearingMessage = RegExp(
     r'\b(?:MY LINE|Playing|System TTS)\s*:[^\n]*',
     caseSensitive: false,
@@ -310,6 +318,7 @@ class DebugLogService {
   @visibleForTesting
   static String redactForSupportLog(String message) {
     return message
+        .replaceAll(_sqlParameters, 'parameters: [REDACTED]')
         .replaceAll(_contentBearingMessage, '[CONTENT REDACTED]')
         .replaceAll(_joinLookupSuccess, 'Join lookup succeeded')
         .replaceAll(_storageObjectMessage, 'Storage object [PATH REDACTED]')

@@ -9,6 +9,149 @@ are described in detail; older history is condensed from commit notes.
 
 ---
 
+## Unreleased
+
+`main` (the review of build 168) and the beta branch (builds 169 to 171) are
+one again. Where both had built the same thing:
+- **Account deletion** is the beta branch's: the account and its data go in one
+  transaction, the audio afterwards. Main's version removed the audio first, so
+  a failure in between left a live account without its recordings. Migration
+  `20261227120000` drops its functions and restores the storage rule that the
+  kept version needs.
+- Deleting an account on a device that someone else also uses keeps the other
+  person's takes and changes in a production they shared.
+- **Quiet speakers**: main's level detector on Android, the beta branch's on
+  iPhone. Not yet run together on a device.
+- **Rehearsal recording** is main's rewrite; it replaces the fix of build 171
+  for lines that are left early.
+- Signing out while a deletion is unconfirmed first asks the server what
+  happened.
+
+Fixes from the full review of build 168. What was done for each finding is in
+[docs/reviews/2026-12-22-build-168/STATUS.md](docs/reviews/2026-12-22-build-168/STATUS.md).
+Apply the migrations before shipping; see `docs/RELEASING.md`.
+
+### Scripts and recordings are kept
+- Load scripts and recordings completely, whatever the server's row limit, and
+  never store or share a partial script.
+- Save edits even when the editor is left at once, and keep sending them until
+  the cast has them. Ask before replacing a newer version from another device,
+  and before removing lines that someone has recorded.
+- Keep line identities on re-import, so recordings stay attached.
+- iPhone: closing, jumping or pausing on your own line no longer leaves the
+  recorder open, which lost later takes or filed them under another line.
+- "Save your performance" keeps existing takes unless you choose to replace
+  them. The studio stops and saves before moving on, and offers Keep new or
+  Keep old after a re-record.
+- Everything saved after signing in belongs to that account. Takes the cast has
+  stay deleted once you delete them, including when you are offline.
+- The cast hears the take you chose. Keeping the old take, or deleting a new
+  one, now also counts when the app closes or the connection drops during the
+  upload.
+- A take recorded on a phone whose clock is wrong is sent, or you are told why
+  not. Before, it was marked as shared while nobody else got it.
+- On a shared device, script edits that a castmate made are no longer sent to
+  the cast as the organizer's. The organizer is asked first.
+- Importing a very different script over a long one no longer freezes the app.
+- An edit made in the web editor no longer removes the links to the PDF pages
+  and the scan warnings in the app.
+- An import or edit that could not be stored is no longer half there: a failed
+  import brings the old script back, and an unsaved edit is still there after
+  opening another production.
+- Uploading no longer gets stuck when the phone's storage is full.
+- When many takes cannot be sent, one message says how many. New recordings and
+  deletions no longer wait for a long first sync.
+- A take that was replaced by a newer one from another device is labelled so and
+  no longer counts as "not shared yet".
+- Script text no longer ends up in the support log when saving fails.
+
+### Rehearsal
+- Rehearsal works without a microphone or speech recognition.
+- New "Line?" prompt, and a setting for what happens when you go quiet.
+- Undo for Restart, real buttons with screen reader names, text size control,
+  and no clipped screens on small phones, in landscape or with large text.
+- Android: microphone levels reach the app, and calls or unplugged headphones
+  pause the scene.
+- The next voice is prepared while a castmate's recording plays, and prepared
+  audio is no longer thrown away on iPhone.
+- The app says so when it cannot hear you: when the iPhone's microphone is
+  refused, and when speech recognition keeps failing. Before, every line waited
+  in vain. Allow the microphone in Settings and listening comes back.
+- iPhone: connecting other headphones in the middle of a line no longer stops
+  the listening, and a phone call no longer skips a line.
+- The computer voice no longer starts just after Pause or Next.
+- Android: starting a rehearsal right after closing another no longer leaves the
+  new one deaf, and the memory of the voice model is really given back.
+- Studio: a phone call ends the recording, saves what was said and tells you.
+  Before, the red dot kept running while nothing was recorded.
+- Studio: tapping Record or Next while a take is still loading works, and the
+  Stop button no longer goes missing.
+- Studio: recording right after listening to a take no longer picks up the old
+  take. A microphone that cannot be opened is reported.
+- Android: when the app's own voices are not loaded, it now prefers voices that
+  work on the phone over those that need the internet.
+- A take that could not be written is reported instead of silently missing, and
+  large leftover files on iPhone are removed.
+
+### Productions, cast and accounts
+- Invites survive signing in, signing up and confirming the email.
+- An invite link opens once and leaves open work alone. On iPhone, a link that
+  starts the app is no longer lost.
+- When the server ends a session, for example after a password reset, the app
+  says so and asks you to sign in. A rehearsal, recording or edit that is open
+  stays open until you leave it, and nothing on the device is lost.
+- People who joined without a part are listed and can be given one.
+- Setting up the whole cast twice no longer creates people twice.
+- A script shared with you is read only. Only the director can change it.
+- A line being edited is kept when its panel closes, and the panel stays open
+  while the line cannot be saved.
+- One person can play several parts. A production made while signed out can be
+  shared with a cast.
+- Password reset, account deletion, confirmation before signing out or removing
+  someone who has joined.
+- Directors whose production was made with the old web editor can read their
+  script again. They may now see productions in the app that were missing from
+  their list until now.
+- A production that is already gone from the server can be removed from the
+  device.
+- Deleting a production is fast, also with thousands of recordings.
+- The server checks more strictly what an app or web page may write, and two
+  productions that are saved at the same moment cannot affect each other.
+- Deleting your account always removes your own recordings.
+- One line editor on phone and tablet, with Undo for deleting, splitting,
+  merging and renaming. Import can be cancelled and is not discarded by
+  accident.
+
+### Web editor
+- Saving, creating, inviting and joining work again, on a phone and with the
+  keyboard too. Unsaved text is kept when switching productions.
+- Finished lines are saved while you type the next one, and the page recognises
+  its own save when the answer was lost.
+- "Edit line" always changes the line it was opened for.
+- Renaming or merging a character also changes the part in the cast.
+- Importing a script again keeps scene names and notes, also with new acts, and
+  a long, very different script no longer freezes the page.
+- A sign-in link for another account asks before it changes who is signed in.
+- The page loads one fixed version of its outside script and refuses any other.
+
+### Project
+- CI compiles iOS and Android and runs the Flutter, Python, database and web
+  editor tests. The native iOS and macOS tests and the tests that need a device
+  still have to be run by hand.
+- Both ship scripts, and the fastlane lanes that call them, run the same tests
+  first. They insist on Flutter 3.44.9, as CI does, and upload exactly the
+  Android bundle that was verified. They also notice files that change, or
+  another branch, while the tests run.
+- The first iPhone build no longer leaves a changed file behind that stopped the
+  next release step. Play release notes no longer stop the Android release, and
+  neither does the icon check after an update of the project folder.
+- `docs/RELEASING.md` now covers the server steps from the start, with a backup
+  before the migration, which cannot be undone.
+- The licensed script PDF is no longer in the tree. It is still in history.
+- The privacy policy, support page and store texts say what is really processed
+  on the device, what the cast can see, and what the phone's own speech services
+  may receive.
+
 ## 0.1.1+171 — 2026-10-11 (TestFlight)
 
 Found from a field session on build 170 (log and takes pulled from the phone;

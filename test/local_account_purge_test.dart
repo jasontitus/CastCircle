@@ -18,14 +18,15 @@ Production _production(String id) => Production(
   status: ProductionStatus.draft,
 );
 
-Recording _recording(String id, String path) => Recording(
-  id: id,
-  scriptLineId: 'line-1',
-  character: 'HAMLET',
-  localPath: path,
-  durationMs: 10,
-  recordedAt: DateTime(2026, 1, 1),
-);
+Recording _recording(String id, String path, {String line = 'line-1'}) =>
+    Recording(
+      id: id,
+      scriptLineId: line,
+      character: 'HAMLET',
+      localPath: path,
+      durationMs: 10,
+      recordedAt: DateTime(2026, 1, 1),
+    );
 
 /// Never ready: jobs stay queued, as they do offline.
 class _OfflineUploader implements RecordingUploader {
@@ -138,6 +139,51 @@ void main() {
     );
     expect(preferences.containsKey('rehearsal_history:user-b'), isTrue);
     expect((await guest.getAllProductions()).single.id, 'g1');
+  });
+
+  test('another account on this device keeps its part of a shared production, '
+      'and the deleted one leaves nothing in it', () async {
+    final deleted = ProductionRepository(db, accountNamespace: 'user-a');
+    final other = ProductionRepository(db, accountNamespace: 'user-b');
+    final mine = await file('takes/mine.m4a');
+    final theirs = await file('takes/theirs.m4a');
+    final mineElsewhere = await file('takes/mine-elsewhere.m4a');
+    final pdf = await file('scripts/shared.pdf');
+
+    // Both joined "shared"; user-a opened it last. "b1" is listed under
+    // user-b, with a take of user-a still in it.
+    await other.saveProduction(_production('shared'));
+    await other.saveRecording(
+      'shared',
+      _recording('rec-b', theirs.path, line: 'line-2'),
+    );
+    await deleted.saveProduction(_production('shared'));
+    await deleted.saveRecording('shared', _recording('rec-a', mine.path));
+    await other.saveProduction(_production('b1'));
+    await deleted.saveRecording('b1', _recording('rec-a2', mineElsewhere.path));
+    SharedPreferences.setMockInitialValues({'voice_preset_shared': 'x'});
+    final preferences = await SharedPreferences.getInstance();
+
+    final complete = await purgeLocalAccountData(
+      repository: deleted,
+      preferences: preferences,
+      documents: documents,
+    );
+
+    expect(complete, isTrue);
+    expect(await deleted.getAllProductions(), isEmpty);
+    expect([
+      for (final p in await other.getAllProductions()) p.id,
+    ], unorderedEquals(['shared', 'b1']));
+    expect(await theirs.exists(), isTrue);
+    expect(await pdf.exists(), isTrue);
+    expect(preferences.containsKey('voice_preset_shared'), isTrue);
+    expect(await mine.exists(), isFalse);
+    expect(await mineElsewhere.exists(), isFalse);
+    final owners = await db
+        .customSelect('SELECT DISTINCT owner FROM recordings')
+        .get();
+    expect([for (final row in owners) row.read<String>('owner')], ['user-b']);
   });
 
   test('leaves guest productions alone', () async {

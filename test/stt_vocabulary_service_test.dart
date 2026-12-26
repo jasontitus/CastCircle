@@ -195,6 +195,40 @@ void main() {
     });
   });
 
+  group('a short word is not another one', () {
+    double score(String expected, String recognized) =>
+        service.correctedMatchScore(
+          expected: expected,
+          recognized: recognized,
+          productionId: 'test-prod',
+        );
+
+    test('wrong words of one or two letters stay wrong', () {
+      service.buildFromScript('test-prod', []);
+      expect(score('I am', 'He is'), lessThan(0.6));
+      expect(score('Go to it', 'No I am'), lessThan(0.7));
+      expect(score('I must go to him', 'We must do in him'), lessThan(0.9));
+      expect(
+        service.correct(
+          recognized: 'He is',
+          expectedText: 'I am',
+          productionId: 'test-prod',
+        ),
+        'He is',
+      );
+    });
+
+    test('nor do they become a name of the play', () {
+      service.buildFromScript('test-prod', [_line('1', 'SIR IAN', 'Hush')]);
+      expect(score('Sir Ian', 'So in'), lessThan(0.6));
+    });
+
+    test('longer words that were misheard are still corrected', () {
+      service.buildFromScript('test-prod', []);
+      expect(score('The dagger is before me', 'The dager is befour me'), 1);
+    });
+  });
+
   group('editDistance', () {
     // Testing via the public interface indirectly
     test('close words get corrected', () {

@@ -73,16 +73,20 @@ class DemoProductionService {
           locale: _locale,
         );
 
-    final script = await _parseBundledScript();
+    // Reopening keeps what the user changed or recorded: parsing again would
+    // give every line a new id and detach the takes.
+    final saved = existing == null
+        ? null
+        : await loadPersistedScript(ref, productionId);
+    final script = saved ?? await _parseBundledScript();
 
     if (existing == null) {
       await ref.read(productionsProvider.notifier).add(production);
     }
-    ref.read(currentProductionProvider.notifier).state = production;
-    ref.read(currentScriptProvider.notifier).state = script;
+    setCurrentProduction(ref, production, script: script);
 
     // Local only — persistScript() would also try the cloud.
-    await persistScriptLocally(ref, production.id, script);
+    if (saved == null) await persistScriptLocally(ref, production.id, script);
     await VoiceConfigService.instance.setPreset(production.id, _presetId);
     await _preselectCharacter(ref, script);
 

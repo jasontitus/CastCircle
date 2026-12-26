@@ -1,5 +1,10 @@
+import '../data/models/cast_member_model.dart';
 import '../data/services/deep_link_service.dart';
 import 'constants.dart';
+
+/// What someone invited as [role] does with a character.
+String inviteVerb(CastRole? role) =>
+    role == CastRole.understudy ? 'understudy' : 'play';
 
 /// The wording of every invitation the app shares.
 ///
@@ -31,12 +36,13 @@ class InviteText {
     required String characterName,
     required String? joinCode,
     String? actorName,
+    CastRole? role,
     bool reminder = false,
   }) {
     final opening = reminder
-        ? "Reminder: You're invited to play $characterName in "
+        ? "Reminder: You're invited to ${inviteVerb(role)} $characterName in "
               '"$productionTitle" on CastCircle.'
-        : "You're invited to play $characterName in \"$productionTitle\" "
+        : "You're invited to ${inviteVerb(role)} $characterName in \"$productionTitle\" "
               'on CastCircle!';
     if (joinCode == null || joinCode.isEmpty) {
       return _withoutCode(opening);
@@ -45,6 +51,7 @@ class InviteText {
       code: joinCode,
       characterName: characterName,
       actorName: actorName,
+      role: role,
     );
     return _withJoinSteps(opening, link, joinCode);
   }

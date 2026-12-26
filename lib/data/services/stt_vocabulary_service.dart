@@ -1,3 +1,5 @@
+import 'dart:math';
+
 import 'package:flutter/foundation.dart'; // also re-exports Int32List
 
 import '../models/script_models.dart';
@@ -200,9 +202,7 @@ class SttVocabularyService {
 
       // Short or proportionally large rewrites are generic words, not
       // high-confidence pronunciations of the same token.
-      final maxDistance =
-          (wrong.length > right.length ? wrong.length : right.length) ~/ 3;
-      final threshold = maxDistance > 2 ? 2 : maxDistance;
+      final threshold = _maxNearDistance(wrong, right);
       if (_editDistanceAtMost(wrong, right, threshold) > threshold) continue;
 
       corrections ??= _actorCorrections.putIfAbsent(
@@ -270,7 +270,8 @@ class SttVocabularyService {
 
     for (final word in words) {
       final lower = word.toLowerCase().replaceAll(_nonWordRe, '');
-      if (lower.isEmpty || (resolvedWords?.contains(lower) ?? false)) {
+      // A word of one or two letters is no misheard name (_maxNearDistance).
+      if (lower.length < 3 || (resolvedWords?.contains(lower) ?? false)) {
         corrected.add(word);
         continue;
       }
@@ -361,6 +362,12 @@ class SttVocabularyService {
     return corrected.join(' ');
   }
 
+  /// How many letters may differ between two spellings of one word. "He" and
+  /// "I" are two letters apart, and so are "is" and "am": words of one or two
+  /// letters have to be the same.
+  static int _maxNearDistance(String a, String b) =>
+      min(2, max(a.length, b.length) ~/ 3);
+
   static List<(int, int)> _alignNearWords(
     List<String> recognized,
     List<String> expected,
@@ -370,8 +377,10 @@ class SttVocabularyService {
     var i = 0;
     var j = 0;
 
-    bool near(int ri, int ej) =>
-        _editDistanceAtMost(recognized[ri], expected[ej], 2) <= 2;
+    bool near(int ri, int ej) {
+      final limit = _maxNearDistance(recognized[ri], expected[ej]);
+      return _editDistanceAtMost(recognized[ri], expected[ej], limit) <= limit;
+    }
 
     while (i < recognized.length && j < expected.length) {
       if (recognized[i] == expected[j]) {

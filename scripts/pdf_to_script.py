@@ -164,7 +164,12 @@ def _detect_running_headers(page_dicts: list[dict]) -> set[str]:
 
 
 def _find_play_start(page_dicts: list[dict]) -> int:
-    """Locate Act 1 using generic Folger layout and content evidence."""
+    """Locate Act 1 using generic Folger layout and content evidence.
+
+    A page that also shows Scene 1 wins, because a cast list or contents page
+    can mention the act alone.
+    """
+    act_only_page = None
     for page_index, page_dict in enumerate(page_dicts):
         lines = list(_iter_layout_lines(page_dict))
         has_act_one = any(
@@ -186,6 +191,11 @@ def _find_play_start(page_dicts: list[dict]) -> int:
         )
         if has_scene_one and has_play_content:
             return page_index
+        if has_play_content and act_only_page is None:
+            act_only_page = page_index
+
+    if act_only_page is not None:
+        return act_only_page
 
     raise ValueError(
         "could not locate the first act in this Folger PDF; "
@@ -220,6 +230,8 @@ def _extract_folger(doc: pymupdf.Document) -> str:
     output: list[str] = []
     current_char = ''
     play_start_page = _find_play_start(page_dicts)
+    orphan_dialogue_count = 0
+    orphan_dialogue_samples: list[str] = []
 
     for pg_idx in range(play_start_page, doc.page_count):
         blocks = page_dicts[pg_idx]["blocks"]
@@ -329,14 +341,23 @@ def _extract_folger(doc: pymupdf.Document) -> str:
                 if dialogue_parts:
                     output.append(' '.join(dialogue_parts))
             elif dialogue_parts:
-                if not current_char:
-                    print(
-                        f"Warning: discarded orphan dialogue on PDF page {pg_idx + 1}: "
-                        f"{' '.join(dialogue_parts)[:80]}",
-                        file=sys.stderr,
-                    )
+                dialogue = ' '.join(dialogue_parts)
+                if not current_char and not stage_dir:
+                    orphan_dialogue_count += 1
+                    if len(orphan_dialogue_samples) < 3:
+                        orphan_dialogue_samples.append(
+                            f'page {pg_idx + 1}: {dialogue[:80]}'
+                        )
                     continue
-                output.append(' '.join(dialogue_parts))
+                output.append(dialogue)
+
+    if orphan_dialogue_count:
+        samples = '; '.join(orphan_dialogue_samples)
+        print(
+            f'Skipped {orphan_dialogue_count} orphan dialogue line(s). '
+            f'Samples: {samples}',
+            file=sys.stderr,
+        )
 
     return '\n'.join(output)
 

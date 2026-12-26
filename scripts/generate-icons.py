@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Render every platform's app icon from the single source artwork.
 
-    python3 scripts/generate-icons.py [--src assets/castcircleicon.jpeg]
+    python3 scripts/generate-icons.py [--src branding/castcircleicon.jpeg]
+    python3 scripts/generate-icons.py --check    # only compare the Play icon
 
 Writes (all of these are checked in, so the diff shows what changed):
 
@@ -29,7 +30,7 @@ import argparse
 import os
 import sys
 
-from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont, ImageOps, ImageStat
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -278,16 +279,30 @@ def gen_play(src, full=None):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--src', default='assets/castcircleicon.jpeg')
+    ap.add_argument('--src', default='branding/castcircleicon.jpeg')
     ap.add_argument('--crop', type=float, default=CROP,
                     help='fraction of the artwork to keep, from the centre '
                          '(1.0 = the whole frame)')
+    ap.add_argument('--check', action='store_true',
+                    help='write nothing; fail if the Play icon was not made '
+                         'from this artwork')
     args = ap.parse_args()
 
     path = args.src if os.path.isabs(args.src) else os.path.join(ROOT, args.src)
     if not os.path.exists(path):
         sys.exit(f'✗ source artwork not found: {path}')
     src = square_source(path, crop=args.crop)
+    if args.check:
+        icon = os.path.join(ROOT, 'fastlane/metadata/android/en-US/images/icon.png')
+        with Image.open(icon) as current:
+            made = resized(src, 512)
+            if current.size != made.size:
+                sys.exit('✗ icon.png has another size')
+            difference = ImageChops.difference(made, current.convert('RGB'))
+        # Not exactly zero: JPEG decoders differ slightly between machines.
+        if max(ImageStat.Stat(difference).mean) > 2:
+            sys.exit('✗ icon.png was not made from this artwork')
+        return
     # The feature graphic's background samples the UNCROPPED corners, which
     # hold the palette's full range.
     full = square_source(path)

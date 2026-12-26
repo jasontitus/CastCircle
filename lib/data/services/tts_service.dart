@@ -74,9 +74,46 @@ class TtsService {
   final Map<String, Map<String, String>> _characterSystemVoices = {};
   final Map<String, double> _characterPitches = {}; // gender-based pitch
   List<dynamic> _availableSystemVoices = [];
+  String _systemLocale = 'en-US';
 
   // Kokoro MLX state
   bool _kokoroLoaded = false;
+
+  void _setKokoroLoaded(bool loaded) {
+    _kokoroLoaded = loaded;
+    _kokoroLoadedNotifier.value = loaded;
+  }
+
+  /// Unload in progress. A load waits for it: the native side would otherwise
+  /// answer "already loaded" for an engine that is about to be dropped.
+  Future<void>? _unloading;
+
+  /// True after the model was unloaded only to free memory. It is still on
+  /// disk, so the next [init] or [speak] loads it again. Stays true until
+  /// that has worked.
+  bool _reloadOnDemand = false;
+
+  /// First start in progress, shared by everyone who asks for it.
+  Future<void>? _initializing;
+
+  /// Load in progress, shared by everyone who needs the voices.
+  Future<bool>? _loading;
+  DateTime _loadStartedAt = DateTime(0);
+
+  /// Nobody waits longer than this for a load; lines then use the system
+  /// voice, and Kokoro once it is there.
+  static const _longestLoadWait = Duration(seconds: 30);
+
+  /// After a failed load, lines go on with the system voice for a while, and
+  /// after a few failures until the next [init]. Each attempt can hold a line
+  /// up for seconds.
+  static const _retryAfter = Duration(minutes: 1);
+  static const _maxFailedLoads = 3;
+  int _failedLoads = 0;
+  DateTime _loadFailedAt = DateTime(0);
+
+  @visibleForTesting
+  static DateTime Function() now = DateTime.now;
 
   /// Listenable mirror of [_kokoroLoaded] for screens that rebuild when the
   /// on-device model becomes (or stops being) ready.
@@ -84,6 +121,7 @@ class TtsService {
   ValueListenable<bool> get kokoroLoadedListenable => _kokoroLoadedNotifier;
   var _nextSynthesisGroup = 0;
   final Set<String> _ownedMlxDeliveries = {};
+  final Set<String> _prefetchedMlxDeliveries = {};
   var _deliveryEpoch = 0;
 
   /// Fired the moment a line's FIRST audio actually starts playing.
@@ -106,6 +144,9 @@ class TtsService {
   bool _usingSystemTts =
       false; // true only when system TTS is actively speaking
 
+  @visibleForTesting
+  Function? get completionHandler => _completionHandler;
+
   TtsEngine get activeEngine => _activeEngine;
   bool get isKokoroLoaded => _kokoroLoaded;
   bool get isInitialized => _initialized;
@@ -113,6 +154,7 @@ class TtsService {
   /// Set the system TTS language to match the production locale.
   /// Also refreshes and logs the filtered voice pool for diagnostics.
   Future<void> setLocale(String locale) async {
+    _systemLocale = locale;
     await _systemTts.setLanguage(locale);
     _availableSystemVoices = await _systemTts.getVoices as List<dynamic>;
     // Log available voices for the locale so we can debug accent/gender issues
@@ -138,14 +180,73 @@ class TtsService {
 
   /// Try to load Kokoro after model files are downloaded.
   /// Call this when the model download completes post-init.
-  Future<bool> tryLoadKokoro() async {
+  Future<bool> tryLoadKokoro() {
+    final running = _loading;
+    if (running != null) return running;
+    if (_kokoroLoaded) return Future.value(true);
+    _loadStartedAt = now();
+    late final Future<bool> loading;
+    loading = _loadKokoro().whenComplete(() {
+      if (identical(_loading, loading)) _loading = null;
+    });
+    return _loading = loading;
+  }
+
+  Future<bool> _loadKokoro() async {
+    var loaded = false;
+    try {
+      loaded = await _loadAnyKokoro();
+    } catch (e, stack) {
+      DebugLogService.instance.logError(
+        LogCategory.tts,
+        'Kokoro load failed',
+        e,
+        stack,
+      );
+    }
+    if (loaded) {
+      _reloadOnDemand = false;
+      _failedLoads = 0;
+    } else {
+      _failedLoads++;
+      _loadFailedAt = now();
+    }
+    return loaded;
+  }
+
+  /// Bring back voices that were unloaded to free memory. [persistent] tries
+  /// even after repeated failures.
+  Future<void> _reloadKokoro({required bool persistent}) async {
+    if (_kokoroLoaded || !_reloadOnDemand) return;
+    if (_loading == null && !persistent) {
+      if (_failedLoads >= _maxFailedLoads) return;
+      if (_failedLoads > 0 && now().difference(_loadFailedAt) < _retryAfter) {
+        return;
+      }
+    }
+    final loading = tryLoadKokoro();
+    final wait = _longestLoadWait - now().difference(_loadStartedAt);
+    if (wait <= Duration.zero) return;
+    await loading.timeout(
+      wait,
+      onTimeout: () {
+        DebugLogService.instance.logError(
+          LogCategory.tts,
+          'Kokoro is still loading; not waiting for it any longer',
+        );
+        return false;
+      },
+    );
+  }
+
+  Future<bool> _loadAnyKokoro() async {
+    await _unloading;
     if (_kokoroLoaded) return true;
     final dlog = DebugLogService.instance;
     dlog.log(LogCategory.tts, 'tryLoadKokoro: attempting post-download load');
 
     // Try MLX first (iOS)
-    _kokoroLoaded = await _initKokoroMlx();
-    _kokoroLoadedNotifier.value = _kokoroLoaded;
+    _setKokoroLoaded(await _initKokoroMlx());
     if (_kokoroLoaded) {
       _activeEngine = TtsEngine.kokoroMlx;
       dlog.log(
@@ -158,7 +259,7 @@ class TtsService {
     // Android: sherpa-onnx engine
     if (Platform.isAndroid &&
         await KokoroOnnxService.instance.ensureStarted()) {
-      _kokoroLoaded = true;
+      _setKokoroLoaded(true);
       _activeEngine = TtsEngine.kokoroOnnx;
       dlog.log(
         LogCategory.tts,
@@ -190,20 +291,26 @@ class TtsService {
     'bm_lewis',
   ];
 
-  Future<void> init() async {
-    if (_initialized) return;
+  /// Get ready to speak. Called again later (a rehearsal opens), it brings
+  /// back voices that were unloaded to free memory.
+  Future<void> init() {
+    if (_initialized) return _reloadKokoro(persistent: true);
+    return _initializing ??= _initialize().whenComplete(
+      () => _initializing = null,
+    );
+  }
 
+  Future<void> _initialize() async {
     // Try to load Kokoro on device: MLX on Apple platforms, sherpa-onnx on
     // Android.
     final dlog = DebugLogService.instance;
-    _kokoroLoaded = await _initKokoroMlx();
-    _kokoroLoadedNotifier.value = _kokoroLoaded;
+    _setKokoroLoaded(await _initKokoroMlx());
     if (_kokoroLoaded) {
       _activeEngine = TtsEngine.kokoroMlx;
       dlog.log(LogCategory.tts, 'Kokoro MLX loaded successfully');
     } else if (Platform.isAndroid &&
         await KokoroOnnxService.instance.ensureStarted()) {
-      _kokoroLoaded = true;
+      _setKokoroLoaded(true);
       _activeEngine = TtsEngine.kokoroOnnx;
       dlog.log(LogCategory.tts, 'Kokoro ONNX loaded successfully');
     } else {
@@ -367,32 +474,7 @@ class TtsService {
     // Also assign a system TTS voice as fallback, filtered by locale and gender
     if (_availableSystemVoices.isNotEmpty) {
       final targetLocale = locale ?? 'en-US';
-      // Filter voices matching the requested locale (e.g. en-GB, en-US)
-      final localeVoices = _availableSystemVoices.where((v) {
-        if (v is! Map) return false;
-        final vLocale = v['locale']?.toString() ?? '';
-        return vLocale.replaceAll('_', '-').toLowerCase() ==
-                targetLocale.replaceAll('_', '-').toLowerCase() ||
-            vLocale.split(RegExp(r'[-_]')).first.toLowerCase() ==
-                targetLocale.split(RegExp(r'[-_]')).first.toLowerCase();
-      }).toList();
-
-      // Prefer exact locale match, fall back to same-language voices
-      final exactMatch = localeVoices.where((v) {
-        final vLocale =
-            (v as Map)['locale']
-                ?.toString()
-                .replaceAll('_', '-')
-                .toLowerCase() ??
-            '';
-        return vLocale == targetLocale.replaceAll('_', '-').toLowerCase();
-      }).toList();
-
-      final pool = exactMatch.isNotEmpty
-          ? exactMatch
-          : localeVoices.isNotEmpty
-          ? localeVoices
-          : _availableSystemVoices;
+      final pool = _systemVoicesFor(targetLocale);
 
       // Filter by gender using Google TTS voice name conventions.
       // On-device voices use pattern: en-{cc}-x-{prefix}{letter}-{local|network}
@@ -423,6 +505,51 @@ class TtsService {
       }
     }
     return validVoice;
+  }
+
+  /// The system voices to choose from for [locale]: that very locale if there
+  /// are any, else the same language, else all. A voice on the device goes
+  /// before the right accent, because the others send the line to a server.
+  List<dynamic> _systemVoicesFor(String locale) {
+    String localeOf(dynamic voice) => voice is Map
+        ? (voice['locale']?.toString() ?? '').replaceAll('_', '-').toLowerCase()
+        : '';
+    final target = locale.replaceAll('_', '-').toLowerCase();
+    final language = target.split('-').first;
+    final sameLanguage = _availableSystemVoices
+        .where((v) => localeOf(v).split('-').first == language)
+        .toList();
+    final voices = _onDevice(
+      sameLanguage.isEmpty ? _availableSystemVoices : sameLanguage,
+    );
+    final exact = voices.where((v) => localeOf(v) == target).toList();
+    return exact.isEmpty ? voices : exact;
+  }
+
+  /// Without the voices that need the network, and without those that still
+  /// have to be downloaded, as long as others are left.
+  static List<dynamic> _onDevice(List<dynamic> voices) {
+    final local = voices.where((v) => !_needsNetwork(v)).toList();
+    final installed = local
+        .where((v) => !'${(v as Map)['features']}'.contains('notInstalled'))
+        .toList();
+    if (installed.isNotEmpty) return installed;
+    return local.isNotEmpty ? local : voices;
+  }
+
+  /// Only Android has such voices, and says so for each. Google also puts it
+  /// in the name.
+  static bool _needsNetwork(dynamic voice) =>
+      voice is! Map ||
+      voice['network_required']?.toString() == '1' ||
+      '${voice['name']}'.toLowerCase().endsWith('-network');
+
+  /// For a character without a voice of its own. Null leaves the choice to the
+  /// phone, which is fine where all voices are on the device.
+  Map<String, String>? get _defaultSystemVoice {
+    if (!_availableSystemVoices.any(_needsNetwork)) return null;
+    final voice = _systemVoicesFor(_systemLocale).first;
+    return voice is Map ? Map<String, String>.from(voice) : null;
   }
 
   /// Determine gender of a Google TTS on-device voice from its name.
@@ -497,7 +624,11 @@ class TtsService {
     String? character,
     List<Future<String?>>? precomputedChunks,
   }) async {
-    if (!_initialized) await init();
+    if (!_initialized) {
+      final gen = _speakGen;
+      await init();
+      if (gen != _speakGen) return; // stopped before the voice was ready
+    }
     // Stage directions in parentheses/brackets are never spoken — strip them so
     // the TTS reads only the dialogue. Abbreviations expand ("Mr." → "Mister")
     // so their periods can't read as sentence ends — see expandAbbreviations.
@@ -528,6 +659,17 @@ class TtsService {
       return;
     }
 
+    if (!_kokoroLoaded && _reloadOnDemand) {
+      final gen = _speakGen;
+      await _reloadKokoro(persistent: false);
+      if (gen != _speakGen) {
+        if (precomputedChunks != null) {
+          unawaited(releasePreparedKokoro(precomputedChunks));
+        }
+        return;
+      }
+    }
+
     // Try Kokoro MLX first (iOS only)
     if (_kokoroLoaded) {
       final gen = _speakGen;
@@ -548,13 +690,20 @@ class TtsService {
         LogCategory.tts,
         'Kokoro MLX failed, falling back to system TTS',
       );
+    } else if (precomputedChunks != null) {
+      unawaited(releasePreparedKokoro(precomputedChunks));
     }
 
     // Fall back to system TTS.
     // Release just_audio's audio session first — on Android, it holds exclusive
     // audio focus and flutter_tts silently fails to acquire it, producing no audio
     // and no completion callback, which stalls rehearsal.
+    //
+    // Pause, Next or leaving can come during any of these waits. The voice
+    // would then speak over whatever follows, so look again before it starts.
+    final gen = _speakGen;
     await _audioPlayer.stop();
+    if (gen != _speakGen) return;
     _usingSystemTts = true;
     // Same .record-session hazard as the Kokoro path: make sure the shared
     // session is playback-capable before speaking. iOS only — on Android,
@@ -564,16 +713,15 @@ class TtsService {
       await PlaybackSession.ensurePlayback();
     }
     dlog.log(LogCategory.tts, 'System TTS requested (chars=${text.length})');
-    if (character != null && _characterSystemVoices.containsKey(character)) {
-      final voice = _characterSystemVoices[character]!;
-      await _systemTts.setVoice(voice);
-    }
+    final voice = _characterSystemVoices[character] ?? _defaultSystemVoice;
+    if (voice != null) await _systemTts.setVoice(voice);
     // Apply gender-based pitch (male=0.8 deeper, female=1.15 higher)
     final pitch =
         (character != null && _characterPitches.containsKey(character))
         ? _characterPitches[character]!
         : 1.0;
     await _systemTts.setPitch(pitch);
+    if (gen != _speakGen) return;
     await _systemTts.speak(text);
   }
 
@@ -616,7 +764,6 @@ class TtsService {
   /// "Mr." off as its own one-word chunk, multiplying per-chunk playback
   /// gaps: the "slow playthrough" complaint). Expanding to the full word
   /// removes the false boundary at every layer and pins the pronunciation.
-  @visibleForTesting
   static final _abbrevRe = RegExp(
     r'\b(Mr|Mrs|Ms|Dr|Prof|Rev|Capt|Col|Lt|Sgt|Jr|Sr|St)\.',
   );
@@ -745,6 +892,7 @@ class TtsService {
     required double speed,
     required String requestGroup,
     bool urgent = false,
+    bool callerOwned = false,
   }) {
     if (KokoroOnnxService.speakerIdForVoice(voice) == null) {
       DebugLogService.instance.logError(
@@ -771,15 +919,23 @@ class TtsService {
         'urgent': urgent,
       }),
       deliveryEpoch,
+      callerOwned: callerOwned,
     );
   }
 
   Future<String?> _trackMlxDelivery(
     Future<String?> synthesis,
-    int deliveryEpoch,
-  ) async {
+    int deliveryEpoch, {
+    bool callerOwned = false,
+  }) async {
     final path = await synthesis;
     if (path == null || path.isEmpty) return path;
+    if (callerOwned) {
+      // Prefetched for a LATER line: stop() must not reclaim it. Released by
+      // speak() after playback or by releasePreparedKokoro().
+      _prefetchedMlxDeliveries.add(path);
+      return path;
+    }
     if (deliveryEpoch != _deliveryEpoch) {
       _ownedMlxDeliveries.add(path);
       await _releaseSynthesizedPath(path);
@@ -804,9 +960,14 @@ class TtsService {
   }
 
   Future<void> _releaseSynthesizedPath(String? path) async {
-    if (path == null || !_ownedMlxDeliveries.contains(path)) return;
+    if (path == null ||
+        !(_ownedMlxDeliveries.contains(path) ||
+            _prefetchedMlxDeliveries.contains(path))) {
+      return;
+    }
     if (await _releaseNativeDelivery(path)) {
       _ownedMlxDeliveries.remove(path);
+      _prefetchedMlxDeliveries.remove(path);
     }
   }
 
@@ -893,7 +1054,7 @@ class TtsService {
         String? audioPath;
         if (usePrecomputed) {
           consumedPrecomputed = i + 1;
-          audioPath = await precomputedChunks![i];
+          audioPath = await precomputedChunks[i];
         } else {
           audioPath =
               await (nextOnDemand ??
@@ -982,14 +1143,20 @@ class TtsService {
           );
         }
 
+        // Stopped meanwhile? The file and the audio session then belong to
+        // whatever came next.
+        if (gen != _speakGen) return true;
         await _audioPlayer.stop();
+        if (gen != _speakGen) return true;
         await _audioPlayer.setFilePath(audioPath);
+        if (gen != _speakGen) return true;
         if (i == 0) {
           // STT leaves the shared iOS session in .record, in which just_audio
           // plays silently. Native synthesis no longer flips the session (it
           // used to, which broke live STT when rehearsal prefetched the next
           // line) — so the flip to .playback must happen here, at play time.
           await PlaybackSession.ensurePlayback();
+          if (gen != _speakGen) return true;
           DebugLogService.instance.log(
             LogCategory.tts,
             'Kokoro playing audio (chunks=${chunks.length})',
@@ -1093,9 +1260,7 @@ class TtsService {
       if (queued != null) {
         unawaited(releasePreparedKokoro([queued]));
       }
-      if (usePrecomputed &&
-          precomputedChunks != null &&
-          consumedPrecomputed < precomputedChunks.length) {
+      if (usePrecomputed && consumedPrecomputed < precomputedChunks.length) {
         unawaited(
           releasePreparedKokoro(precomputedChunks.sublist(consumedPrecomputed)),
         );
@@ -1134,6 +1299,7 @@ class TtsService {
           voice: voice,
           speed: speed,
           requestGroup: requestGroup,
+          callerOwned: true,
         ).catchError((Object e) {
           DebugLogService.instance.logError(
             LogCategory.tts,
@@ -1217,27 +1383,66 @@ class TtsService {
     // _fireCompletion which provides the _isSpeaking guard.
   }
 
-  /// Unload the Kokoro MLX model from memory (keeps the files on disk),
-  /// clearing its MLX/Metal buffers. Used to free RAM before a heavy operation
-  /// like on-device LLM script cleanup, where Kokoro + a multi-GB LLM can't
-  /// both be resident. Falls back to system TTS until [tryLoadKokoro] reloads.
-  Future<void> unloadKokoro() async {
+  /// Stop calling back a screen that is closing. A newer screen may have put
+  /// its own handlers here already; those stay.
+  void removeHandlers({
+    required Function completion,
+    required void Function() playbackStarted,
+  }) {
+    if (_completionHandler == completion) _completionHandler = null;
+    if (onPlaybackStarted == playbackStarted) onPlaybackStarted = null;
+  }
+
+  /// Unload the Kokoro model from memory (keeps the files on disk). Falls back
+  /// to system TTS until [tryLoadKokoro] loads it again.
+  ///
+  /// [reloadOnDemand] is for freeing memory while the voice is still wanted:
+  /// the next [init] or [speak] loads it again.
+  Future<void> unloadKokoro({bool reloadOnDemand = false}) async {
+    if (!reloadOnDemand) {
+      _reloadOnDemand = false;
+      // Its files are about to go: do not let a load finish after this.
+      await _loading;
+    }
+    final running = _unloading;
+    if (running != null) return running;
     if (!_kokoroLoaded) return;
+    final engine = _activeEngine;
+    // Before the await, so nothing new is sent to an engine on its way out.
+    _setKokoroLoaded(false);
+    _activeEngine = TtsEngine.system;
+    _reloadOnDemand = reloadOnDemand;
+    final unloading = _unloadEngine(engine);
+    _unloading = unloading;
     try {
-      await _channel.invokeMethod('unloadModel');
+      await unloading;
+    } finally {
+      _unloading = null;
+    }
+  }
+
+  Future<void> _unloadEngine(TtsEngine engine) async {
+    try {
+      if (engine == TtsEngine.kokoroOnnx) {
+        await KokoroOnnxService.instance.stop();
+      } else {
+        await _channel.invokeMethod('unloadModel');
+      }
+      DebugLogService.instance.log(LogCategory.tts, 'Kokoro unloaded');
     } catch (e) {
-      debugPrint('Kokoro MLX: unload failed: $e');
-      _kokoroLoaded = false;
-      _kokoroLoadedNotifier.value = false;
-      _activeEngine = TtsEngine.system;
+      DebugLogService.instance.logError(
+        LogCategory.tts,
+        'Kokoro unload failed',
+        e,
+      );
     }
   }
 
   /// Delete the on-device Kokoro model to free storage.
   Future<void> deleteModel() async {
     try {
-      _kokoroLoaded = false;
-      _kokoroLoadedNotifier.value = false;
+      _reloadOnDemand = false;
+      _setKokoroLoaded(false);
       _activeEngine = TtsEngine.system;
     } catch (e) {
       debugPrint('Kokoro MLX: delete failed: $e');

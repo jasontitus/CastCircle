@@ -1,0 +1,70 @@
+diff --git a/lib/data/services/tts_service.dart b/lib/data/services/tts_service.dart
+index 9a9f4d1..e27910f 100644
+--- a/lib/data/services/tts_service.dart
++++ b/lib/data/services/tts_service.dart
+@@ -84,6 +84,7 @@ class TtsService {
+   ValueListenable<bool> get kokoroLoadedListenable => _kokoroLoadedNotifier;
+   var _nextSynthesisGroup = 0;
+   final Set<String> _ownedMlxDeliveries = {};
++  final Set<String> _prefetchedMlxDeliveries = {};
+   var _deliveryEpoch = 0;
+ 
+   /// Fired the moment a line's FIRST audio actually starts playing.
+@@ -739,6 +740,7 @@ class TtsService {
+     required double speed,
+     required String requestGroup,
+     bool urgent = false,
++    bool callerOwned = false,
+   }) {
+     if (KokoroOnnxService.speakerIdForVoice(voice) == null) {
+       DebugLogService.instance.logError(
+@@ -765,15 +767,23 @@ class TtsService {
+         'urgent': urgent,
+       }),
+       deliveryEpoch,
++      callerOwned: callerOwned,
+     );
+   }
+ 
+   Future<String?> _trackMlxDelivery(
+     Future<String?> synthesis,
+-    int deliveryEpoch,
+-  ) async {
++    int deliveryEpoch, {
++    bool callerOwned = false,
++  }) async {
+     final path = await synthesis;
+     if (path == null || path.isEmpty) return path;
++    if (callerOwned) {
++      // Prefetched for a LATER line: stop() must not reclaim it. Released by
++      // speak() after playback or by releasePreparedKokoro().
++      _prefetchedMlxDeliveries.add(path);
++      return path;
++    }
+     if (deliveryEpoch != _deliveryEpoch) {
+       _ownedMlxDeliveries.add(path);
+       await _releaseSynthesizedPath(path);
+@@ -798,9 +808,14 @@ class TtsService {
+   }
+ 
+   Future<void> _releaseSynthesizedPath(String? path) async {
+-    if (path == null || !_ownedMlxDeliveries.contains(path)) return;
++    if (path == null ||
++        !(_ownedMlxDeliveries.contains(path) ||
++            _prefetchedMlxDeliveries.contains(path))) {
++      return;
++    }
+     if (await _releaseNativeDelivery(path)) {
+       _ownedMlxDeliveries.remove(path);
++      _prefetchedMlxDeliveries.remove(path);
+     }
+   }
+ 
+@@ -1114,6 +1129,7 @@ class TtsService {
+           voice: voice,
+           speed: speed,
+           requestGroup: requestGroup,
++          callerOwned: true,
+         ).catchError((Object e) {
+           DebugLogService.instance.logError(
+             LogCategory.tts,

@@ -28,6 +28,7 @@ class RecordingCharacterScreen extends ConsumerWidget {
         title: const Text('Record Lines'),
         leading: IconButton(
           icon: const Icon(Icons.arrow_back),
+          tooltip: 'Back',
           onPressed: () => context.pop(),
         ),
         actions: [

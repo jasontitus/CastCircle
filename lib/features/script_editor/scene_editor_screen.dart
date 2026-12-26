@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -7,6 +9,7 @@ import '../../core/responsive.dart';
 import '../../core/theme/app_theme.dart';
 import '../../data/models/script_models.dart';
 import '../../providers/production_providers.dart';
+import 'script_edit.dart';
 
 const _uuid = Uuid();
 
@@ -28,8 +31,16 @@ class SceneEditorScreen extends ConsumerStatefulWidget {
 
 class _SceneEditorScreenState extends ConsumerState<SceneEditorScreen> {
   @override
+  void dispose() {
+    // Undo belongs to this screen; don't leave it behind on the next one.
+    scheduleMicrotask(ScriptUndo.withdraw);
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
     final script = ref.watch(currentScriptProvider);
+    final canEdit = ref.watch(canEditScriptProvider);
 
     if (script == null) {
       return Scaffold(
@@ -50,140 +61,163 @@ class _SceneEditorScreenState extends ConsumerState<SceneEditorScreen> {
         title: Text('Scenes (${script.scenes.length})'),
         leading: IconButton(
           icon: const Icon(Icons.arrow_back),
+          tooltip: 'Back',
           onPressed: () => context.pop(),
         ),
         actions: [
-          IconButton(
-            icon: const Icon(Icons.help_outline),
-            tooltip: 'Scene break help',
-            onPressed: () => _showSceneBreakHelp(context),
-          ),
+          if (canEdit)
+            IconButton(
+              icon: const Icon(Icons.help_outline),
+              tooltip: 'Scene break help',
+              onPressed: () => _showSceneBreakHelp(context),
+            ),
         ],
       ),
-      body: ContentConstraint(
-        maxWidth: 720,
-        // Plain ListView: scene order derives from line order, so the
-        // ReorderableListView affordance was a lie — the drag animated and
-        // then snapped back, doing nothing.
-        child: ListView.builder(
-          padding: const EdgeInsets.all(16),
-          itemCount: script.scenes.length,
-          itemBuilder: (context, index) {
-            final scene = script.scenes[index];
-            final sceneLines = script.linesInScene(scene);
-            final dialogueCount = sceneLines
-                .where((l) => l.lineType == LineType.dialogue)
-                .length;
+      body: Column(
+        children: [
+          if (!canEdit) const ScriptReadOnlyNotice(),
+          Expanded(
+            child: ContentConstraint(
+              maxWidth: 720,
+              // Plain ListView: scene order derives from line order, so the
+              // ReorderableListView affordance was a lie — the drag animated and
+              // then snapped back, doing nothing.
+              child: ListView.builder(
+                padding: const EdgeInsets.all(16),
+                itemCount: script.scenes.length,
+                itemBuilder: (context, index) {
+                  final scene = script.scenes[index];
+                  final sceneLines = script.linesInScene(scene);
+                  final dialogueCount = sceneLines
+                      .where((l) => l.lineType == LineType.dialogue)
+                      .length;
 
-            return Card(
-              key: ValueKey(scene.id),
-              margin: const EdgeInsets.only(bottom: 12),
-              child: ExpansionTile(
-                leading: CircleAvatar(
-                  backgroundColor: Theme.of(
-                    context,
-                  ).colorScheme.primaryContainer,
-                  child: Text(
-                    '${index + 1}',
-                    style: TextStyle(
-                      color: Theme.of(context).colorScheme.onPrimaryContainer,
-                      fontWeight: FontWeight.bold,
-                    ),
-                  ),
-                ),
-                title: Text(
-                  scene.sceneName,
-                  style: const TextStyle(fontWeight: FontWeight.bold),
-                ),
-                subtitle: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    if (scene.location.isNotEmpty)
-                      Text(
-                        scene.location,
-                        style: TextStyle(color: Colors.grey[500]),
-                      ),
-                    Text(
-                      '$dialogueCount lines \u2022 ${scene.characters.length} characters',
-                      style: Theme.of(context).textTheme.bodySmall,
-                    ),
-                  ],
-                ),
-                children: [
-                  // Character chips
-                  Padding(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 16,
-                      vertical: 4,
-                    ),
-                    child: Wrap(
-                      spacing: 4,
-                      runSpacing: 4,
-                      children: scene.characters.map((name) {
-                        final charIdx = charIndexByName[name] ?? -1;
-                        final color = charIdx >= 0
-                            ? AppTheme.colorForCharacter(charIdx)
-                            : Colors.grey;
-                        return Chip(
-                          label: Text(
-                            name,
-                            style: TextStyle(color: color, fontSize: 12),
+                  return Card(
+                    key: ValueKey(scene.id),
+                    margin: const EdgeInsets.only(bottom: 12),
+                    child: ExpansionTile(
+                      leading: CircleAvatar(
+                        backgroundColor: Theme.of(
+                          context,
+                        ).colorScheme.primaryContainer,
+                        child: Text(
+                          '${index + 1}',
+                          style: TextStyle(
+                            color: Theme.of(
+                              context,
+                            ).colorScheme.onPrimaryContainer,
+                            fontWeight: FontWeight.bold,
                           ),
-                          visualDensity: VisualDensity.compact,
-                        );
-                      }).toList(),
-                    ),
-                  ),
-                  if (scene.description.isNotEmpty)
-                    Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 16,
-                        vertical: 4,
-                      ),
-                      child: Text(
-                        scene.description,
-                        style: TextStyle(
-                          fontStyle: FontStyle.italic,
-                          color: Colors.grey[500],
-                          fontSize: 12,
                         ),
                       ),
-                    ),
-                  // Action buttons
-                  Padding(
-                    padding: const EdgeInsets.all(8),
-                    child: Row(
-                      mainAxisAlignment: MainAxisAlignment.end,
+                      title: Text(
+                        scene.sceneName,
+                        style: const TextStyle(fontWeight: FontWeight.bold),
+                      ),
+                      subtitle: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          if (scene.location.isNotEmpty)
+                            Text(
+                              scene.location,
+                              style: TextStyle(color: Colors.grey[400]),
+                            ),
+                          Text(
+                            '$dialogueCount lines \u2022 ${scene.characters.length} characters',
+                            style: Theme.of(context).textTheme.bodySmall,
+                          ),
+                        ],
+                      ),
                       children: [
-                        TextButton.icon(
-                          icon: const Icon(Icons.edit, size: 16),
-                          label: const Text('Rename'),
-                          onPressed: () => _renameScene(context, script, index),
+                        // Character chips
+                        Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 16,
+                            vertical: 4,
+                          ),
+                          child: Wrap(
+                            spacing: 4,
+                            runSpacing: 4,
+                            children: scene.characters.map((name) {
+                              final charIdx = charIndexByName[name] ?? -1;
+                              final color = charIdx >= 0
+                                  ? AppTheme.colorForCharacter(charIdx)
+                                  : Colors.grey;
+                              return Chip(
+                                label: Text(
+                                  name,
+                                  style: TextStyle(color: color, fontSize: 12),
+                                ),
+                                visualDensity: VisualDensity.compact,
+                              );
+                            }).toList(),
+                          ),
                         ),
-                        TextButton.icon(
-                          icon: const Icon(Icons.call_split, size: 16),
-                          label: const Text('Split'),
-                          onPressed: dialogueCount > 2
-                              ? () => _splitScene(context, script, index)
-                              : null,
-                        ),
-                        if (index < script.scenes.length - 1)
-                          TextButton.icon(
-                            icon: const Icon(Icons.merge, size: 16),
-                            label: const Text('Merge Next'),
-                            onPressed: () =>
-                                _mergeScenes(context, script, index),
+                        if (scene.description.isNotEmpty)
+                          Padding(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 16,
+                              vertical: 4,
+                            ),
+                            child: Text(
+                              scene.description,
+                              style: TextStyle(
+                                fontStyle: FontStyle.italic,
+                                color: Colors.grey[400],
+                                fontSize: 12,
+                              ),
+                            ),
+                          ),
+                        if (canEdit)
+                          Padding(
+                            padding: const EdgeInsets.all(8),
+                            child: Wrap(
+                              alignment: WrapAlignment.end,
+                              children: [
+                                TextButton.icon(
+                                  icon: const Icon(Icons.edit, size: 16),
+                                  label: const Text('Rename'),
+                                  onPressed: () =>
+                                      _renameScene(context, script, index),
+                                ),
+                                TextButton.icon(
+                                  icon: const Icon(Icons.call_split, size: 16),
+                                  label: const Text('Split'),
+                                  onPressed: dialogueCount > 2
+                                      ? () =>
+                                            _splitScene(context, script, index)
+                                      : null,
+                                ),
+                                if (index < script.scenes.length - 1)
+                                  TextButton.icon(
+                                    icon: const Icon(Icons.merge, size: 16),
+                                    label: const Text('Merge Next'),
+                                    onPressed: () =>
+                                        _mergeScenes(context, script, index),
+                                  ),
+                              ],
+                            ),
                           ),
                       ],
                     ),
-                  ),
-                ],
+                  );
+                },
               ),
-            );
-          },
-        ),
+            ),
+          ),
+        ],
       ),
     );
+  }
+
+  /// Where [scene] is in the script as it is now. It may have been updated
+  /// while a dialog was open; null, with a message, when the scene is gone.
+  (ParsedScript, int)? _now(ScriptScene scene) {
+    final script = ref.read(currentScriptProvider);
+    final index = script?.scenes.indexWhere((s) => s.id == scene.id) ?? -1;
+    if (script != null && index >= 0) return (script, index);
+    sayScriptChanged(context);
+    return null;
   }
 
   void _renameScene(BuildContext context, ParsedScript script, int sceneIndex) {
@@ -194,6 +228,7 @@ class _SceneEditorScreenState extends ConsumerState<SceneEditorScreen> {
     showDialog(
       context: context,
       builder: (context) => AlertDialog(
+        scrollable: true,
         title: const Text('Rename Scene'),
         content: Column(
           mainAxisSize: MainAxisSize.min,
@@ -223,11 +258,16 @@ class _SceneEditorScreenState extends ConsumerState<SceneEditorScreen> {
           ),
           FilledButton(
             onPressed: () {
-              final updated = scene.copyWith(
-                sceneName: nameController.text.trim(),
-                location: locationController.text.trim(),
-              );
-              _updateScene(script, sceneIndex, updated);
+              if (_now(scene) case (final script, final index)) {
+                _updateScene(
+                  script,
+                  index,
+                  script.scenes[index].copyWith(
+                    sceneName: nameController.text.trim(),
+                    location: locationController.text.trim(),
+                  ),
+                );
+              }
               Navigator.pop(context);
             },
             child: const Text('Save'),
@@ -251,6 +291,7 @@ class _SceneEditorScreenState extends ConsumerState<SceneEditorScreen> {
       context: context,
       builder: (context) => StatefulBuilder(
         builder: (context, setDialogState) => AlertDialog(
+          scrollable: true,
           title: const Text('Split Scene'),
           content: Column(
             mainAxisSize: MainAxisSize.min,
@@ -305,11 +346,9 @@ class _SceneEditorScreenState extends ConsumerState<SceneEditorScreen> {
             ),
             FilledButton(
               onPressed: () {
-                _performSplit(
-                  script,
-                  sceneIndex,
-                  dialogueLines[splitAt].orderIndex,
-                );
+                if (_now(scene) case (final script, final index)) {
+                  _performSplit(script, index, dialogueLines[splitAt].id);
+                }
                 Navigator.pop(context);
               },
               child: const Text('Split'),
@@ -327,6 +366,7 @@ class _SceneEditorScreenState extends ConsumerState<SceneEditorScreen> {
     showDialog(
       context: context,
       builder: (context) => AlertDialog(
+        scrollable: true,
         title: const Text('Merge Scenes'),
         content: Text(
           'Merge "${scene.sceneName}" and "${nextScene.sceneName}" into one scene?',
@@ -338,7 +378,15 @@ class _SceneEditorScreenState extends ConsumerState<SceneEditorScreen> {
           ),
           FilledButton(
             onPressed: () {
-              _performMerge(script, sceneIndex);
+              final first = _now(scene);
+              final second = first == null ? null : _now(nextScene);
+              if (first != null && second != null) {
+                if (second.$2 == first.$2 + 1) {
+                  _performMerge(first.$1, first.$2);
+                } else {
+                  sayScriptChanged(this.context);
+                }
+              }
               Navigator.pop(context);
             },
             child: const Text('Merge'),
@@ -352,6 +400,7 @@ class _SceneEditorScreenState extends ConsumerState<SceneEditorScreen> {
     showDialog(
       context: context,
       builder: (context) => AlertDialog(
+        scrollable: true,
         title: const Text('Scene Break Help'),
         content: const Text(
           'To add a scene break, split the scene that contains the line where '
@@ -385,31 +434,30 @@ class _SceneEditorScreenState extends ConsumerState<SceneEditorScreen> {
       }
     }
 
-    ref.read(currentScriptProvider.notifier).state = ParsedScript(
-      title: script.title,
-      lines: updatedLines,
-      characters: script.characters,
-      scenes: scenes,
-      rawText: script.rawText,
+    applyScriptEdit(
+      ref,
+      ParsedScript(
+        title: script.title,
+        lines: updatedLines,
+        characters: script.characters,
+        scenes: scenes,
+        rawText: script.rawText,
+      ),
+      undoMessage: 'Scene renamed',
     );
-    // Editor mutations used to live in memory only — an app kill, or
-    // simply opening another production, silently discarded them.
-    scheduleScriptSave(ref);
   }
 
   void _performSplit(
     ParsedScript script,
     int sceneIndex,
-    int splitAtOrderIndex,
+    String splitAtLineId,
   ) {
     final scene = script.scenes[sceneIndex];
     final scenes = List<ScriptScene>.from(script.scenes);
 
     // Find the line index in the full lines list
-    final splitLineIdx = script.lines.indexWhere(
-      (l) => l.orderIndex == splitAtOrderIndex,
-    );
-    if (splitLineIdx < 0) return;
+    final splitLineIdx = script.lines.indexWhere((l) => l.id == splitAtLineId);
+    if (splitLineIdx < 0) return sayScriptChanged(context);
 
     // Scene bounds go stale as soon as lines are deleted in the script editor,
     // so endLineIndex + 1 can run past the list — clamp exactly the way
@@ -473,16 +521,17 @@ class _SceneEditorScreenState extends ConsumerState<SceneEditorScreen> {
       ),
     );
 
-    ref.read(currentScriptProvider.notifier).state = ParsedScript(
-      title: script.title,
-      lines: script.lines,
-      characters: script.characters,
-      scenes: scenes,
-      rawText: script.rawText,
+    applyScriptEdit(
+      ref,
+      ParsedScript(
+        title: script.title,
+        lines: script.lines,
+        characters: script.characters,
+        scenes: scenes,
+        rawText: script.rawText,
+      ),
+      undoMessage: 'Scene split in two',
     );
-    // Editor mutations used to live in memory only — an app kill, or
-    // simply opening another production, silently discarded them.
-    scheduleScriptSave(ref);
   }
 
   void _performMerge(ParsedScript script, int sceneIndex) {
@@ -507,16 +556,17 @@ class _SceneEditorScreenState extends ConsumerState<SceneEditorScreen> {
     scenes.removeAt(sceneIndex + 1);
     scenes[sceneIndex] = merged;
 
-    ref.read(currentScriptProvider.notifier).state = ParsedScript(
-      title: script.title,
-      lines: script.lines,
-      characters: script.characters,
-      scenes: scenes,
-      rawText: script.rawText,
+    applyScriptEdit(
+      ref,
+      ParsedScript(
+        title: script.title,
+        lines: script.lines,
+        characters: script.characters,
+        scenes: scenes,
+        rawText: script.rawText,
+      ),
+      undoMessage: 'Scenes merged',
     );
-    // Editor mutations used to live in memory only — an app kill, or
-    // simply opening another production, silently discarded them.
-    scheduleScriptSave(ref);
   }
 
   String _truncate(String text, int maxLen) {

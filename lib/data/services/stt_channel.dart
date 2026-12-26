@@ -26,6 +26,8 @@ class SttChannel {
 
   void Function(String text, bool isFinal)? _onResult;
   void Function()? _onDone;
+  void Function()? _onError;
+  int _initializations = 0;
   int? _activeSessionId;
   int? _activeLevelSessionId;
 
@@ -46,17 +48,34 @@ class SttChannel {
   void Function(bool began, bool shouldResume)? onAudioInterruption;
   void Function()? onAudioRouteLost;
 
+  /// Called when the native side had to drop an open recording, on Android
+  /// also when the microphone itself failed. [sessionId] is the one it was
+  /// started with.
+  void Function(int? sessionId)? onRecordingLost;
+
   /// Initialize and request speech recognition permission.
   ///
   /// [locale] — BCP-47 locale for the speech recognizer (e.g. "en-US", "en-GB").
-  Future<bool> initialize({String locale = 'en-US'}) async {
+  ///
+  /// [microphone] asks for the microphone as well, and returns false without
+  /// it. Android always asks, but answers only for the recognizer.
+  Future<bool> initialize({
+    String locale = 'en-US',
+    bool microphone = false,
+  }) async {
     // Set up method call handler for callbacks from native
     _channel.setMethodCallHandler(_handleCallback);
 
+    // What an earlier call found may no longer be true, and the question may
+    // take the user a while to answer.
+    _initialized = false;
+    final attempt = ++_initializations;
     try {
       final result = await _channel.invokeMethod<bool>('initialize', {
         'locale': locale,
+        'microphone': microphone,
       });
+      if (attempt != _initializations) return result ?? false;
       _initialized = result ?? false;
       if (_initialized) {
         debugPrint('STT: initialize($locale) = true');
@@ -91,14 +110,17 @@ class SttChannel {
   /// [contextualStrings] — words/phrases to boost in recognition.
   /// [onResult] — called with (text, isFinal) as words are recognized.
   /// [onDone] — called when recognition ends.
+  /// [onError] — called before [onDone] when it ended because it failed.
   /// [onDevice] — require on-device recognition (default true).
   Future<bool> listen({
     List<String>? contextualStrings,
     required int sessionId,
     required void Function(String text, bool isFinal) onResult,
     void Function()? onDone,
+    void Function()? onError,
     bool onDevice = true,
   }) async {
+    _onError = onError;
     _activeSessionId = sessionId;
     _activeLevelSessionId = sessionId;
     _onResult = onResult;
@@ -202,6 +224,7 @@ class SttChannel {
             LogCategory.stt,
             'STT native error: ${args['error']}',
           );
+          _onError?.call();
         } else {
           // Recorder capture errors are not tied to a recognition session.
           DebugLogService.instance.logError(
@@ -226,6 +249,13 @@ class SttChannel {
           'Audio interruption ${began ? 'began' : 'ended'} (shouldResume=$shouldResume)',
         );
         onAudioInterruption?.call(began, shouldResume);
+      case 'onRecordingLost':
+        final args = call.arguments as Map? ?? {};
+        DebugLogService.instance.logError(
+          LogCategory.stt,
+          'Recording dropped by the microphone',
+        );
+        onRecordingLost?.call(args['sessionId'] as int?);
       case 'onAudioRouteLost':
         DebugLogService.instance.log(
           LogCategory.stt,
@@ -284,6 +314,40 @@ class SttChannel {
       DebugLogService.instance.logError(
         LogCategory.stt,
         'STT stopRecording failed',
+        e,
+      );
+      return null;
+    } on MissingPluginException {
+      return null;
+    }
+  }
+
+  /// Open this app's page in the system settings, where a denied microphone or
+  /// speech permission can be turned on. False when that is not possible.
+  Future<bool> openAppSettings() async {
+    try {
+      return await _channel.invokeMethod<bool>('openAppSettings') ?? false;
+    } on PlatformException catch (e) {
+      DebugLogService.instance.logError(
+        LogCategory.stt,
+        'Could not open system settings',
+        e,
+      );
+      return false;
+    } on MissingPluginException {
+      return false;
+    }
+  }
+
+  /// Whether the microphone may be used. Never asks for it. Null when the
+  /// platform cannot say (only Android answers).
+  Future<bool?> microphoneAllowed() async {
+    try {
+      return await _channel.invokeMethod<bool>('microphoneAllowed');
+    } on PlatformException catch (e) {
+      DebugLogService.instance.logError(
+        LogCategory.stt,
+        'Could not check the microphone permission',
         e,
       );
       return null;

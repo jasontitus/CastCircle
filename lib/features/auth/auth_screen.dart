@@ -4,14 +4,17 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/legacy.dart';
 import 'package:go_router/go_router.dart';
 
-import 'package:supabase_flutter/supabase_flutter.dart' show OtpType, User;
+import 'package:supabase_flutter/supabase_flutter.dart'
+    show AuthException, AuthRetryableFetchException, OtpType, User;
 
 import '../../app.dart';
 import '../../data/services/debug_log_service.dart';
+import '../../data/services/deep_link_service.dart';
 import '../../data/services/supabase_service.dart';
 import '../../main.dart';
 import '../../providers/production_providers.dart';
 import '../../core/toast.dart';
+import '../../core/invite_text.dart';
 
 /// Auth state provider — tracks whether user is signed in.
 final authStateProvider = StateProvider<bool>((ref) {
@@ -40,6 +43,27 @@ bool signUpHitExistingAccount(User? user) {
   return identities != null && identities.isEmpty;
 }
 
+/// The server ended the session, so the sign-in screen has to say why it is
+/// there. True until the next sign-in or choice to go on without an account.
+final sessionEndedProvider = StateProvider<bool>((ref) => false);
+
+/// The server's answer to deleting the account was lost. Takes the place of
+/// "still here" when the session ends as well.
+final deletionUnconfirmedProvider = StateProvider<bool>((ref) => false);
+
+/// Where people can ask for their account to be deleted.
+const supportEmail = 'jason@tiltastech.com';
+
+/// True while the person is signing out on purpose.
+final signingOutProvider = StateProvider<bool>((ref) => false);
+
+/// Leave guest mode for the sign-in screen. The router only shows it while the
+/// auth gate is closed.
+void openSignIn(BuildContext context, WidgetRef ref) {
+  ref.read(authGatePassedProvider.notifier).state = false;
+  context.go('/auth');
+}
+
 class AuthScreen extends ConsumerStatefulWidget {
   const AuthScreen({super.key});
 
@@ -51,9 +75,17 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
   static const _minimumPasswordLength = 12;
   final _emailController = TextEditingController();
   final _passwordController = TextEditingController();
-  bool _isSignUp = false;
+
+  /// Null until the person chooses. Most people with an invite are new, so an
+  /// invite starts them on "Create account".
+  bool? _chosenSignUp;
+  bool get _isSignUp => _chosenSignUp ?? ref.read(pendingJoinProvider) != null;
   bool _isLoading = false;
+  bool _showPassword = false;
   String? _error;
+
+  /// Good news to show in place of an error, such as "reset link sent".
+  String? _notice;
 
   /// Set once a signup succeeds but returns no session (email confirmation
   /// required), or a sign-in is rejected for an unconfirmed address. Drives
@@ -102,7 +134,11 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
                                   Text(
-                                    'You\'ve been invited!',
+                                    pendingJoin.characterName != null
+                                        ? 'You\'re invited to '
+                                              '${inviteVerb(pendingJoin.role)} '
+                                              '${pendingJoin.characterName}'
+                                        : 'You\'re joining a production',
                                     style: Theme.of(context)
                                         .textTheme
                                         .titleSmall
@@ -115,21 +151,59 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
                                   ),
                                   const SizedBox(height: 2),
                                   Text(
-                                    pendingJoin.characterName != null
-                                        ? 'Join as ${pendingJoin.characterName}'
-                                        : 'Sign in to join the production',
-                                    style: Theme.of(context).textTheme.bodySmall
+                                    'Create an account or sign in to join. '
+                                    'We\'ve kept your code: '
+                                    '${pendingJoin.code}',
+                                    style: Theme.of(context)
+                                        .textTheme
+                                        .bodyMedium
                                         ?.copyWith(
-                                          color: Theme.of(context)
-                                              .colorScheme
-                                              .onPrimaryContainer
-                                              .withValues(alpha: 0.8),
+                                          color: Theme.of(
+                                            context,
+                                          ).colorScheme.onPrimaryContainer,
                                         ),
                                   ),
                                 ],
                               ),
                             ),
+                            IconButton(
+                              icon: const Icon(Icons.close),
+                              tooltip: 'Remove invite',
+                              color: Theme.of(
+                                context,
+                              ).colorScheme.onPrimaryContainer,
+                              onPressed: _isLoading ? null : _dismissInvite,
+                            ),
                           ],
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 16),
+                  ],
+                  if (ref.watch(sessionEndedProvider)) ...[
+                    Card(
+                      color: Theme.of(context).colorScheme.secondaryContainer,
+                      child: Padding(
+                        padding: const EdgeInsets.all(16),
+                        child: Semantics(
+                          liveRegion: true,
+                          child: Text(
+                            ref.watch(deletionUnconfirmedProvider)
+                                ? 'You\'ve been signed out, but we couldn\'t '
+                                      'confirm that your account was deleted. '
+                                      'If you can still sign in, try again. '
+                                      'If it keeps failing, email '
+                                      '$supportEmail and we\'ll delete it for '
+                                      'you.'
+                                : 'You\'ve been signed out. Sign in again to '
+                                      'see your productions. Everything on '
+                                      'this device is still here.',
+                            style: TextStyle(
+                              color: Theme.of(
+                                context,
+                              ).colorScheme.onSecondaryContainer,
+                            ),
+                          ),
                         ),
                       ),
                     ),
@@ -153,7 +227,7 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
                     'Your scene partner in your pocket',
                     style: Theme.of(
                       context,
-                    ).textTheme.bodyMedium?.copyWith(color: Colors.grey[600]),
+                    ).textTheme.bodyMedium?.copyWith(color: Colors.grey[400]),
                   ),
                   const SizedBox(height: 48),
                   // Email field
@@ -175,7 +249,7 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
                         // Password field
                         TextField(
                           controller: _passwordController,
-                          obscureText: true,
+                          obscureText: !_showPassword,
                           autofillHints: _isSignUp
                               ? const [AutofillHints.newPassword]
                               : const [AutofillHints.password],
@@ -187,13 +261,35 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
                                       'a passphrase works well.'
                                 : null,
                             border: const OutlineInputBorder(),
+                            helperMaxLines: 3,
                             prefixIcon: const Icon(Icons.lock_outlined),
+                            suffixIcon: IconButton(
+                              icon: Icon(
+                                _showPassword
+                                    ? Icons.visibility_off_outlined
+                                    : Icons.visibility_outlined,
+                              ),
+                              tooltip: _showPassword
+                                  ? 'Hide password'
+                                  : 'Show password',
+                              onPressed: () => setState(
+                                () => _showPassword = !_showPassword,
+                              ),
+                            ),
                           ),
                           onSubmitted: (_) => _submit(),
                         ),
                       ],
                     ),
                   ),
+                  if (!_isSignUp)
+                    Align(
+                      alignment: Alignment.centerRight,
+                      child: TextButton(
+                        onPressed: _isLoading ? null : _sendPasswordReset,
+                        child: const Text('Forgot password?'),
+                      ),
+                    ),
                   // Signup succeeded but the account needs email confirmation
                   // before it has a session — say so instead of silently
                   // doing nothing when the button is tapped.
@@ -253,7 +349,7 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
                                       ? null
                                       : () => setState(() {
                                           _awaitingConfirmationFor = null;
-                                          _isSignUp = false;
+                                          _chosenSignUp = false;
                                           _error = null;
                                         }),
                                   child: const Text('I confirmed — sign in'),
@@ -267,13 +363,20 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
                   ],
                   if (_error != null) ...[
                     const SizedBox(height: 12),
-                    Text(
-                      _error!,
-                      style: TextStyle(
-                        color: Theme.of(context).colorScheme.error,
-                        fontSize: 13,
+                    Semantics(
+                      liveRegion: true,
+                      child: Text(
+                        _error!,
+                        style: TextStyle(
+                          color: Theme.of(context).colorScheme.error,
+                          fontSize: 13,
+                        ),
                       ),
                     ),
+                  ],
+                  if (_notice != null) ...[
+                    const SizedBox(height: 12),
+                    Semantics(liveRegion: true, child: Text(_notice!)),
                   ],
                   const SizedBox(height: 24),
                   // Submit button
@@ -294,8 +397,9 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
                   // Toggle sign in / sign up
                   TextButton(
                     onPressed: () => setState(() {
-                      _isSignUp = !_isSignUp;
+                      _chosenSignUp = !_isSignUp;
                       _error = null;
+                      _notice = null;
                     }),
                     child: Text(
                       _isSignUp
@@ -305,27 +409,22 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
                   ),
                   const SizedBox(height: 24),
                   // Skip auth for local-only usage
-                  if (pendingJoin != null) ...[
-                    Text(
-                      'An account is required to join shared productions.',
-                      textAlign: TextAlign.center,
-                      style: Theme.of(
-                        context,
-                      ).textTheme.bodySmall?.copyWith(color: Colors.grey[600]),
-                    ),
-                  ] else ...[
-                    OutlinedButton(
-                      onPressed: _skipAuth,
-                      child: const Text('Continue without account'),
-                    ),
-                    const SizedBox(height: 8),
-                    Text(
-                      'You can sign in later to sync with your cast',
-                      style: Theme.of(
-                        context,
-                      ).textTheme.bodySmall?.copyWith(color: Colors.grey[600]),
-                    ),
-                  ],
+                  OutlinedButton(
+                    onPressed: _skipAuth,
+                    child: const Text('Continue without account'),
+                  ),
+                  const SizedBox(height: 8),
+                  Text(
+                    // The invite stays put, so this is not a dead end.
+                    pendingJoin != null
+                        ? 'Joining needs an account. Your code will be waiting '
+                              'under Join Production.'
+                        : 'You can sign in later to sync with your cast',
+                    textAlign: TextAlign.center,
+                    style: Theme.of(
+                      context,
+                    ).textTheme.bodySmall?.copyWith(color: Colors.grey[400]),
+                  ),
                   const SizedBox(height: 16),
                   // The one place a tester who can't get in can tell us —
                   // every other feedback entry point is behind this screen.
@@ -342,9 +441,36 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
     );
   }
 
+  void _dismissInvite() {
+    // The invite decides which form is shown first; keep the one on screen.
+    _chosenSignUp = _isSignUp;
+    ref.read(pendingJoinProvider.notifier).state = null;
+    DeepLinkService.instance.clearPending();
+  }
+
+  /// Sign in with the password as typed. Earlier versions removed spaces
+  /// around a new password, so those accounts only accept it without them.
+  Future<void> _signIn(String email, String password) async {
+    try {
+      await SupabaseService.instance.signInWithEmail(email, password);
+    } catch (error) {
+      final trimmed = password.trim();
+      if (!_isWrongPassword(error) || trimmed == password || trimmed.isEmpty) {
+        rethrow;
+      }
+      await SupabaseService.instance.signInWithEmail(email, trimmed);
+    }
+  }
+
+  static bool _isWrongPassword(Object e) =>
+      e.toString().toLowerCase().contains('invalid login credentials');
+
+  static const _maybeExistingAccount =
+      'You may already have an account. Sign in, or use Forgot password.';
+
   Future<void> _submit() async {
     final email = _emailController.text.trim();
-    final password = _passwordController.text.trim();
+    final password = _passwordController.text;
 
     if (email.isEmpty || password.isEmpty) {
       setState(() => _error = 'Please enter email and password');
@@ -361,6 +487,7 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
     setState(() {
       _isLoading = true;
       _error = null;
+      _notice = null;
     });
 
     try {
@@ -369,6 +496,16 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
           email,
           password,
         );
+        if (res.session == null && signUpHitExistingAccount(res.user)) {
+          if (mounted) {
+            setState(() {
+              _chosenSignUp = false;
+              _awaitingConfirmationFor = null;
+              _error = _maybeExistingAccount;
+            });
+          }
+          return;
+        }
         // With email confirmation enabled the server returns a user but NO
         // session — the account isn't usable until the link is clicked. The
         // old code navigated straight into the app, leaving the user
@@ -376,21 +513,14 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
         if (res.session == null) {
           if (mounted) {
             setState(() {
-              if (signUpHitExistingAccount(res.user)) {
-                // No email is coming — sending them to their inbox would
-                // strand them. Flip to sign-in with the address still filled.
-                _isSignUp = false;
-                _error = 'That email already has an account — sign in instead.';
-              } else {
-                _awaitingConfirmationFor = email;
-              }
+              _awaitingConfirmationFor = email;
               _isLoading = false;
             });
           }
           return;
         }
       } else {
-        await SupabaseService.instance.signInWithEmail(email, password);
+        await _signIn(email, password);
       }
       TextInput.finishAutofillContext();
       if (mounted) {
@@ -405,7 +535,13 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
           context.go('/');
         }
       }
-    } catch (e) {
+    } catch (e, stack) {
+      DebugLogService.instance.logError(
+        LogCategory.network,
+        'Sign-in or sign-up failed',
+        e,
+        stack,
+      );
       if (mounted) {
         setState(() => _error = _friendlyAuthError(e, email));
       }
@@ -426,25 +562,81 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
       return 'Confirm your email first — check your inbox for the link '
           'we sent to $email.';
     }
-    if (text.contains('invalid login credentials')) {
-      // The server gives the same answer for a wrong password and for an
-      // address with no account, and a first-time user typing into the
-      // default "Sign In" form is the second case.
-      // There is no password reset in the app yet, so someone who has an
-      // account and forgot the password must not be sent round in a circle
-      // between "create an account" and "that email already has one".
-      return 'Wrong email or password. New to CastCircle? Tap '
-          '“Create an account” below. Forgot your password? Tap '
-          '“Trouble signing in?” and we’ll help.';
+    if (_isWrongPassword(e)) {
+      return 'Wrong email or password.';
     }
     if (text.contains('already registered') ||
         text.contains('already been registered')) {
-      return 'That email already has an account — try signing in.';
+      _chosenSignUp = false;
+      return _maybeExistingAccount;
     }
     if (text.contains('password') && text.contains('characters')) {
       return 'Use a password of at least $_minimumPasswordLength characters.';
     }
-    return e.toString();
+    if (_isBadEmail(e)) return _badEmailMessage;
+    if (e is AuthException && e.statusCode == '429') {
+      return 'Too many tries. Wait a few minutes, then try again.';
+    }
+    if (_neverReachedServer(e)) return _offlineMessage;
+    return _isSignUp
+        ? 'Couldn\'t create your account. Please try again.'
+        : 'Couldn\'t sign you in. Please try again.';
+  }
+
+  static const _badEmailMessage = 'Check your email address and try again.';
+  static const _offlineMessage =
+      'Couldn\'t reach the server. Check your connection and try again.';
+
+  static bool _isBadEmail(Object e) =>
+      e is AuthException &&
+      (e.code == 'validation_failed' || e.code == 'email_address_invalid');
+
+  static bool _neverReachedServer(Object e) =>
+      e is! AuthException || e is AuthRetryableFetchException;
+
+  Future<void> _sendPasswordReset() async {
+    final email = _emailController.text.trim();
+    if (!email.contains('@')) {
+      setState(() {
+        _notice = null;
+        _error = 'Enter your email address above, then tap "Forgot password?"';
+      });
+      return;
+    }
+    setState(() {
+      _isLoading = true;
+      _error = null;
+      _notice = null;
+    });
+    String? error;
+    try {
+      await SupabaseService.instance.sendPasswordReset(email);
+    } catch (e, stack) {
+      DebugLogService.instance.logError(
+        LogCategory.network,
+        'Password reset request failed',
+        e,
+        stack,
+      );
+      // Anything else the server says, such as "you asked a minute ago", only
+      // happens for a real account. Repeating it here would tell a stranger
+      // who has one.
+      error = _isBadEmail(e)
+          ? _badEmailMessage
+          : _neverReachedServer(e)
+          ? _offlineMessage
+          : null;
+    }
+    if (!mounted) return;
+    setState(() {
+      _isLoading = false;
+      _error = error;
+      if (error == null) {
+        _notice =
+            'If that email has an account, we\'ve sent a reset link. Open it '
+            'to choose a new password, then sign in here.';
+      }
+    });
   }
 
   Future<void> _resendConfirmation() async {
@@ -468,7 +660,10 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
         e,
       );
       if (mounted) {
-        setState(() => _error = "Couldn't resend the email: $e");
+        setState(
+          () => _error =
+              'Couldn\'t resend the email. Wait a minute, then try again.',
+        );
       }
     } finally {
       if (mounted) setState(() => _isLoading = false);
@@ -486,6 +681,8 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
     // Persist the skip choice so the user isn't asked again on next launch.
     ref.read(sharedPreferencesProvider).setBool('auth_skipped', true);
     ref.read(authStateProvider.notifier).state = true;
+    ref.read(sessionEndedProvider.notifier).state = false;
+    ref.read(deletionUnconfirmedProvider.notifier).state = false;
     ref.read(authGatePassedProvider.notifier).state = true;
     context.go('/');
   }

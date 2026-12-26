@@ -1,6 +1,7 @@
 import 'dart:io';
 
-import 'package:castcircle/data/database/app_database.dart' show AppDatabase;
+import 'package:castcircle/data/database/app_database.dart'
+    show AppDatabase, RecordingDeleteRow;
 import 'package:castcircle/data/models/cast_member_model.dart';
 import 'package:castcircle/data/models/production_models.dart';
 import 'package:castcircle/data/models/script_models.dart';
@@ -20,6 +21,57 @@ void main() {
 
     tearDown(() async {
       await db.close();
+    });
+
+    Production production(String id) => Production(
+      id: id,
+      title: 'Hamlet',
+      organizerId: 'org-1',
+      createdAt: DateTime(2026, 1, 1),
+      status: ProductionStatus.draft,
+    );
+
+    test('leaving still removes takes deleted before from the cloud', () async {
+      final mine = ProductionRepository(db, accountNamespace: 'me');
+      await mine.saveProduction(production('prod-1'));
+      await mine.addRecordingDelete(
+        const RecordingDeleteRow(
+          productionId: 'prod-1',
+          lineId: 'line-1',
+          userId: 'me',
+          audioUrl: 'https://x/recordings/a.m4a',
+        ),
+      );
+      await mine.deleteProduction('prod-1', forEveryone: false);
+      expect(await mine.getProduction('prod-1'), isNull);
+      expect(
+        (await db.loadRecordingDeletes()).single.audioUrl,
+        'https://x/recordings/a.m4a',
+      );
+    });
+
+    test("a signed-out take in an unclaimed production is nobody's", () async {
+      final unclaimed = ProductionRepository(
+        db,
+        accountNamespace: '__legacy__',
+      );
+      await unclaimed.saveProduction(production('prod-1'));
+      await repository.saveRecording(
+        'prod-1',
+        Recording(
+          id: 'take',
+          scriptLineId: 'line-1',
+          character: 'HAMLET',
+          localPath: '/nowhere/take.m4a',
+          durationMs: 1,
+          recordedAt: DateTime(2026),
+        ),
+      );
+      expect((await db.getRecording('take'))!.owner, isNull);
+      // So whoever claims the production gets it.
+      final mine = ProductionRepository(db, accountNamespace: 'me');
+      await mine.saveProduction(production('prod-1'));
+      expect(await mine.getRecordings('prod-1'), hasLength(1));
     });
 
     test('removes recordings, related rows, and local recording files', () async {
@@ -461,37 +513,39 @@ void main() {
       await db.close();
     });
 
-    test('claims a guest-created (organizer_id=local) production on sign-in',
-        () async {
-      // A production created while signed OUT is written under the guest
-      // namespace with organizer_id='local' (home_screen.dart).
-      await ProductionRepository(db).saveProduction(
-        Production(
-          id: 'guest-prod',
-          title: 'Guest Show',
-          organizerId: 'local',
-          createdAt: DateTime(2026, 1, 1),
-          status: ProductionStatus.draft,
-        ),
-      );
+    test(
+      'claims a guest-created (organizer_id=local) production on sign-in',
+      () async {
+        // A production created while signed OUT is written under the guest
+        // namespace with organizer_id='local' (home_screen.dart).
+        await ProductionRepository(db).saveProduction(
+          Production(
+            id: 'guest-prod',
+            title: 'Guest Show',
+            organizerId: 'local',
+            createdAt: DateTime(2026, 1, 1),
+            status: ProductionStatus.draft,
+          ),
+        );
 
-      // The user later signs in: the guest production must be claimed into
-      // their namespace, or it silently vanishes from the home screen.
-      await db.claimLegacyProductions('user-1');
+        // The user later signs in: the guest production must be claimed into
+        // their namespace, or it silently vanishes from the home screen.
+        await db.claimLegacyProductions('user-1');
 
-      final signedIn = await ProductionRepository(
-        db,
-        accountNamespace: 'user-1',
-      ).getAllProductions();
-      expect(
-        signedIn.map((p) => p.id),
-        contains('guest-prod'),
-        reason: 'guest-created production is visible after sign-in',
-      );
-      // And it is no longer visible to a guest.
-      final guest = await ProductionRepository(db).getAllProductions();
-      expect(guest.map((p) => p.id), isNot(contains('guest-prod')));
-    });
+        final signedIn = await ProductionRepository(
+          db,
+          accountNamespace: 'user-1',
+        ).getAllProductions();
+        expect(
+          signedIn.map((p) => p.id),
+          contains('guest-prod'),
+          reason: 'guest-created production is visible after sign-in',
+        );
+        // And it is no longer visible to a guest.
+        final guest = await ProductionRepository(db).getAllProductions();
+        expect(guest.map((p) => p.id), isNot(contains('guest-prod')));
+      },
+    );
 
     test('claim is idempotent across repeated sign-ins', () async {
       await ProductionRepository(db).saveProduction(
@@ -510,6 +564,38 @@ void main() {
         accountNamespace: 'user-1',
       ).getAllProductions();
       expect(signedIn.map((p) => p.id), contains('guest-prod-2'));
+    });
+
+    test('takes made as a guest come along, those of others do not', () async {
+      final guest = ProductionRepository(db);
+      Recording take(String line) => Recording(
+        id: 'take-$line',
+        scriptLineId: line,
+        character: 'HAMLET',
+        localPath: '/nowhere/$line.m4a',
+        durationMs: 1,
+        recordedAt: DateTime(2026),
+      );
+      Production production(String id, String organizer) => Production(
+        id: id,
+        title: id,
+        organizerId: organizer,
+        createdAt: DateTime(2026),
+        status: ProductionStatus.draft,
+      );
+      await guest.saveProduction(production('guest', 'local'));
+      await guest.saveRecording('guest', take('l1'));
+      final ann = ProductionRepository(db, accountNamespace: 'ann');
+      await ann.saveProduction(production('anns', 'ann'));
+      await ann.saveRecording('anns', take('l2'));
+
+      await db.claimLegacyProductions('ben');
+
+      final ben = ProductionRepository(db, accountNamespace: 'ben');
+      expect((await ben.getRecordings('guest')).keys, ['l1']);
+      expect(await guest.getRecordings('other'), isEmpty);
+      expect(await ann.getRecordings('guest'), isEmpty);
+      expect(await ben.getRecordings('anns'), isEmpty);
     });
   });
 }

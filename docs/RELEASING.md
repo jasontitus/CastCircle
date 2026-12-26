@@ -6,6 +6,148 @@ App identity: bundle/package `com.tiltastech.castcircle` · Apple team `A6G8H8NG
 
 ---
 
+## Before every build
+
+Both ship scripts do this for you, before they change the build number:
+
+1. **Refuse uncommitted changes.** A build must match a commit. Only a bumped
+   build number in `pubspec.yaml` and the Play release notes for that number may
+   still be uncommitted. This is checked again after step 2, so leave the
+   project folder alone while the checks run.
+2. **Run `./scripts/check.sh`**: the Flutter version, whether each
+   `Podfile.lock` belongs to its `Podfile`, locked dependencies, analyzer, and
+   the Flutter, Python, release gate, database and web editor tests. CI runs the
+   same script and also compiles the iOS and Android apps.
+
+Nothing runs these for you: the native tests in `ios/RunnerTests` and
+`macos/RunnerTests` (Xcode), `integration_test/` (needs a device or simulator),
+and `scripts/tests/test_silence_trim_harness.py` (needs a Mac).
+
+In an emergency, `--allow-dirty` and `--skip-checks` turn these off one by
+one. The script prints a warning, and the build number still goes up.
+
+`check.sh` needs the Flutter version pinned in `.fvmrc` on your PATH; another
+3.44 release is refused too. It also needs Ruby and Python 3, which a Mac with
+Xcode has, and these once per machine. It never contacts Supabase.
+
+```bash
+brew install postgresql@16        # only the binaries; no server needs to run
+npm install -g playwright@1.63.0 && playwright install chromium   # version as in CI
+```
+
+Android releases also need fastlane, which uploads, and Pillow, which checks the
+icons:
+
+```bash
+brew install fastlane
+python3 -m pip install pillow     # Homebrew's Python also wants --break-system-packages
+```
+
+To change the Flutter version, change `.fvmrc`, the range in `pubspec.yaml` and
+`pubspec.lock` in one commit.
+
+---
+
+## Server and web editor
+
+### Set up once per machine
+
+```bash
+brew install supabase/tap/supabase && npm install -g firebase-tools
+supabase login
+firebase login
+supabase link --project-ref vngpbmqymdaxxnvqptsk   # from the project folder
+```
+
+The link asks for the database password (Supabase dashboard → Project Settings →
+Database). `vngpbmqymdaxxnvqptsk` is the live project: the first part of the
+address in `lib/main.dart`. There is no test project, so every command below
+changes what people use now. `supabase db dump` also needs Docker running.
+
+### Order for the release after build 168
+
+Do all of it from one commit: the newest one on `main`, once its CI run is green.
+
+```bash
+git switch main && git pull --ff-only
+git status --short       # must print nothing
+git rev-parse HEAD       # write it down; compare it with the green CI run
+```
+
+1. **Back up the database.** Keep the files outside the project folder and never
+   commit them: they contain people's names and email addresses.
+
+   ```bash
+   mkdir -p ~/castcircle-backup && chmod 700 ~/castcircle-backup
+   supabase db dump --role-only -f ~/castcircle-backup/roles.sql
+   supabase db dump -f ~/castcircle-backup/schema.sql
+   supabase db dump --data-only --use-copy -f ~/castcircle-backup/data.sql
+   ls -l ~/castcircle-backup    # three files, none empty
+   ```
+
+   The dashboard may also have daily backups (Database → Backups). Neither
+   includes the recorded audio files.
+2. **Apply the migrations**, all three together, before shipping the next app
+   build. Check first what would be applied:
+
+   ```bash
+   supabase migration list
+   supabase db push --dry-run
+   ```
+
+   Exactly these may be listed as missing on the server:
+
+   - `20261010130000_account_deletion.sql`
+   - `20261222120000_script_sync_and_accounts.sql`
+   - `20261227120000_one_account_deletion.sql`
+
+   If others are, or if a command reports an error, stop and find out why
+   before going on. Each one is applied completely or not at all. **Never stop
+   between the second and the third**: the second alone makes account deletion
+   leave other people's audio behind without an error. Otherwise:
+
+   ```bash
+   supabase db push
+   supabase migration list      # both columns now match
+   ```
+
+   **There is no way back, only forward.** The old database allowed one part
+   per person. As soon as somebody has two, that rule cannot be put back, and
+   restoring the backup would lose everything people saved after it. If
+   something is wrong afterwards, correct it with a new migration. The backup is
+   for a disaster, and to look up what a row was before.
+
+   Build 168 keeps working against the new database. The next build also works
+   against the old one, but without account deletion and the protection
+   against two people overwriting each other's script. So there is no hurry
+   between this step and the last one.
+3. **Raise Max rows** in the Supabase dashboard (Project Settings → Data API)
+   from 1000 to 10000. Installed builds up to 168 load a script in one
+   request, so a longer script arrives cut short.
+4. **Allow the password reset page**: Authentication → URL Configuration →
+   Redirect URLs → add `https://castcircle-app.web.app/?reset-password=1`.
+   Without it, reset emails open the editor's front page instead of the
+   form. This is the only auth setting to change.
+5. **Deploy the web editor**, from the same commit:
+
+   ```bash
+   firebase deploy --only hosting --project castcircle-app
+   ```
+
+   It first checks that the page and its security headers in `firebase.json`
+   belong together. If it stops there, run `node scripts/web_editor_csp.js` and
+   commit the result. Then open the page and sign in: it must not stay empty.
+   To undo a bad one: Firebase console → Hosting → release history → Roll back.
+6. **Try it** with a test account: save a script in the web editor, request a
+   password reset and set a new password from the email.
+7. **Ship the app builds**, still from that commit: iOS first, because
+   `ship-testflight.sh` raises the build number that Android then uses too.
+
+Merging to `main` publishes the support and privacy pages. They are worded to
+be true before and after the app offers account deletion.
+
+---
+
 ## iOS → TestFlight
 
 **One command — do NOT hand-run xcodebuild and do NOT use fastlane for iOS:**
@@ -19,7 +161,12 @@ Prereqs (already on the build Mac):
 - ASC API key **7C7256MDM6**, issuer **69a6de81-894e-47e3-e053-5b8c7c11a4d1**, key at `~/.appstoreconnect/private_keys/AuthKey_7C7256MDM6.p8`.
 - Signing is provisioned on the fly via `-allowProvisioningUpdates` + the API key. The local keychain has **no** "iOS Distribution" cert and never needs one. `security find-identity` showing only "Apple Development" is normal.
 
-Expected (not an error): `flutter build ipa` always "fails" at its own export sub-step (`exportArchive Copy failed`) — the `.xcarchive` is still produced and the script exports the IPA manually. Success line: `✓ build NN shipped to TestFlight`.
+Expected (not an error): `flutter build ipa` always "fails" at its own export sub-step (`exportArchive Copy failed`) — the `.xcarchive` is still produced and the script exports the IPA manually. Success line: `✓ build NN shipped to TestFlight`. Then go on to Android, or without an Android build:
+
+```bash
+git commit -m "Build NN" pubspec.yaml
+git push                                # else the next `git pull --ff-only` can fail
+```
 
 ---
 
@@ -28,6 +175,7 @@ Expected (not an error): `flutter build ipa` always "fails" at its own export su
 macOS has no App Store build here; it's a notarized Developer ID app shipped as a DMG. Kokoro is NOT on macOS (system TTS).
 
 ```bash
+./scripts/release-gate.sh        # no ship script here, so run the checks yourself
 flutter build macos --release
 # deep-sign inside-out (nested dylibs, then frameworks, then the app last) with:
 #   codesign --force --options runtime --timestamp \
@@ -47,19 +195,39 @@ Notes: hardened runtime (`--options runtime`) + secure timestamp are required. `
 
 ## Android → Google Play
 
-**One command:**
+After the TestFlight build, which has raised the build number:
 
 ```bash
-./scripts/play-changelog.sh "What changed"   # release notes for THIS versionCode
-./scripts/generate-play-screenshots.sh       # phone screenshots (device must be attached)
-./scripts/play-preflight.sh                  # gate: everything checkable locally
-./scripts/ship-play.sh                       # preflight + signed AAB + upload to internal
+./scripts/play-changelog.sh "What changed"   # 1. release notes for THIS build number (at most 500 characters)
+git add pubspec.yaml fastlane/metadata/android/en-US/changelogs
+git commit -m "Build NN"                     # 2. keep the number and the notes on record
+./scripts/ship-play.sh                       # 3. checks, signed AAB, preflight, upload to internal
+git push                                     # 4. else the next `git pull --ff-only` can fail
+```
+
+If the push is refused because `main` has moved on, run `git pull --no-rebase`
+and push again. Do not rebase: "Build NN" must stay the commit that was built.
+
+For an Android build without a TestFlight build, raise the number after the `+`
+in `pubspec.yaml` by hand first. Without text, `play-changelog.sh` takes the
+notes from the top section of `CHANGELOG.md`; that section must then be headed
+`## 0.1.1+NN — YYYY-MM-DD`, not `## Unreleased`.
+
+Instead of the plain step 3:
+
+```bash
 ./scripts/ship-play.sh --closed              # → CLOSED testing (alpha) as a DRAFT release
 ./scripts/ship-play.sh --closed --validate   # dry run: Google validates it, nothing ships
 ./scripts/ship-play.sh --closed --live       # → closed testing, rolled out to testers now
 ./scripts/ship-play.sh --build               # build the signed AAB only, no upload
-cd fastlane && fastlane android metadata     # push listing text + graphics + screenshots
-cd fastlane && fastlane android promote      # internal → production
+```
+
+Only when needed:
+
+```bash
+./scripts/generate-play-screenshots.sh       # new phone screenshots (device attached); commit them before step 3
+( cd fastlane && fastlane android metadata ) # push listing text + graphics + screenshots
+( cd fastlane && fastlane android promote )  # internal → production, the build testers already have
 ```
 
 ### Signing (set up once — DONE 2026-06-22)
@@ -72,17 +240,16 @@ cd fastlane && fastlane android promote      # internal → production
 
 ### Build
 ```bash
+./scripts/release-gate.sh            # these two do not run the checks themselves
 flutter build appbundle --release   # → build/app/outputs/bundle/release/app-release.aab (signed)
 flutter build apk --release          # sideload/Amazon APK instead
 ```
 
 ### Upload
-Fastlane lane (in `fastlane/Fastfile`, platform `:android`):
-```bash
-cd fastlane && fastlane android beta         # build AAB + upload to internal track
-cd fastlane && fastlane android closed_beta  # → closed testing (alpha), draft release
-cd fastlane && fastlane android promote      # internal → production
-```
+Always through `./scripts/ship-play.sh`. The fastlane lanes `beta` and
+`closed_beta` only call that script, so they run the same checks. It builds the
+bundle, verifies it, and hands exactly that file to `upload_internal` or
+`upload_closed`; those two refuse any other file.
 
 **Track names.** Play's UI names and the API's names differ, which makes the
 lanes look mismatched:
@@ -104,18 +271,16 @@ Needs the Play service-account JSON at `~/.google-play/play-store-key.json`
 (set up 2026-07-30, copied from the open-testimony project — same Play
 developer account).
 
-Fastfile path gotchas (fixed 2026-07-30 — this repo keeps `fastlane/` at the
-repo ROOT, unlike where the file was copied from): `sh()` commands run inside
-`fastlane/` (so the build step is `cd ..`), while fastlane *actions* resolve
-relative paths from the repo root (so the `aab:` path has no `../` prefix).
+Fastfile paths: `sh()` commands run inside `fastlane/`, so they start with
+`cd ..`, while fastlane *actions* resolve relative paths from the repo root.
 
 ### Play Console checklist (the parts no script can do)
 
-Run `./scripts/play-preflight.sh` first — it verifies everything checkable
-from this machine (signing, credentials, metadata limits, release notes for
-THIS versionCode, store graphics, screenshot aspect ratios, the AAB). It
-exits non-zero and names what to fix; `ship-play.sh` refuses to upload
-until it passes.
+`ship-play.sh` runs `./scripts/play-preflight.sh` after the build and refuses to
+upload until it passes. It verifies everything checkable from this machine
+(signing, credentials, metadata limits, release notes for THIS versionCode,
+store graphics, screenshot aspect ratios, the AAB) and names what to fix. Run on
+its own before a build, it also complains about the missing or old AAB.
 
 What preflight CANNOT check, because it only exists in Play Console:
 
@@ -194,16 +359,6 @@ java -jar bundletool.jar get-size total --apks=/tmp/app.apks --dimensions=SDK,AB
 
 ---
 
-**First upload is manual — STILL PENDING as of 2026-07-30** (the Play API can
-only upload to an app that already exists; automated upload ends at
-`Package not found: com.tiltastech.castcircle`): in Play Console create the
-app `com.tiltastech.castcircle`, opt into **Play App Signing**, and upload the
-AAB to the **Internal testing** track once. After that, `ship-play.sh` /
-`fastlane android beta` automate every subsequent upload — the whole chain
-below that step (auth, signing, paths) is verified working.
-
----
-
 ## Version numbers
 `pubspec.yaml` `version: 0.1.1+NN` drives both iOS `CFBundleVersion` and Android `versionCode`. `ship-testflight.sh` auto-bumps `NN`. Keep Android's `versionCode` ahead of whatever Play has already seen.
 
@@ -215,18 +370,13 @@ Email confirmation is **required** for signup, and mail goes out through
 Resend on the shared `tiltastech.com` sending domain (same Resend account
 as `whats-goin-on`, which already verified the domain).
 
-**Before ANY `supabase config push`, export the key:**
-
-```bash
-export RESEND_API_KEY=re_...          # from the Resend dashboard
-supabase config push --yes
-```
-
-`supabase/config.toml` stores `pass = "env(RESEND_API_KEY)"`, so the secret
-is never committed — but that also means **a push without the variable set
-sends an empty password and silently breaks every auth email** (signup
-confirmations, password resets). If confirmation emails stop arriving, that
-is the first thing to check.
+**Change live auth settings in the Supabase dashboard, never with
+`supabase config push`.** `supabase/config.toml` is for local development, and
+pushing it can overwrite the live project's settings. It also stores
+`pass = "env(RESEND_API_KEY)"`, so a push without that variable sends an empty
+password and silently breaks every auth email (signup confirmations, password
+resets). If auth emails stop arriving, check the SMTP password in the
+dashboard first (Authentication → Emails → SMTP Settings).
 
 Verify a change end to end:
 1. `POST /auth/v1/signup` with an address on a verified domain → expect
@@ -295,10 +445,11 @@ failing.
 
 ## Account deletion
 
-Settings → Account → Delete Account
+Settings → Account → Delete account
 (`lib/features/settings/delete_account_screen.dart`,
 `lib/data/services/account_deletion_service.dart`,
-`supabase/migrations/20261010130000_account_deletion.sql`).
+`supabase/migrations/20261010130000_account_deletion.sql` and
+`20261227120000_one_account_deletion.sql`).
 
 `delete_my_account()` deletes the account, the productions it organizes and
 all its rows in one transaction, and records every audio file that now has
@@ -356,7 +507,7 @@ delete request.
 - [x] Guest-feedback migration applied (2026-10-10).
 - [ ] Send one report as a guest and one signed in, and find both with the
       query above.
-- [ ] Account-deletion migration applied; with a throwaway account that has
+- [ ] Account-deletion migrations applied; with a throwaway account that has
       at least one recording, delete the account from the app, then confirm
       the user is gone, `deleted_account_objects` is empty, and the
       recording is no longer in the `recordings` bucket. **This has only

@@ -64,6 +64,9 @@ class _ModelSetupScreenState extends State<ModelSetupScreen> {
         )
       : null;
 
+  static const _downloadFailed =
+      'The download didn\'t finish. Check your connection and try again.';
+
   bool _downloading = false;
   bool _statusChecked = false;
   final _dlog = DebugLogService.instance;
@@ -112,7 +115,7 @@ class _ModelSetupScreenState extends State<ModelSetupScreen> {
       total += m.sizeBytes;
       done +=
           (s.status == ModelStatus.downloaded ? 1.0 : s.progress) * m.sizeBytes;
-      error ??= s.errorMessage;
+      if (s.errorMessage != null) error = _downloadFailed;
     }
     setState(() {
       _voices.progress = total == 0 ? 0 : done / total;
@@ -165,8 +168,7 @@ class _ModelSetupScreenState extends State<ModelSetupScreen> {
           final deadline = DateTime.now().add(const Duration(minutes: 15));
           while (mounted && !_voices.ready && _voices.error == null) {
             if (DateTime.now().isAfter(deadline)) {
-              _voices.error =
-                  'Download timed out — check your connection and retry.';
+              _voices.error = _downloadFailed;
               break;
             }
             await Future.delayed(const Duration(milliseconds: 500));
@@ -174,7 +176,7 @@ class _ModelSetupScreenState extends State<ModelSetupScreen> {
         }
       } catch (e) {
         _dlog.logError(LogCategory.error, 'Model setup: voices failed', e);
-        if (mounted) setState(() => _voices.error = e.toString());
+        if (mounted) setState(() => _voices.error = _downloadFailed);
       }
     }
 
@@ -212,19 +214,13 @@ class _ModelSetupScreenState extends State<ModelSetupScreen> {
           setState(() {
             matching.ready = ok;
             if (!ok) {
-              matching.error =
-                  ModelDownloadService.availableModels
-                      .where((m) => m.subdir == 'live_asr')
-                      .map((m) => svc.getState(m.id).errorMessage)
-                      .whereType<String>()
-                      .firstOrNull ??
-                  'Download did not complete — try again';
+              matching.error = _downloadFailed;
             }
           });
         }
       } catch (e) {
         _dlog.logError(LogCategory.error, 'Model setup: matching failed', e);
-        if (mounted) setState(() => matching.error = e.toString());
+        if (mounted) setState(() => matching.error = _downloadFailed);
       }
     }
 
@@ -235,7 +231,8 @@ class _ModelSetupScreenState extends State<ModelSetupScreen> {
       ScaffoldMessenger.of(context).showAutoToast(
         const SnackBar(content: Text('All set — rehearsal is ready to go!')),
       );
-      context.pop();
+      // An invitation may have been opened on top meanwhile.
+      if (ModalRoute.of(context)?.isCurrent ?? false) context.pop();
     }
   }
 
@@ -254,94 +251,111 @@ class _ModelSetupScreenState extends State<ModelSetupScreen> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                Align(
-                  alignment: Alignment.topRight,
-                  child: TextButton(
-                    // Skippable, never trapped — in-flight downloads keep
-                    // running (native session on iOS, in-process futures on
-                    // Android) and everything is available later from the
-                    // production screen or Settings.
-                    onPressed: () => context.pop(),
-                    child: Text(
-                      allReady
-                          ? 'Continue'
-                          : _downloading
-                          ? 'Continue in background'
-                          : 'Skip for now',
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 8),
-                Icon(
-                  Icons.theater_comedy,
-                  size: 56,
-                  color: theme.colorScheme.primary,
-                ),
-                const SizedBox(height: 16),
-                Text(
-                  'Set up your rehearsal AI',
-                  textAlign: TextAlign.center,
-                  style: theme.textTheme.headlineSmall?.copyWith(
-                    fontWeight: FontWeight.bold,
-                  ),
-                ),
-                const SizedBox(height: 8),
-                Text(
-                  'CastCircle runs its AI on your device — nothing you say in '
-                  'rehearsal leaves your ${Platform.isAndroid ? 'phone' : 'device'}. '
-                  'One download, then it works offline.',
-                  textAlign: TextAlign.center,
-                  style: theme.textTheme.bodyMedium?.copyWith(
-                    color: theme.colorScheme.onSurfaceVariant,
-                  ),
-                ),
-                const SizedBox(height: 24),
-                ..._items.map(
-                  (i) => Card(
-                    child: ListTile(
-                      leading: Icon(
-                        i.ready
-                            ? Icons.check_circle
-                            : i == _voices
-                            ? Icons.record_voice_over
-                            : Icons.graphic_eq,
-                        color: i.ready
-                            ? Colors.green
-                            : theme.colorScheme.primary,
-                      ),
-                      title: Text(i.title),
-                      subtitle: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            i.ready
-                                ? 'Installed'
-                                : '${i.subtitle} (${i.sizeLabel})',
+                // Large text does not fit; the button below stays in view.
+                Expanded(
+                  child: ListView(
+                    children: [
+                      Align(
+                        alignment: Alignment.topRight,
+                        child: TextButton(
+                          // Skippable, never trapped — in-flight downloads keep
+                          // running (native session on iOS, in-process futures on
+                          // Android) and everything is available later from the
+                          // production screen or Settings.
+                          onPressed: () => context.pop(),
+                          child: Text(
+                            allReady
+                                ? 'Continue'
+                                : _downloading
+                                ? 'Continue in background'
+                                : 'Skip for now',
                           ),
-                          if (_downloading && !i.ready && i.error == null)
-                            Padding(
-                              padding: const EdgeInsets.only(top: 8),
-                              child: LinearProgressIndicator(
-                                value: i.progress == 0 ? null : i.progress,
-                              ),
-                            ),
-                          if (i.error != null)
-                            Padding(
-                              padding: const EdgeInsets.only(top: 4),
-                              child: Text(
-                                i.error!,
-                                style: const TextStyle(
-                                  color: Colors.red,
-                                  fontSize: 12,
-                                ),
-                              ),
-                            ),
-                        ],
+                        ),
                       ),
-                    ),
+                      const SizedBox(height: 8),
+                      Icon(
+                        Icons.theater_comedy,
+                        size: 56,
+                        color: theme.colorScheme.primary,
+                      ),
+                      const SizedBox(height: 16),
+                      Text(
+                        'Set up your rehearsal AI',
+                        textAlign: TextAlign.center,
+                        style: theme.textTheme.headlineSmall?.copyWith(
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      Text(
+                        'CastCircle runs its AI on your device — nothing you say in '
+                        'rehearsal leaves your ${Platform.isAndroid ? 'phone' : 'device'}. '
+                        'One download, then it works offline.',
+                        textAlign: TextAlign.center,
+                        style: theme.textTheme.bodyMedium?.copyWith(
+                          color: theme.colorScheme.onSurfaceVariant,
+                        ),
+                      ),
+                      const SizedBox(height: 24),
+                      ..._items.map(
+                        (i) => Card(
+                          child: ListTile(
+                            leading: Icon(
+                              i.ready
+                                  ? Icons.check_circle
+                                  : i == _voices
+                                  ? Icons.record_voice_over
+                                  : Icons.graphic_eq,
+                              color: i.ready
+                                  ? Colors.green
+                                  : theme.colorScheme.primary,
+                            ),
+                            title: Text(i.title),
+                            subtitle: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  i.ready
+                                      ? 'Installed'
+                                      : '${i.subtitle} (${i.sizeLabel})',
+                                ),
+                                if (_downloading && !i.ready && i.error == null)
+                                  Padding(
+                                    padding: const EdgeInsets.only(top: 8),
+                                    child: LinearProgressIndicator(
+                                      value: i.progress == 0
+                                          ? null
+                                          : i.progress,
+                                    ),
+                                  ),
+                                if (i.error != null)
+                                  Padding(
+                                    padding: const EdgeInsets.only(top: 4),
+                                    child: Text(
+                                      i.error!,
+                                      style: const TextStyle(
+                                        color: Colors.red,
+                                        fontSize: 12,
+                                      ),
+                                    ),
+                                  ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      if (!allReady)
+                        Text(
+                          'You can always do this later in Settings → AI Models.',
+                          textAlign: TextAlign.center,
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: theme.colorScheme.onSurfaceVariant,
+                          ),
+                        ),
+                    ],
                   ),
                 ),
-                const Spacer(),
                 if (anyMissing)
                   FilledButton.icon(
                     onPressed: _downloading ? null : _downloadAll,
@@ -365,15 +379,6 @@ class _ModelSetupScreenState extends State<ModelSetupScreen> {
                     onPressed: () => context.pop(),
                     icon: const Icon(Icons.check),
                     label: const Text('Continue'),
-                  ),
-                const SizedBox(height: 8),
-                if (!allReady)
-                  Text(
-                    'You can always do this later in Settings → AI Models.',
-                    textAlign: TextAlign.center,
-                    style: theme.textTheme.bodySmall?.copyWith(
-                      color: theme.colorScheme.onSurfaceVariant,
-                    ),
                   ),
               ],
             ),

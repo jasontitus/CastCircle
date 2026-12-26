@@ -126,7 +126,9 @@ class _ModelDownloadScreenState extends ConsumerState<ModelDownloadScreen> {
         stack,
       );
       if (mounted) {
-        setState(() => _error = 'Could not check model status: $error');
+        setState(
+          () => _error = "Couldn't check your downloads. Please try again.",
+        );
       }
     }
   }
@@ -419,12 +421,15 @@ class _ModelDownloadScreenState extends ConsumerState<ModelDownloadScreen> {
                     );
                     if (mounted) {
                       setState(() {
-                        _error = 'Could not clear downloaded models: $error';
+                        _error =
+                            "Couldn't delete the downloaded models. "
+                            'Please try again.';
                       });
                       ScaffoldMessenger.of(context).showAutoToast(
-                        SnackBar(
+                        const SnackBar(
                           content: Text(
-                            'Could not clear downloaded models: $error',
+                            "Couldn't delete the downloaded models. "
+                            'Please try again.',
                           ),
                           backgroundColor: Colors.red,
                         ),

@@ -92,7 +92,7 @@ void main() {
     final releaseFirst = Completer<void>();
     final sent = <String>[];
     final notifier = PendingCastInvitationNotifier(
-      () => repository,
+      repository,
       const Stream.empty(),
       isSignedIn: () => true,
       sendInvitation: (invitation) async {

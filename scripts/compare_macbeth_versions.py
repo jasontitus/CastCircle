@@ -87,6 +87,63 @@ def get_dialogue_blocks(text: str) -> list[tuple[str, str]]:
             blocks.append((match.group(1).strip(), ' '.join(dialogue_parts)))
     return blocks
 
+
+DialogueBlock = tuple[str, str]
+AlignedBlock = tuple[str, DialogueBlock | None, DialogueBlock | None]
+
+
+def _block_key(block: DialogueBlock) -> tuple[str, str]:
+    """Build a stable cue key while ignoring punctuation-only edition changes."""
+    character, text = block
+    normalized_character = re.sub(r"[^a-z0-9]", "", character.casefold())
+    normalized_words = re.findall(r"[a-z0-9]+", text.casefold())
+    return normalized_character, " ".join(normalized_words[:8])
+
+
+def align_dialogue_blocks(
+    left: list[DialogueBlock],
+    right: list[DialogueBlock],
+) -> list[AlignedBlock]:
+    """Sequence-align dialogue, exposing edition insertions and deletions."""
+    matcher = difflib.SequenceMatcher(
+        None,
+        [_block_key(block) for block in left],
+        [_block_key(block) for block in right],
+        autojunk=False,
+    )
+    aligned: list[AlignedBlock] = []
+    for tag, left_start, left_end, right_start, right_end in matcher.get_opcodes():
+        left_slice = left[left_start:left_end]
+        right_slice = right[right_start:right_end]
+        if tag == "equal":
+            aligned.extend(
+                ("match", left_block, right_block)
+                for left_block, right_block in zip(left_slice, right_slice)
+            )
+            continue
+        if tag == "delete":
+            aligned.extend(("delete", block, None) for block in left_slice)
+            continue
+        if tag == "insert":
+            aligned.extend(("insert", None, block) for block in right_slice)
+            continue
+
+        paired_count = min(len(left_slice), len(right_slice))
+        aligned.extend(
+            ("replace", left_slice[index], right_slice[index])
+            for index in range(paired_count)
+        )
+        aligned.extend(
+            ("delete", block, None)
+            for block in left_slice[paired_count:]
+        )
+        aligned.extend(
+            ("insert", None, block)
+            for block in right_slice[paired_count:]
+        )
+    return aligned
+
+
 def _normalized_dialogue(blocks: list[tuple[str, str]], limit: int) -> str:
     """Join comparable dialogue text with case and punctuation normalized."""
     dialogue = ' '.join(text for _, text in blocks[:limit]).casefold()
@@ -176,13 +233,13 @@ def main():
     fol_blocks = get_dialogue_blocks(_first_scene(folger))
 
     print(f"\n{'#':>3}  {'Gutenberg':30s}  {'Folger':30s}  Match")
-    print(f"{'─'*3}  {'─'*30}  {'─'*30}  {'─'*5}")
-    for i in range(min(12, len(gut_blocks), len(fol_blocks))):
-        gc, gt = gut_blocks[i]
-        fc, ft = fol_blocks[i]
-        char_match = "✓" if gc == fc else "≠"
-        text_sim = "~" if gt[:20] == ft[:20] else "≠"
-        print(f"{i+1:3d}  {gc + ': ' + gt[:20]:30s}  {fc + ': ' + ft[:20]:30s}  {char_match}{text_sim}")
+    print(f"{'─'*3}  {'─'*30}  {'─'*30}  {'─'*8}")
+    markers = {"match": "✓~", "delete": "GUT only", "insert": "FOL only", "replace": "≠"}
+    aligned = align_dialogue_blocks(gut_blocks, fol_blocks)
+    for i, (status, gut_block, fol_block) in enumerate(aligned[:12], 1):
+        gut_display = f"{gut_block[0]}: {gut_block[1][:20]}" if gut_block else "—"
+        fol_display = f"{fol_block[0]}: {fol_block[1][:20]}" if fol_block else "—"
+        print(f"{i:3d}  {gut_display:30s}  {fol_display:30s}  {markers[status]}")
 
     # Summary and compatibility checks. These deliberately test broad parser
     # invariants rather than requiring the two editions to have identical

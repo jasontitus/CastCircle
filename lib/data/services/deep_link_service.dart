@@ -8,6 +8,7 @@ import 'package:crypto/crypto.dart' as crypto;
 import 'package:flutter/material.dart';
 
 import '../../main.dart' show rootScaffoldMessengerKey;
+import '../models/cast_member_model.dart';
 import 'debug_log_service.dart';
 import '../../core/toast.dart';
 
@@ -17,7 +18,15 @@ class PendingJoin {
   final String? characterName;
   final String? actorName;
 
-  const PendingJoin({required this.code, this.characterName, this.actorName});
+  /// Primary or understudy. Null in links from before this was included.
+  final CastRole? role;
+
+  const PendingJoin({
+    required this.code,
+    this.characterName,
+    this.actorName,
+    this.role,
+  });
 
   /// Join codes are always six uppercase alphanumerics (see
   /// SupabaseService.generateJoinCode) — anything else is a malformed or
@@ -39,10 +48,11 @@ class PendingJoin {
     'code': code,
     if (characterName != null) 'char': characterName!,
     if (actorName != null) 'name': actorName!,
+    if (role != null) 'role': role!.toSupabaseString(),
   };
 
   static PendingJoin? fromUri(Uri uri) {
-    // Handle: castcircle://join?code=X&char=Y&name=Z
+    // Handle: castcircle://join?code=X&char=Y&name=Z&role=understudy
     if (uri.path != '/join' && uri.host != 'join') return null;
     final code = uri.queryParameters['code']?.trim().toUpperCase();
     if (code == null || !_codePattern.hasMatch(code)) return null;
@@ -50,6 +60,11 @@ class PendingJoin {
       code: code,
       characterName: _sanitizeName(uri.queryParameters['char']),
       actorName: _sanitizeName(uri.queryParameters['name']),
+      role: switch (uri.queryParameters['role']) {
+        'actor' => CastRole.primary,
+        'understudy' => CastRole.understudy,
+        _ => null,
+      },
     );
   }
 
@@ -74,17 +89,16 @@ class PendingJoin {
     required String code,
     String? characterName,
     String? actorName,
-  }) {
-    return Uri(
-      scheme: 'castcircle',
-      host: 'join',
-      queryParameters: {
-        'code': code,
-        if (characterName != null) 'char': characterName,
-        if (actorName != null) 'name': actorName,
-      },
-    );
-  }
+    CastRole? role,
+  }) => PendingJoin(
+    code: code,
+    characterName: characterName,
+    actorName: actorName,
+    role: role,
+  ).toUri();
+
+  Uri toUri() =>
+      Uri(scheme: 'castcircle', host: 'join', queryParameters: toMap());
 }
 
 /// Listens for incoming deep links and exposes them as a stream.
@@ -108,7 +122,9 @@ class DeepLinkService {
     // Check for initial link (cold start) with a timeout —
     // app_links can hang on some iOS betas.
     try {
-      final initialUri = await _appLinks.getInitialLink().timeout(
+      // The latest, not the initial one: when iOS rebuilds the window in a
+      // running app, the plugin still holds the very first link.
+      final initialUri = await _appLinks.getLatestLink().timeout(
         const Duration(seconds: 2),
       );
       if (initialUri != null) {

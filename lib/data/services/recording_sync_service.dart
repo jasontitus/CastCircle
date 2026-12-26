@@ -26,22 +26,6 @@ abstract class RecordingCloud {
 
   Future<List<Map<String, dynamic>>> fetchRecordings(String productionId);
 
-  Future<String> uploadRecording({
-    required String productionId,
-    required String characterName,
-    required String lineId,
-    required File audioFile,
-  });
-
-  Future<void> saveRecordingMetadata({
-    required String productionId,
-    required String lineId,
-    required String userId,
-    required String audioUrl,
-    required int durationMs,
-    DateTime? recordedAt,
-  });
-
   Future<Uint8List> downloadRecordingByUrl(String audioUrl);
 }
 
@@ -59,36 +43,6 @@ class _SupabaseRecordingCloud implements RecordingCloud {
       _supa.fetchRecordings(productionId);
 
   @override
-  Future<String> uploadRecording({
-    required String productionId,
-    required String characterName,
-    required String lineId,
-    required File audioFile,
-  }) => _supa.uploadRecording(
-    productionId: productionId,
-    characterName: characterName,
-    lineId: lineId,
-    audioFile: audioFile,
-  );
-
-  @override
-  Future<void> saveRecordingMetadata({
-    required String productionId,
-    required String lineId,
-    required String userId,
-    required String audioUrl,
-    required int durationMs,
-    DateTime? recordedAt,
-  }) => _supa.saveRecordingMetadata(
-    productionId: productionId,
-    lineId: lineId,
-    userId: userId,
-    audioUrl: audioUrl,
-    durationMs: durationMs,
-    recordedAt: recordedAt,
-  );
-
-  @override
   Future<Uint8List> downloadRecordingByUrl(String audioUrl) =>
       _supa.downloadRecordingByUrl(audioUrl);
 }
@@ -96,7 +50,7 @@ class _SupabaseRecordingCloud implements RecordingCloud {
 /// Syncs recordings between local device and Supabase cloud.
 ///
 /// Handles:
-/// - Uploading local recordings that haven't been pushed to cloud
+/// - Finding local recordings that haven't been pushed to cloud
 /// - Downloading other cast members' recordings for rehearsal playback
 /// - Caching downloaded recordings with timestamp-based invalidation
 /// - Real-time subscription for new recordings as they arrive
@@ -105,15 +59,31 @@ class _SupabaseRecordingCloud implements RecordingCloud {
 /// reordering. Deleted lines orphan recordings but don't lose them —
 /// they can be re-associated if the line is restored.
 class RecordingSyncService {
-  RecordingSyncService._() : _cloud = _SupabaseRecordingCloud();
+  RecordingSyncService._()
+    : _cloud = _SupabaseRecordingCloud(),
+      _productionVisible = _canSeeProduction;
 
   @visibleForTesting
-  RecordingSyncService.forTesting(this._cloud, {String? cacheDirectory})
-    : _cacheDir = cacheDirectory;
+  RecordingSyncService.forTesting(
+    this._cloud, {
+    String? cacheDirectory,
+    Future<bool> Function(String productionId)? productionVisible,
+  }) : _cacheDir = cacheDirectory,
+       _productionVisible = productionVisible ?? ((_) async => true);
+
+  static Future<bool> _canSeeProduction(String productionId) async =>
+      await SupabaseService.instance.fetchScriptHead(productionId) != null;
 
   static final instance = RecordingSyncService._();
 
   final RecordingCloud _cloud;
+
+  /// A request can stay without an answer or an error, for instance when the
+  /// phone changed networks. The next sync waits for the one that is running.
+  static const _requestLimit = Duration(minutes: 2);
+
+  /// Tells "nobody has recorded anything" from "this account may not look".
+  final Future<bool> Function(String productionId) _productionVisible;
   final _dlog = DebugLogService.instance;
   int _productionGeneration = 0;
   String? _activeProductionId;
@@ -132,8 +102,7 @@ class RecordingSyncService {
   }
 
   bool isProductionRunCurrent(String productionId, int runToken) =>
-      runToken == _productionGeneration &&
-      productionId == _activeProductionId;
+      runToken == _productionGeneration && productionId == _activeProductionId;
 
   /// Cache dir for downloaded recordings: Documents/recording_cache/
   String? _cacheDir;
@@ -177,7 +146,16 @@ class RecordingSyncService {
         );
         if (cached == null) continue;
         if (_cache.containsKey(cached.lineId)) continue;
-        if (!File(cached.localPath).existsSync()) continue;
+        if (!File(cached.localPath).existsSync()) {
+          // iOS may move the app's folder on update; the layout inside it
+          // stays the same.
+          cached.localPath = p.join(
+            await cacheDir,
+            cached.productionId,
+            p.basename(cached.localPath),
+          );
+          if (!File(cached.localPath).existsSync()) continue;
+        }
         _cache[cached.lineId] = cached;
         restored++;
       }
@@ -217,7 +195,9 @@ class RecordingSyncService {
         final snapshot = jsonEncode(
           _cache.values.map((c) => c.toJson()).toList(),
         );
-        await File(await _manifestPath()).writeAsString(snapshot);
+        final path = await _manifestPath();
+        await File('$path.tmp').writeAsString(snapshot, flush: true);
+        await File('$path.tmp').rename(path);
       } catch (e) {
         _dlog.logError(
           LogCategory.error,
@@ -234,8 +214,26 @@ class RecordingSyncService {
   /// Callback when a new recording is downloaded and ready
   void Function(String lineId, String localPath)? onRecordingReady;
 
-  /// Awaited before an upload is considered locally settled.
-  Future<void> Function(String lineId, String remoteUrl)? onLocalUploaded;
+  /// Marks a take as shared that the cloud turned out to have.
+  Future<void> Function(String lineId, String remoteUrl, String recordingId)?
+  onLocalUploaded;
+
+  /// Sends a take the cloud does not have. The upload queue does this, because
+  /// the take can be deleted, or given up for an older one, while it is sent
+  /// or after the app was closed in between.
+  Future<void> Function(Recording take)? upload;
+
+  /// A downloaded take was deleted by its owner and is gone from the cache.
+  void Function(String lineId)? onRecordingRemoved;
+
+  /// Speaker of a line, for display.
+  String? Function(String lineId)? characterForLine;
+
+  /// Cloud URLs of takes this device has deleted but the cloud still has.
+  Future<Set<String>> Function()? pendingCloudDeletes;
+
+  /// Productions whose missing takes were already reported.
+  final Set<String> _missingReported = {};
 
   /// Get or create the cache directory.
   Future<String> get cacheDir async {
@@ -283,38 +281,62 @@ class RecordingSyncService {
   // ── Full Sync ──────────────────────────────────────────
 
   /// Sync all recordings for a production.
-  /// 1. Upload any local recordings that are missing from the cloud or
-  ///    newer than the cloud copy (e.g. re-records, or uploads lost when
-  ///    the app was killed before the in-memory queue drained)
+  /// 1. Have any local recordings uploaded that are missing from the cloud or
+  ///    newer than the cloud copy (e.g. re-records)
   /// 2. Download any cloud recordings missing locally
-  /// Returns the number of recordings downloaded.
+  /// Returns the number of recordings downloaded. Calls [onIncomplete] when
+  /// the cloud could not be read or a download failed, so that trying again
+  /// makes sense. With [quiet] that is not shown to the user.
   Future<int> syncForProduction({
     required String productionId,
     required Map<String, Recording> localRecordings,
     String? myUserId,
+    bool quiet = false,
+    void Function()? onIncomplete,
   }) async {
+    // Another production's sync replaces these while this one still runs.
+    final onLocalUploaded = this.onLocalUploaded;
+    final upload = this.upload;
     // Restore the on-disk cache index first so already-downloaded files are
     // recognized (and skipped) instead of re-downloaded.
     await hydrateCache();
-    if (!_cloud.isReady) return 0;
+    if (!_cloud.isReady) {
+      onIncomplete?.call();
+      return 0;
+    }
 
     _dlog.log(
       LogCategory.general,
       'RecordingSync: starting for $productionId (${localRecordings.length} local)',
     );
 
+    final cachedBefore = {
+      for (final entry in _cache.entries)
+        if (entry.value.productionId == productionId) entry.key: entry.value,
+    };
+
     // Fetch all cloud recording metadata for this production
     List<Map<String, dynamic>> cloudRecordings;
     try {
-      cloudRecordings = await _cloud.fetchRecordings(productionId);
+      cloudRecordings = await _cloud
+          .fetchRecordings(productionId)
+          .timeout(_requestLimit);
+      final deleted = await pendingCloudDeletes?.call() ?? const <String>{};
+      cloudRecordings = [
+        for (final row in cloudRecordings)
+          if (!deleted.contains(row['audio_url'])) row,
+      ];
     } catch (e) {
       // Returning 0 here is indistinguishable from "nothing to sync": the
       // actor rehearses against TTS with no idea their castmates' takes exist.
       _dlog.logError(LogCategory.error, 'RecordingSync: fetch failed', e);
-      _tellUser(
-        "Couldn't check for castmates' recordings — rehearsal will "
-        'use computer voices for their lines. Check your connection.',
-      );
+      onIncomplete?.call();
+      if (!quiet) {
+        _tellUser(
+          "Couldn't check for castmates' recordings — rehearsal will "
+          'use computer voices for their lines. Check your connection.',
+        );
+      }
       return 0;
     }
 
@@ -360,9 +382,12 @@ class RecordingSyncService {
       }
     }
 
+    await _pruneCache(productionId, cachedBefore, cloudByLine.keys.toSet());
+
     // ── Upload local recordings that are missing or newer in cloud ──
+    var missingFiles = 0;
     final toUpload = <MapEntry<String, Recording>>[];
-    final toStampLocally = <MapEntry<String, String>>[];
+    final toStampLocally = <({Recording recording, String url})>[];
     for (final entry in localRecordings.entries) {
       final recording = entry.value;
 
@@ -374,87 +399,67 @@ class RecordingSyncService {
       if (cloud != null &&
           _parseTimestamp(cloud['recorded_at']) >=
               recording.recordedAt.millisecondsSinceEpoch) {
+        // Stored here in whole seconds. Anything later is another take, from
+        // another device; marking this one with it would let deleting this one
+        // delete that one.
+        final sameTake =
+            _parseTimestamp(cloud['recorded_at']) -
+                recording.recordedAt.millisecondsSinceEpoch <
+            1000;
         final cloudUrl = cloud['audio_url'] as String?;
-        if (cloudUrl != null && cloudUrl.isNotEmpty) {
+        if (sameTake && cloudUrl != null && cloudUrl.isNotEmpty) {
           // A prior run may have completed the cloud upload but died or failed
           // while stamping Drift. Retry only that local persistence step.
-          toStampLocally.add(MapEntry(entry.key, cloudUrl));
+          toStampLocally.add((recording: recording, url: cloudUrl));
         }
         continue;
       }
 
-      if (!File(recording.localPath).existsSync()) continue;
+      if (!File(recording.localPath).existsSync()) {
+        missingFiles++;
+        _dlog.logError(
+          LogCategory.error,
+          'RecordingSync: the file of a take that was never uploaded is gone '
+          'line=${entry.key}',
+        );
+        continue;
+      }
       toUpload.add(entry);
     }
 
-    int uploaded = 0;
     int uploadFailures = 0;
     int localStampFailures = 0;
 
     await _runPooled(toStampLocally, (entry) async {
       try {
-        await onLocalUploaded?.call(entry.key, entry.value);
+        final recording = entry.recording;
+        await onLocalUploaded?.call(
+          recording.scriptLineId,
+          entry.url,
+          recording.id,
+        );
       } catch (e) {
         localStampFailures++;
         _dlog.logError(
           LogCategory.error,
-          'RecordingSync: local upload stamp retry failed for ${entry.key}',
+          'RecordingSync: local upload stamp retry failed for '
+          '${entry.recording.scriptLineId}',
           e,
         );
       }
     });
 
-    await _runPooled(toUpload, (entry) async {
-      final lineId = entry.key;
-      final recording = entry.value;
-      var cloudSaved = false;
+    for (final entry in toUpload) {
       try {
-        final url = await _cloud.uploadRecording(
-          productionId: productionId,
-          characterName: recording.character,
-          lineId: lineId,
-          audioFile: File(recording.localPath),
-        );
-
-        await _cloud.saveRecordingMetadata(
-          productionId: productionId,
-          lineId: lineId,
-          userId: userId ?? 'local',
-          audioUrl: url,
-          durationMs: recording.durationMs,
-          recordedAt: recording.recordedAt,
-        );
-        cloudSaved = true;
-        uploaded++;
-        await onLocalUploaded?.call(lineId, url);
-        _dlog.log(
-          LogCategory.general,
-          'RecordingSync: upload complete line=$lineId',
-        );
+        await upload?.call(entry.value);
       } catch (e) {
-        if (cloudSaved) {
-          localStampFailures++;
-          _dlog.logError(
-            LogCategory.error,
-            'RecordingSync: uploaded $lineId but local URL stamp failed',
-            e,
-          );
-        } else {
-          uploadFailures++;
-          _dlog.logError(
-            LogCategory.error,
-            'RecordingSync: upload failed for $lineId',
-            e,
-          );
-        }
+        uploadFailures++;
+        _dlog.logError(
+          LogCategory.error,
+          'RecordingSync: upload could not be queued for ${entry.key}',
+          e,
+        );
       }
-    });
-
-    if (uploaded > 0) {
-      _dlog.log(
-        LogCategory.general,
-        'RecordingSync: uploaded $uploaded local recordings',
-      );
     }
 
     // ── Download cloud recordings not cached locally ──
@@ -477,6 +482,7 @@ class RecordingSyncService {
 
       // Skip if cached version is up to date (and the file still exists)
       if (cached != null &&
+          cached.userId == (cloud['user_id'] as String? ?? '') &&
           cached.recordedAt >= cloudTimestamp &&
           File(cached.localPath).existsSync()) {
         continue;
@@ -487,7 +493,13 @@ class RecordingSyncService {
 
     int downloaded = 0;
     int downloadFailures = 0;
+    var noAnswer = false;
     await _runPooled(toDownload, (entry) async {
+      // The others would most likely wait as long. The next sync goes on here.
+      if (noAnswer) {
+        downloadFailures++;
+        return;
+      }
       final lineId = entry.key;
       final cloud = entry.value;
       final cloudUserId = cloud['user_id'] as String?;
@@ -496,15 +508,14 @@ class RecordingSyncService {
       // Download the recording by its stored URL (resolves the exact object).
       try {
         final audioUrl = cloud['audio_url'] as String? ?? '';
-        final characterName = _extractCharacterFromUrl(
-          audioUrl,
-          productionId,
-        ); // for display only
+        final characterName = _characterFor(lineId, audioUrl, productionId);
 
-        final bytes = await _cloud.downloadRecordingByUrl(audioUrl);
+        final bytes = await _cloud
+            .downloadRecordingByUrl(audioUrl)
+            .timeout(_requestLimit);
 
         final path = await cachePath(productionId, lineId);
-        await File(path).writeAsBytes(bytes);
+        await _writeAudio(path, bytes);
 
         _cache[lineId] = _CachedRecording(
           lineId: lineId,
@@ -516,6 +527,10 @@ class RecordingSyncService {
           productionId: productionId,
         );
 
+        // Index as we go: closing the app during a long first sync must not
+        // cost the takes that already arrived.
+        _saveManifestDebounced();
+
         downloaded++;
         onRecordingReady?.call(lineId, path);
 
@@ -524,6 +539,7 @@ class RecordingSyncService {
           'RecordingSync: download complete line=$lineId',
         );
       } catch (e) {
+        if (e is TimeoutException) noAnswer = true;
         downloadFailures++;
         _dlog.logError(
           LogCategory.error,
@@ -534,19 +550,21 @@ class RecordingSyncService {
     });
 
     if (downloaded > 0) _saveManifest();
+    if (downloadFailures > 0) onIncomplete?.call();
 
     _dlog.log(
       LogCategory.general,
-      'RecordingSync: done — $uploaded uploaded, $downloaded downloaded, '
-      '$uploadFailures upload failure(s), $localStampFailures local stamp '
-      'failure(s), $downloadFailures download failure(s)',
+      'RecordingSync: done — ${toUpload.length} to upload, '
+      '$downloaded downloaded, $uploadFailures upload failure(s), '
+      '$localStampFailures local stamp failure(s), '
+      '$downloadFailures download failure(s)',
     );
 
     // Per-transfer failures were log-only, so "every transfer failed" looked
     // exactly like "nothing to sync": the actor rehearses against TTS never
     // knowing castmate takes exist, and their own takes silently never ship.
     final trouble = <String>[
-      if (downloadFailures > 0)
+      if (downloadFailures > 0 && !quiet)
         "$downloadFailures castmate recording(s) couldn't be downloaded — "
             'those lines will use computer voices',
       if (uploadFailures > 0)
@@ -555,6 +573,12 @@ class RecordingSyncService {
       if (localStampFailures > 0)
         "$localStampFailures uploaded recording(s) still need their local "
             'sync status saved and will retry without re-uploading audio',
+      if (missingFiles > 0 && _missingReported.add(productionId))
+        missingFiles == 1
+            ? "1 of your recordings is missing from this device and can't be "
+                  'shared. Please record that line again'
+            : "$missingFiles of your recordings are missing from this device "
+                  "and can't be shared. Please record those lines again",
     ];
     if (trouble.isNotEmpty) {
       _tellUser('${trouble.join('. ')}.');
@@ -562,6 +586,59 @@ class RecordingSyncService {
 
     return downloaded;
   }
+
+  /// Forget downloaded takes whose owner has deleted them. [inCloud] must be
+  /// the complete list; takes that arrived after it was read are left alone.
+  Future<void> _pruneCache(
+    String productionId,
+    Map<String, _CachedRecording> cachedBefore,
+    Set<String> inCloud,
+  ) async {
+    final gone = [
+      for (final entry in cachedBefore.entries)
+        if (!inCloud.contains(entry.key) &&
+            identical(_cache[entry.key], entry.value))
+          entry.value,
+    ];
+    if (gone.isEmpty) return;
+    try {
+      if (inCloud.isEmpty &&
+          !await _productionVisible(productionId).timeout(_requestLimit)) {
+        return;
+      }
+      final root = await cacheDir;
+      for (final take in gone) {
+        if (!identical(_cache[take.lineId], take)) continue;
+        _cache.remove(take.lineId);
+        onRecordingRemoved?.call(take.lineId);
+        final file = File(take.localPath);
+        if (p.isWithin(root, take.localPath) && await file.exists()) {
+          await file.delete();
+        }
+      }
+      _saveManifest();
+      _dlog.log(
+        LogCategory.general,
+        'RecordingSync: removed ${gone.length} deleted take(s) from the cache',
+      );
+    } catch (e) {
+      _dlog.logError(LogCategory.error, 'RecordingSync: pruning failed', e);
+    }
+  }
+
+  /// The rename means playback never opens half a file, and an interrupted
+  /// download cannot destroy the take it replaces.
+  static Future<void> _writeAudio(String path, Uint8List bytes) async {
+    final partial = File('$path.${_writeCount++}.tmp');
+    await partial.writeAsBytes(bytes);
+    await partial.rename(path);
+  }
+
+  static int _writeCount = 0;
+
+  String _characterFor(String lineId, String audioUrl, String productionId) =>
+      characterForLine?.call(lineId) ??
+      _extractCharacterFromUrl(audioUrl, productionId);
 
   /// Surface a sync problem to the user. Sync runs in the background with no
   /// widget context, hence the app-wide messenger. Guarded because there is no
@@ -708,10 +785,7 @@ class RecordingSyncService {
     if (recordUserId == (myUserId ?? _cloud.currentUserId)) return;
 
     final audioUrl = payload['audio_url'] as String? ?? '';
-    final characterName = _extractCharacterFromUrl(
-      audioUrl,
-      productionId,
-    ); // for display only
+    final characterName = _characterFor(lineId, audioUrl, productionId);
 
     _dlog.log(
       LogCategory.general,
@@ -722,7 +796,7 @@ class RecordingSyncService {
       final bytes = await _cloud.downloadRecordingByUrl(audioUrl);
 
       final path = await cachePath(productionId, lineId);
-      await File(path).writeAsBytes(bytes);
+      await _writeAudio(path, bytes);
 
       _cache[lineId] = _CachedRecording(
         lineId: lineId,
@@ -774,8 +848,18 @@ class RecordingSyncService {
     await clearAllCaches();
   }
 
-
   // ── Cleanup ──────────────────────────────────────────────
+
+  /// Bytes used by takes downloaded for a production.
+  Future<int> cacheSize(String productionId) async {
+    final directory = Directory(p.join(await cacheDir, productionId));
+    if (!await directory.exists()) return 0;
+    var bytes = 0;
+    await for (final entry in directory.list()) {
+      if (entry is File) bytes += await entry.length();
+    }
+    return bytes;
+  }
 
   /// Clear the cache for a production.
   Future<void> clearCache(String productionId) async {
@@ -814,7 +898,8 @@ class RecordingSyncService {
   }
 
   /// Extract character name from a Supabase Storage URL.
-  /// URL format: .../recordings/{productionId}/{characterName}/{lineId}.m4a
+  /// Older URLs: .../recordings/{productionId}/{characterName}/{lineId}/…
+  /// Newer ones do not name the character.
   @visibleForTesting
   static String extractCharacterFromUrl(String url, String productionId) =>
       _extractCharacterFromUrl(url, productionId);
@@ -826,7 +911,10 @@ class RecordingSyncService {
       // Find the segment after the production ID
       for (var i = 0; i < segments.length - 1; i++) {
         if (segments[i] == productionId && i + 1 < segments.length) {
-          return segments[i + 1];
+          final segment = segments[i + 1];
+          return segment == SupabaseService.recordingKeySegment
+              ? 'unknown'
+              : segment;
         }
       }
     } catch (_) {}
@@ -837,7 +925,7 @@ class RecordingSyncService {
 class _CachedRecording {
   final String lineId;
   final String userId;
-  final String localPath;
+  String localPath;
   final int recordedAt; // millis since epoch
   final int durationMs;
   final String character;

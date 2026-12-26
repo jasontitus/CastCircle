@@ -16,9 +16,9 @@ import 'data/services/supabase_service.dart';
 import 'data/services/model_download_service.dart';
 import 'data/services/tts_service.dart';
 import 'data/services/stt_service.dart';
-import 'data/services/stt_adaptation_service.dart';
 import 'data/services/debug_log_service.dart';
 import 'data/services/frame_stats_service.dart';
+import 'data/services/memory_pressure_service.dart';
 import 'data/services/sync_queue.dart';
 import 'firebase_options.dart';
 
@@ -61,6 +61,7 @@ void main() async {
   // Everything below is best-effort background startup. Slow cloud, telemetry,
   // logging, or ML setup must never hold the first frame.
   FrameStatsService.instance.install();
+  MemoryPressureService.instance.install();
   SyncQueue.instance.start();
   unawaited(_initializeDebugLogging());
   unawaited(_initializeFirebase());

@@ -12,10 +12,12 @@ import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.media.MediaMuxer
 import android.media.MediaRecorder
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -26,6 +28,8 @@ import io.flutter.embedding.engine.plugins.activity.ActivityAware
 import io.flutter.embedding.engine.plugins.activity.ActivityPluginBinding
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /**
  * Android implementation of the com.lineguide/apple_stt channel.
@@ -49,10 +53,26 @@ class AndroidSttPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
     // streaming recognizer (see docs/ANDROID_LIVE_MATCHING.md).
     private var audioRecord: AudioRecord? = null
     private var captureThread: Thread? = null
-    @Volatile private var capturing = false
+    private var capture: Capture? = null
+    private var lastCapture: Capture? = null
     private var recordingPath: String? = null
     private var recordingStartMs: Long = 0
     private val mainHandler = Handler(Looper.getMainLooper())
+
+    /**
+     * One recording. Each has its own flag: with a shared one, a capture that
+     * was told to stop while blocked in read() would see the next capture's
+     * "true" and carry on beside it.
+     *
+     * [sessionId] is Dart's id for the line. It goes out with every level, so
+     * Dart can drop one that arrives after the line has changed.
+     */
+    private class Capture(val sessionId: Int?) {
+        @Volatile var active = true
+
+        /** Zero once this capture has let go of the microphone. */
+        val micFree = CountDownLatch(1)
+    }
 
     companion object {
         private const val CHANNEL_NAME = "com.lineguide/apple_stt"
@@ -65,6 +85,7 @@ class AndroidSttPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
         private const val AAC_BITRATE = 48000  // speech at 16 kHz mono
         private const val MAX_CONSECUTIVE_ZERO_READS = 5
         private const val ZERO_READ_BACKOFF_MS = 10L
+        private const val MIC_HANDOVER_MS = 500L
     }
 
     override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
@@ -105,8 +126,9 @@ class AndroidSttPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
                 // lines play) — deferring to the first line capture put the
                 // permission dialog in the middle of the actor's turn and the
                 // capture had already failed by the time they answered.
-                if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO)
-                    != PackageManager.PERMISSION_GRANTED) {
+                // This is the only place that asks. A line that finds the
+                // permission missing just reports it.
+                if (!isMicrophoneAllowed(ctx)) {
                     activity?.let {
                         ActivityCompat.requestPermissions(
                             it, arrayOf(Manifest.permission.RECORD_AUDIO), REQUEST_RECORD_AUDIO
@@ -116,6 +138,9 @@ class AndroidSttPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
                 val available = SpeechRecognizer.isRecognitionAvailable(ctx)
                 result.success(available)
             }
+            // Only looks, never asks: asking opens a system activity, which
+            // pauses and resumes the app, and Dart calls this on resume.
+            "microphoneAllowed" -> result.success(isMicrophoneAllowed(context!!))
             "listen" -> startListening(call, result)
             "stop" -> stopListening(result)
             "startRecording" -> startRecording(call, result)
@@ -123,7 +148,31 @@ class AndroidSttPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
             "isAvailable" -> {
                 result.success(SpeechRecognizer.isRecognitionAvailable(context!!))
             }
+            "openAppSettings" -> openAppSettings(result)
             else -> result.notImplemented()
+        }
+    }
+
+    private fun isMicrophoneAllowed(ctx: Context): Boolean =
+        ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+
+    /** Opens this app's page in system settings (microphone permission). */
+    private fun openAppSettings(result: MethodChannel.Result) {
+        val ctx = context ?: run {
+            result.success(false)
+            return
+        }
+        try {
+            ctx.startActivity(
+                Intent(
+                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.fromParts("package", ctx.packageName, null)
+                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+            result.success(true)
+        } catch (e: Exception) {
+            result.error("NO_SETTINGS", e.message, null)
         }
     }
 
@@ -138,19 +187,14 @@ class AndroidSttPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
             return
         }
 
-        // Check microphone permission
-        if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO)
-            != PackageManager.PERMISSION_GRANTED) {
-            activity?.let {
-                ActivityCompat.requestPermissions(
-                    it,
-                    arrayOf(Manifest.permission.RECORD_AUDIO),
-                    REQUEST_RECORD_AUDIO
-                )
-            }
+        if (!isMicrophoneAllowed(ctx)) {
             result.success(false)
             return
         }
+
+        // Dart ignores events that do not carry the id of its current session.
+        // Captured here, so late events from this recognizer keep the old id.
+        val sessionId = call.argument<Int>("sessionId")
 
         // Stop any existing session
         destroyRecognizer()
@@ -165,7 +209,9 @@ class AndroidSttPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
                 // 0..1 pseudo-linear scale iOS reports (speech ≈ 0.05-0.3,
                 // silence ≈ 0) so Dart-side endpointing thresholds match.
                 val level = ((rmsdB - 2f) / 8f).coerceIn(0f, 1f) * 0.3f
-                channel.invokeMethod("onLevel", level.toDouble())
+                channel.invokeMethod(
+                    "onLevel", mapOf("sessionId" to sessionId, "level" to level.toDouble())
+                )
             }
 
             override fun onBufferReceived(buffer: ByteArray?) {}
@@ -174,15 +220,19 @@ class AndroidSttPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
             override fun onPartialResults(partialResults: Bundle?) {
                 val matches = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                 val text = matches?.firstOrNull() ?: return
-                channel.invokeMethod("onResult", mapOf("text" to text, "isFinal" to false))
+                channel.invokeMethod("onResult", mapOf(
+                    "sessionId" to sessionId, "text" to text, "isFinal" to false
+                ))
             }
 
             override fun onResults(results: Bundle?) {
                 val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                 val text = matches?.firstOrNull() ?: ""
                 isListening = false
-                channel.invokeMethod("onResult", mapOf("text" to text, "isFinal" to true))
-                channel.invokeMethod("onDone", null)
+                channel.invokeMethod("onResult", mapOf(
+                    "sessionId" to sessionId, "text" to text, "isFinal" to true
+                ))
+                channel.invokeMethod("onDone", mapOf("sessionId" to sessionId))
             }
 
             override fun onError(error: Int) {
@@ -202,12 +252,14 @@ class AndroidSttPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
                 // NO_MATCH and SPEECH_TIMEOUT are normal end-of-speech events
                 if (error == SpeechRecognizer.ERROR_NO_MATCH ||
                     error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
-                    channel.invokeMethod("onDone", null)
+                    channel.invokeMethod("onDone", mapOf("sessionId" to sessionId))
                 } else {
-                    channel.invokeMethod("onError", message)
+                    channel.invokeMethod(
+                        "onError", mapOf("sessionId" to sessionId, "error" to message)
+                    )
                     // Match iOS: always end the session so the Dart side can
                     // restart continuous listening instead of hanging.
-                    channel.invokeMethod("onDone", null)
+                    channel.invokeMethod("onDone", mapOf("sessionId" to sessionId))
                 }
             }
 
@@ -249,9 +301,10 @@ class AndroidSttPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
     // measured, see docs/ANDROID_LIVE_MATCHING.md), so the app owns the mic:
     // one 16 kHz mono AudioRecord whose buffers are (1) AAC-encoded into the
     // same .m4a contract as before, (2) forwarded to Dart as "onPcm" chunks
-    // for the on-device streaming recognizer, and (3) peak-measured for the
-    // existing "onLevel" scale (0..1, speech ≈ 0.05+), which mic-silence
-    // endpointing is tuned against.
+    // for the on-device streaming recognizer, and (3) measured as RMS for
+    // "onLevel" (0..1). VOICE_RECOGNITION audio has no automatic gain, so
+    // the same voice reads lower than on iOS; Dart's VoiceLevelDetector
+    // allows for that. It expects RMS, not peaks.
 
     private fun startRecording(call: MethodCall, result: MethodChannel.Result) {
         val ctx = context ?: run {
@@ -263,13 +316,7 @@ class AndroidSttPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
             return
         }
 
-        if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO)
-            != PackageManager.PERMISSION_GRANTED) {
-            activity?.let {
-                ActivityCompat.requestPermissions(
-                    it, arrayOf(Manifest.permission.RECORD_AUDIO), REQUEST_RECORD_AUDIO
-                )
-            }
+        if (!isMicrophoneAllowed(ctx)) {
             // Fail loudly — never return a silent false the caller can't see.
             result.error("NO_PERMISSION", "Microphone permission not granted", null)
             return
@@ -278,6 +325,12 @@ class AndroidSttPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
         // A platform-recognizer session would fight over the mic — end it.
         destroyRecognizer()
         releaseRecorder()
+        // The previous line may still be finishing on its own thread, and
+        // before Android 10 only one recorder can have the microphone. This is
+        // the main thread, but it takes one chunk (100 ms) at most.
+        try {
+            lastCapture?.micFree?.await(MIC_HANDOVER_MS, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {}
 
         try {
             val minBuf = AudioRecord.getMinBufferSize(
@@ -317,8 +370,10 @@ class AndroidSttPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
             audioRecord = record
             recordingPath = path
             recordingStartMs = System.currentTimeMillis()
-            capturing = true
-            captureThread = Thread({ captureLoop(record, encoder, muxer) },
+            val newCapture = Capture(call.argument<Int>("sessionId"))
+            capture = newCapture
+            lastCapture = newCapture
+            captureThread = Thread({ captureLoop(newCapture, record, encoder, muxer) },
                 "RehearsalCapture").also { it.start() }
             result.success(true)
         } catch (e: Exception) {
@@ -329,7 +384,9 @@ class AndroidSttPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
     }
 
     /** Runs on [captureThread]: mic → AAC muxer + PCM/level events to Dart. */
-    private fun captureLoop(record: AudioRecord, encoder: MediaCodec, muxer: MediaMuxer) {
+    private fun captureLoop(
+        capture: Capture, record: AudioRecord, encoder: MediaCodec, muxer: MediaMuxer
+    ) {
         val pcm = ShortArray(CHUNK_SAMPLES)
         val bufInfo = MediaCodec.BufferInfo()
         var muxerTrack = -1
@@ -367,11 +424,11 @@ class AndroidSttPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
         }
 
         try {
-            while (capturing) {
+            while (capture.active) {
                 val n = record.read(pcm, 0, CHUNK_SAMPLES)
                 // stop/detach may unblock read with an error code. That is an
                 // intentional shutdown, not a capture failure.
-                if (!capturing) break
+                if (!capture.active) break
                 if (n < 0) {
                     val reason = when (n) {
                         AudioRecord.ERROR_INVALID_OPERATION -> "invalid operation"
@@ -395,13 +452,13 @@ class AndroidSttPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
                 }
                 consecutiveZeroReads = 0
 
-                // Peak level for the mic indicator / silence endpointing.
-                var peak = 0
+                // RMS level for the mic indicator / silence endpointing.
+                var sumOfSquares = 0.0
                 for (i in 0 until n) {
-                    val v = pcm[i].toInt(); val a = if (v < 0) -v else v
-                    if (a > peak) peak = a
+                    val sample = pcm[i] / 32768.0
+                    sumOfSquares += sample * sample
                 }
-                val level = (peak / 32767.0).coerceIn(0.0, 1.0)
+                val level = Math.sqrt(sumOfSquares / n)
 
                 // PCM bytes for the streaming recognizer (little-endian 16-bit).
                 val bytes = ByteArray(n * 2)
@@ -412,8 +469,10 @@ class AndroidSttPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
                 }
                 mainHandler.post {
                     // Guarded: events after stopRecording would hit a dead channel.
-                    if (capturing) {
-                        channel.invokeMethod("onLevel", level)
+                    if (capture.active) {
+                        channel.invokeMethod(
+                            "onLevel", mapOf("sessionId" to capture.sessionId, "level" to level)
+                        )
                         channel.invokeMethod("onPcm", bytes)
                     }
                 }
@@ -431,6 +490,10 @@ class AndroidSttPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
                 drainEncoder(false)
             }
 
+            // Before the flush, which can take a second: the next line may be
+            // waiting for the microphone.
+            releaseMicrophone(capture, record)
+
             // Flush: signal end-of-stream and drain what's left.
             val inIndex = encoder.dequeueInputBuffer(10_000)
             if (inIndex >= 0) {
@@ -440,21 +503,30 @@ class AndroidSttPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
             }
             drainEncoder(true)
         } catch (t: Throwable) {
-            val shouldReport = capturing
-            capturing = false
+            val shouldReport = capture.active
+            capture.active = false
             if (shouldReport) {
                 mainHandler.post {
                     channel.invokeMethod("onError", "Capture failed: ${t.message}")
+                    channel.invokeMethod(
+                        "onRecordingLost", mapOf("sessionId" to capture.sessionId)
+                    )
                 }
             }
         } finally {
-            try { record.stop() } catch (_: Exception) {}
-            try { record.release() } catch (_: Exception) {}
+            releaseMicrophone(capture, record)
             try { encoder.stop() } catch (_: Exception) {}
             try { encoder.release() } catch (_: Exception) {}
             try { if (muxerStarted) muxer.stop() } catch (_: Exception) {}
             try { muxer.release() } catch (_: Exception) {}
         }
+    }
+
+    /** Harmless when called again. */
+    private fun releaseMicrophone(capture: Capture, record: AudioRecord) {
+        try { record.stop() } catch (_: Exception) {}
+        try { record.release() } catch (_: Exception) {}
+        capture.micFree.countDown()
     }
 
     private fun stopRecording(result: MethodChannel.Result) {
@@ -463,13 +535,13 @@ class AndroidSttPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
         recordingPath = null
         captureThread = null
         audioRecord = null
+        capture?.active = false
+        capture = null
         if (path == null || thread == null) {
-            capturing = false
             result.success(null)
             return
         }
         val durationMs = (System.currentTimeMillis() - recordingStartMs).toInt()
-        capturing = false
         // Finalizing the muxer takes a few ms; do the join off the main thread
         // so a stall in the codec can't ANR the app.
         Thread({
@@ -489,7 +561,8 @@ class AndroidSttPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
     }
 
     private fun releaseRecorder() {
-        capturing = false
+        capture?.active = false
+        capture = null
         try { captureThread?.join(1500) } catch (_: InterruptedException) {}
         captureThread = null
         audioRecord = null
@@ -504,7 +577,8 @@ class AndroidSttPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activit
      * startRecording keeps the synchronous join for the mic handoff.
      */
     private fun releaseRecorderAsync() {
-        capturing = false
+        capture?.active = false
+        capture = null
         val thread = captureThread
         captureThread = null
         audioRecord = null

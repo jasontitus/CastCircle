@@ -1,6 +1,8 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:castcircle/data/services/model_manager.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 
@@ -156,4 +158,152 @@ void main() {
       expect(await leasedStaging.exists(), isFalse);
     },
   );
+
+  test('a second download request joins the one that is running', () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(
+          const MethodChannel('plugins.flutter.io/path_provider'),
+          (_) async => temp.path,
+        );
+    await pack.delete(recursive: true);
+    final network = _Network();
+    await HttpOverrides.runWithHttpOverrides(() async {
+      final seen = <String>[];
+      final first = manager.downloadKokoro(onProgress: (_, _) => seen.add('1'));
+      final second = manager.downloadKokoro(
+        onProgress: (_, _) => seen.add('2'),
+      );
+      expect(manager.isDownloadingKokoro, isTrue);
+      final results = Future.wait([
+        expectLater(first, throwsA(isA<SocketException>())),
+        expectLater(second, throwsA(isA<SocketException>())),
+      ]);
+      await network.asked.future;
+      expect(seen, containsAll(['1', '2']));
+      final late = <double>[];
+      unawaited(
+        manager
+            .downloadKokoro(onProgress: (_, progress) => late.add(progress))
+            .catchError((_) {}),
+      );
+      expect(late, [0], reason: 'told at once how far it is');
+      network.answer.completeError(const SocketException('gone'));
+      await results;
+      expect(network.requests, 1);
+
+      // A failed one can be tried again.
+      expect(manager.isDownloadingKokoro, isFalse);
+      await expectLater(
+        manager.downloadKokoro(),
+        throwsA(isA<SocketException>()),
+      );
+      expect(network.requests, 2);
+    }, network);
+  });
+
+  for (final silentAt in _Silence.values) {
+    test('a connection silent at ${silentAt.name} fails, and can be tried '
+        'again', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(
+            const MethodChannel('plugins.flutter.io/path_provider'),
+            (_) async => temp.path,
+          );
+      await pack.delete(recursive: true);
+      manager = ModelManager.forTesting(
+        temp.path,
+        silenceLimit: const Duration(milliseconds: 100),
+      );
+      final network = _Network();
+      if (silentAt != _Silence.connecting) {
+        network.answer.complete(_Request(silentAt));
+      }
+      await HttpOverrides.runWithHttpOverrides(() async {
+        for (var attempt = 1; attempt <= 2; attempt++) {
+          await expectLater(
+            manager.downloadKokoro().timeout(
+              const Duration(seconds: 5),
+              onTimeout: () => fail('still waiting'),
+            ),
+            throwsA(isA<TimeoutException>()),
+          );
+          expect(manager.isDownloadingKokoro, isFalse);
+          expect(network.requests, attempt);
+        }
+      }, network);
+    });
+  }
+}
+
+/// Counts requests and fails them when the test says so.
+class _Network extends HttpOverrides {
+  int requests = 0;
+  final asked = Completer<void>();
+  final answer = Completer<HttpClientRequest>();
+
+  @override
+  HttpClient createHttpClient(SecurityContext? context) => _Client(this);
+}
+
+class _Client implements HttpClient {
+  _Client(this._network);
+  final _Network _network;
+
+  @override
+  bool autoUncompress = true;
+
+  @override
+  Future<HttpClientRequest> getUrl(Uri url) {
+    _network.requests++;
+    if (!_network.asked.isCompleted) _network.asked.complete();
+    return _network.answer.future;
+  }
+
+  @override
+  void close({bool force = false}) {}
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+enum _Silence { connecting, response, body }
+
+class _Request implements HttpClientRequest {
+  _Request(this._silentAt);
+  final _Silence _silentAt;
+
+  @override
+  final HttpHeaders headers = _Headers();
+
+  @override
+  Future<HttpClientResponse> close() => _silentAt == _Silence.response
+      ? Completer<HttpClientResponse>().future
+      : Future.value(_Response());
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _Headers implements HttpHeaders {
+  @override
+  void set(String name, Object value, {bool preserveHeaderCase = false}) {}
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+/// Sends one piece of the file and then nothing more.
+class _Response extends StreamView<List<int>> implements HttpClientResponse {
+  _Response() : super((StreamController<List<int>>()..add([1, 2, 3])).stream);
+
+  @override
+  int get statusCode => 200;
+
+  @override
+  int get contentLength => 1000;
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }

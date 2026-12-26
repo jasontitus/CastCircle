@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -6,6 +7,7 @@ import 'line_transcript.dart';
 import 'speaker_level.dart';
 import 'stt_channel.dart';
 import 'debug_log_service.dart';
+import 'voice_level_detector.dart';
 
 /// Speech-to-text service.
 ///
@@ -31,6 +33,13 @@ class SttService {
 
   bool get isListening => _isListening;
   bool get isAvailable => _sttChannel.isInitialized;
+
+  /// Open this app's page in the system settings (permissions).
+  Future<bool> openAppSettings() => _sttChannel.openAppSettings();
+
+  /// Whether the microphone may be used, without asking for it. Null when the
+  /// platform cannot say.
+  Future<bool?> microphoneAllowed() => _sttChannel.microphoneAllowed();
   String get locale => _locale;
 
   /// Initialize the STT engine.
@@ -38,7 +47,9 @@ class SttService {
   /// [locale] — BCP-47 locale (e.g. "en-US", "en-GB"). Use "en-GB" for
   /// British/classical/Shakespearean scripts to improve recognition of
   /// British vocabulary and speech patterns.
-  Future<bool> init({String locale = 'en-US'}) async {
+  ///
+  /// [microphone] asks for the microphone too; without it this then fails.
+  Future<bool> init({String locale = 'en-US', bool microphone = false}) async {
     _locale = locale;
 
     // Screenshot mode: skip native STT init so we don't trigger the iOS
@@ -55,7 +66,10 @@ class SttService {
     } catch (_) {}
 
     // Apple SFSpeechRecognizer — real-time streaming with vocabulary hints
-    final appleOk = await _sttChannel.initialize(locale: locale);
+    final appleOk = await _sttChannel.initialize(
+      locale: locale,
+      microphone: microphone,
+    );
     if (appleOk) {
       DebugLogService.instance.log(
         LogCategory.stt,
@@ -97,32 +111,51 @@ class SttService {
     return text.isEmpty ? 0 : text.split(_wsRe).length;
   }
 
+  /// Recognition sessions in a row that failed, or were over at once, without
+  /// hearing a word.
+  int _failures = 0;
+  static const _maxFailures = 3;
+
+  /// More patience without an error: that is an audio input that changed, and
+  /// headphones may need a few moments to settle.
+  static const _maxQuickEnds = 5;
+
+  /// A session that runs this long before it fails did listen. Phones also
+  /// end one with an error when nobody has said anything yet, and an actor who
+  /// is thinking must not be cut off.
+  static const _quickFailure = Duration(seconds: 1);
+
   // ── Input level / endpointing ──────────────────────────
   //
-  // The native tap reports mic energy ~12×/s. We smooth it with a
-  // 1-pole low-pass for UI and track how long the input has been
-  // below the speech threshold for end-of-utterance detection.
+  // The native tap reports mic energy ~12×/s, smoothed for the UI and to tell
+  // speech from quiet; here we track how long it has been quiet for
+  // end-of-utterance detection. Two detectors, because the two microphones
+  // differ: iPhone levels are boosted, so quiet is judged against a fixed level
+  // until the recognizer has heard this actor and then against their own peak
+  // ([SpeakerLevel]). Android's are not, so there the bar follows the room
+  // ([VoiceLevelDetector]).
   final SpeakerLevel _level = SpeakerLevel();
+  final VoiceLevelDetector _voice = VoiceLevelDetector();
+  bool _adaptive = false;
+  bool _heardVoice = false;
+
+  /// Start judging a new line. [adaptive] on Android.
+  void _startLevels({required bool adaptive}) {
+    _adaptive = adaptive;
+    _heardVoice = false;
+    _level.reset();
+    _voice.startLine(adaptive: adaptive);
+  }
+
   bool _recordOnlyCapture = false;
 
   DateTime? _silenceStart;
-  bool _hasSpeechInUtterance = false;
 
-  /// Mic input below this (smoothed RMS, 0..1) counts as silence — until the
-  /// recognizer has heard this actor, after which [silenceLevel] may be
-  /// lower. Compare against [silenceLevel], not this.
-  static const double silenceThreshold = SpeakerLevel.ceiling;
+  /// Whether the microphone hears someone speaking right now.
+  bool get hearsVoice => _adaptive ? _voice.hearsVoice : !_level.isQuiet;
 
-  /// The level below which the mic counts as silent for the current
-  /// utterance: [silenceThreshold], lowered for a quiet speaker.
-  double get silenceLevel => _level.silenceLevel;
-
-  /// The recognizer (or the live matcher on Android) produced words for the
-  /// current utterance. See [SpeakerLevel.speechRecognized].
-  void noteSpeechRecognized() => _level.speechRecognized();
-
-  /// Smoothed mic input level (0..1) for UI animation.
-  double get inputLevel => _level.smoothed;
+  /// Whether someone has spoken since the line started.
+  bool get _hasHeardVoice => _adaptive ? _voice.heardVoice : _heardVoice;
 
   /// Called with the smoothed input level (0..1) on every level event.
   void Function(double level)? onLevel;
@@ -132,6 +165,16 @@ class SttService {
   set onAudioInterruption(
     void Function(bool began, bool shouldResume)? callback,
   ) => _sttChannel.onAudioInterruption = callback;
+
+  /// The phone dropped the recording of the current line, for example because
+  /// a headset with another audio format was connected. Listening goes on.
+  set onRecordingLost(void Function()? callback) =>
+      _sttChannel.onRecordingLost = callback == null
+      ? null
+      : (sessionId) {
+          if (sessionId != _recordingLevelSessionId) return; // an older line
+          callback();
+        };
 
   /// Input route lost (headphones unplugged) — pass-through.
   set onAudioRouteLost(void Function()? callback) =>
@@ -144,18 +187,20 @@ class SttService {
   void Function(Duration silence)? onSilence;
 
   void _handleLevel(double level) {
-    final smoothed = _level.add(level);
-    onLevel?.call(smoothed);
+    _voice.add(level);
+    onLevel?.call(_level.add(level));
+    if (hearsVoice) _heardVoice = true;
 
     if (!_isListening) return;
 
-    if (!_level.isQuiet) {
-      _hasSpeechInUtterance = true;
+    if (hearsVoice) {
       _silenceStart = null;
       onSilence?.call(Duration.zero);
-    } else if (_hasSpeechInUtterance) {
+    } else if (_hasHeardVoice) {
       _silenceStart ??= DateTime.now();
       onSilence?.call(DateTime.now().difference(_silenceStart!));
+    } else {
+      _silenceStart = null;
     }
   }
 
@@ -197,9 +242,9 @@ class SttService {
     _transcript.reset();
     _loggedRestarts = 0;
     _resultCount = 0;
+    _failures = 0;
     _silenceStart = null;
-    _hasSpeechInUtterance = false;
-    _level.reset();
+    _startLevels(adaptive: false);
     _sttChannel.onLevel = _handleLevel;
 
     await _startAppleSession();
@@ -211,6 +256,9 @@ class SttService {
 
     final nativeSessionId = ++_nativeSessionId;
     _currentLevelSessionId = nativeSessionId;
+    final startedAt = Stopwatch()..start();
+    var failed = false;
+    var heardWords = false; // in this session
     final ok = await _sttChannel.listen(
       sessionId: nativeSessionId,
       onDevice: true,
@@ -228,12 +276,23 @@ class SttService {
             '(final=$isFinal): kept ${_transcript.closedWordCount} words',
           );
         }
-        if (text.trim().isNotEmpty) _level.speechRecognized();
+        if (text.trim().isNotEmpty) {
+          heardWords = true;
+          _level.speechRecognized();
+        }
         _onResult?.call(merged);
+      },
+      onError: () {
+        if (startedAt.elapsed < _quickFailure || _hasHeardVoice) {
+          failed = true;
+        }
       },
       onDone: () {
         if (gen != _sessionGen) return;
-        if (_continuous && _isListening) {
+        final useless = failed || startedAt.elapsed < _quickFailure;
+        _failures = useless && !heardWords ? _failures + 1 : 0;
+        final limit = failed ? _maxFailures : _maxQuickEnds;
+        if (_continuous && _isListening && _failures < limit) {
           // The recognizer auto-finalized (intra-utterance pause).
           // Carry the finalized text forward and restart so the
           // transcript keeps accumulating.
@@ -248,7 +307,9 @@ class SttService {
           // if a NEW listen() started during the 200ms (next actor line),
           // this stale restart would tear down and recreate its native
           // session, eating the first words the actor speaks.
-          Future.delayed(const Duration(milliseconds: 200), () {
+          // Longer after a failure, which may be over in a moment (headphones
+          // being connected).
+          Future.delayed(Duration(milliseconds: 200 << _failures), () {
             if (_isListening && gen == _sessionGen) {
               _startAppleSession();
             }
@@ -288,8 +349,7 @@ class SttService {
     _transcript.reset();
     _loggedRestarts = 0;
     _silenceStart = null;
-    _hasSpeechInUtterance = false;
-    _level.reset();
+    _startLevels(adaptive: false);
     onSilence = null;
     onLevel = null;
     _sttChannel.onLevel = null;
@@ -527,9 +587,9 @@ class SttService {
     _transcript.reset();
     _loggedRestarts = 0;
     _isListening = true;
-    _hasSpeechInUtterance = false;
     _silenceStart = null;
-    _level.reset();
+    // Android's microphone is not boosted for us; see [VoiceLevelDetector].
+    _startLevels(adaptive: true);
     _sttChannel.onLevel = _handleLevel;
 
     final ok = await startRecording(path);
@@ -581,10 +641,9 @@ class SttService {
       _transcript.reset();
       _loggedRestarts = 0;
       _isListening = false;
-      _hasSpeechInUtterance = false;
       _currentLevelSessionId = null;
       _silenceStart = null;
-      _level.reset();
+      _startLevels(adaptive: false);
       onSilence = null;
       onLevel = null;
       _sttChannel.onLevel = null;
@@ -593,9 +652,11 @@ class SttService {
       LogCategory.rehearsal,
       'STT.stopRecording: calling...',
     );
+    // Cleared before the await: finalizing takes a moment, and the next line's
+    // recording may have set its own id by the time it returns.
     final recordingSessionId = _recordingLevelSessionId;
-    final result = await _sttChannel.stopRecording();
     _recordingLevelSessionId = null;
+    final result = await _sttChannel.stopRecording();
     if (!_isListening && _currentLevelSessionId == recordingSessionId) {
       _currentLevelSessionId = null;
     }
@@ -611,6 +672,20 @@ class SttService {
       );
     }
     return result;
+  }
+
+  /// End an open recording and delete what it captured. The native side has
+  /// one recording at a time and keeps it open across [stop], so every path
+  /// that leaves a line unfinished must call this (or [stopRecording]) first.
+  Future<void> discardRecording() async {
+    final result = await stopRecording();
+    final path = result?['path'] as String?;
+    if (path == null) return;
+    try {
+      await File(path).delete();
+    } on FileSystemException {
+      // Already gone.
+    }
   }
 
   // ── Helpers ───────────────────────────────────────────

@@ -42,6 +42,7 @@ Future<bool> finalizeDeletedAccount(
   final preferences = container.read(sharedPreferencesProvider);
   final authState = container.read(authStateProvider.notifier);
   final authGate = container.read(authGatePassedProvider.notifier);
+  final sessionEnded = container.read(sessionEndedProvider.notifier);
   // Bound to the deleted account by id, not to whatever namespace is active:
   // the sign-out below (and teardown) switch that to the guest namespace,
   // and the purge must not follow it there.
@@ -55,8 +56,14 @@ Future<bool> finalizeDeletedAccount(
   // cloud work with a token for a user that no longer exists. The client
   // drops the stored session before it calls the server, and ignores the
   // server's "no such user".
+  //
+  // Marked as signing out on purpose: otherwise the app root reads the
+  // signed-out event as the server ending the session, and tells the person
+  // that everything on this device is still here.
   final supabase = SupabaseService.instance;
   if (supabase.isInitialized && supabase.currentUser?.id == userId) {
+    final signingOut = container.read(signingOutProvider.notifier);
+    signingOut.state = true;
     try {
       await supabase.signOut().timeout(const Duration(seconds: 10));
     } catch (e) {
@@ -65,6 +72,8 @@ Future<bool> finalizeDeletedAccount(
         'Sign-out after account deletion did not complete '
         'type=${e.runtimeType}',
       );
+    } finally {
+      signingOut.state = false;
     }
   }
 
@@ -114,10 +123,32 @@ Future<bool> finalizeDeletedAccount(
 
   authState.state = false;
   authGate.state = false;
+  // The server may have ended the deleted account's session first. That is
+  // not a sign-out to explain, and nothing "is still here".
+  sessionEnded.state = false;
   return clean;
 }
 
 Future<Directory?> _documentsDirectory() => getApplicationDocumentsDirectory();
+
+/// Before signing out: if a deletion of this account was never seen to finish
+/// ("couldn't confirm"), ask the server now, while there is still a session to
+/// ask with. True when the account turned out to be gone, in which case this
+/// device has been cleared and is signed out already.
+Future<bool> settleAccountDeletionBeforeSignOut(
+  ProviderContainer container, {
+  AccountDeletionService? service,
+}) async {
+  final pending = container
+      .read(sharedPreferencesProvider)
+      .getString(accountDeletionMarkerKey);
+  final deletion = service ?? AccountDeletionService.instance;
+  if (pending == null || pending != deletion.userId) return false;
+  if (await deletion.accountExists() != false) return false;
+  await deletion.removeRemainingRecordings();
+  await finalizeDeletedAccount(container, userId: pending);
+  return true;
+}
 
 /// What [resumeInterruptedAccountDeletion] found.
 enum InterruptedDeletion {

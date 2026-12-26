@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -11,7 +13,11 @@ import '../../data/services/debug_log_service.dart';
 import '../../data/services/supabase_service.dart';
 import '../../data/services/voice_config_service.dart';
 import '../../providers/production_providers.dart';
+import '../../providers/script_saver.dart';
 import '../../core/toast.dart';
+import '../cast_manager/cloud_cast.dart';
+import '../cast_manager/share_production.dart';
+import 'script_edit.dart';
 
 const _localeOptions = {
   null: 'Production Default',
@@ -35,6 +41,13 @@ class _CharacterManagerScreenState
   void initState() {
     super.initState();
     _loadLocales();
+  }
+
+  @override
+  void dispose() {
+    // Undo belongs to this screen; don't leave it behind on the next one.
+    scheduleMicrotask(ScriptUndo.withdraw);
+    super.dispose();
   }
 
   Future<void> _loadLocales() async {
@@ -62,18 +75,21 @@ class _CharacterManagerScreenState
     final singleLineChars = script.characters
         .where((c) => c.lineCount == 1)
         .toList();
-    final hasIssues = singleLineChars.isNotEmpty;
+    final canEdit = ref.watch(canEditScriptProvider);
+    final hasIssues = canEdit && singleLineChars.isNotEmpty;
 
     return Scaffold(
       appBar: AppBar(
         title: Text('Characters (${script.characters.length})'),
         leading: IconButton(
           icon: const Icon(Icons.arrow_back),
+          tooltip: 'Back',
           onPressed: () => context.pop(),
         ),
       ),
       body: Column(
         children: [
+          if (!canEdit) const ScriptReadOnlyNotice(),
           // Warnings
           if (hasIssues)
             Container(
@@ -149,9 +165,10 @@ class _CharacterManagerScreenState
                               size: 22,
                             ),
                             tooltip: 'Change gender',
-                            onPressed: () => _toggleGender(ref, char, script),
+                            onPressed: () => _toggleGender(ref, char),
                           ),
                           PopupMenuButton<String>(
+                            tooltip: 'Character options',
                             onSelected: (action) => _handleAction(
                               context,
                               ref,
@@ -168,23 +185,25 @@ class _CharacterManagerScreenState
                                   dense: true,
                                 ),
                               ),
-                              const PopupMenuItem(
-                                value: 'rename',
-                                child: ListTile(
-                                  leading: Icon(Icons.edit),
-                                  title: Text('Rename'),
-                                  dense: true,
+                              if (canEdit)
+                                const PopupMenuItem(
+                                  value: 'rename',
+                                  child: ListTile(
+                                    leading: Icon(Icons.edit),
+                                    title: Text('Rename'),
+                                    dense: true,
+                                  ),
                                 ),
-                              ),
-                              PopupMenuItem(
-                                value: 'merge',
-                                child: ListTile(
-                                  leading: const Icon(Icons.merge_type),
-                                  title: Text('Merge into another'),
-                                  dense: true,
+                              if (canEdit)
+                                PopupMenuItem(
+                                  value: 'merge',
+                                  child: ListTile(
+                                    leading: const Icon(Icons.merge_type),
+                                    title: Text('Merge into another'),
+                                    dense: true,
+                                  ),
                                 ),
-                              ),
-                              if (char.lineCount <= 1)
+                              if (canEdit && char.lineCount <= 1)
                                 const PopupMenuItem(
                                   value: 'delete',
                                   child: ListTile(
@@ -234,11 +253,7 @@ class _CharacterManagerScreenState
     CharacterGender.nonGendered => Colors.purple,
   };
 
-  Future<void> _toggleGender(
-    WidgetRef ref,
-    ScriptCharacter char,
-    ParsedScript script,
-  ) async {
+  Future<void> _toggleGender(WidgetRef ref, ScriptCharacter char) async {
     final newGender = switch (char.gender) {
       CharacterGender.female => CharacterGender.male,
       CharacterGender.male => CharacterGender.nonGendered,
@@ -270,19 +285,26 @@ class _CharacterManagerScreenState
       if (!mounted) return;
     }
 
-    final updatedCharacters = script.characters.map((c) {
-      if (c.name == char.name) return c.copyWith(gender: newGender);
-      return c;
-    }).toList();
-
-    ref.read(currentScriptProvider.notifier).state = ParsedScript(
+    // Read only now: the script may have been updated during the save.
+    final script = ref.read(currentScriptProvider);
+    if (script == null) return;
+    final updated = ParsedScript(
       title: script.title,
       lines: script.lines,
-      characters: updatedCharacters,
+      characters: [
+        for (final c in script.characters)
+          c.name == char.name ? c.copyWith(gender: newGender) : c,
+      ],
       scenes: script.scenes,
       rawText: script.rawText,
     );
-    scheduleScriptSave(ref);
+    if (ref.read(canEditScriptProvider)) {
+      applyScriptEdit(ref, updated);
+    } else {
+      // A voice choice for this device, saved above. Not a change to the
+      // shared script.
+      ref.read(currentScriptProvider.notifier).state = updated;
+    }
   }
 
   void _handleAction(
@@ -368,6 +390,7 @@ class _CharacterManagerScreenState
     showDialog(
       context: context,
       builder: (context) => AlertDialog(
+        scrollable: true,
         title: const Text('Rename Character'),
         content: TextField(
           controller: controller,
@@ -390,7 +413,7 @@ class _CharacterManagerScreenState
                 Navigator.pop(context);
                 return;
               }
-              _applyRename(ref, script, char.name, newName);
+              _applyRename(ref, char.name, newName);
               Navigator.pop(context);
             },
             child: const Text('Rename'),
@@ -434,7 +457,7 @@ class _CharacterManagerScreenState
                 title: Text(target.name),
                 subtitle: Text('${target.lineCount} lines'),
                 onTap: () {
-                  _applyRename(ref, script, char.name, target.name);
+                  _applyRename(ref, char.name, target.name);
                   Navigator.pop(context);
                 },
               );
@@ -477,6 +500,7 @@ class _CharacterManagerScreenState
     showDialog(
       context: context,
       builder: (context) => AlertDialog(
+        scrollable: true,
         title: Text('Delete "${char.name}"?'),
         content: Text(
           'This will remove $removedCount line(s) attributed only to '
@@ -608,39 +632,118 @@ class _CharacterManagerScreenState
   /// custom voice vanished.
   Future<void> _applyRename(
     WidgetRef ref,
-    ParsedScript script,
     String oldName,
     String newName,
   ) async {
+    // Read only now: the script may have been updated while the dialog was
+    // open.
+    final script = ref.read(currentScriptProvider);
+    if (script == null) return;
+    if (!script.characters.any((c) => c.name == oldName)) {
+      sayScriptChanged(context);
+      return;
+    }
     final updatedLines = script.lines.map((l) {
-      if (l.character == oldName) {
-        return l.copyWith(character: newName);
-      }
       // Also rename within multiCharacters
       if (l.multiCharacters.contains(oldName)) {
-        final updated = l.multiCharacters
-            .map((c) => c == oldName ? newName : c)
-            .toList();
+        // A set: merging two people who share a line leaves one of them.
+        final updated = {
+          for (final c in l.multiCharacters) c == oldName ? newName : c,
+        }.toList();
         // Update the combined display name too
-        final newDisplayName = updated.join(', ');
-        return l.copyWith(character: newDisplayName, multiCharacters: updated);
+        return l.copyWith(
+          character: updated.join(', '),
+          multiCharacters: updated.length == 1 ? const [] : updated,
+        );
       }
+      if (l.character == oldName) return l.copyWith(character: newName);
       return l;
     }).toList();
 
-    _rebuildScript(
+    final merging = script.characters.any((c) => c.name == newName);
+    final production = ref.read(currentProductionProvider);
+    // Read before anything moves, so that Undo can put it all back.
+    final settings = production == null
+        ? null
+        : _CharacterSettings.read(production.id, [oldName, newName]);
+    final migrated = Completer<List<CastMemberModel>>();
+    applyScriptEdit(
       ref,
-      script,
-      updatedLines,
-      renamedFrom: oldName,
-      renamedTo: newName,
+      rebuildScript(
+        script,
+        updatedLines,
+        renamedFrom: oldName,
+        renamedTo: newName,
+      ),
+      undoMessage: merging
+          ? '$oldName merged into $newName'
+          : '$oldName renamed to $newName',
+      onUndo: () async {
+        if (production == null) return;
+        await _undoMigration(
+          production.id,
+          await settings!,
+          await migrated.future,
+          oldName,
+        );
+      },
     );
 
-    final production = ref.read(currentProductionProvider);
     if (production == null) return;
 
-    await _migrateVoiceConfig(production.id, oldName, newName);
-    await _migrateCastMembers(production.id, oldName, newName);
+    var moved = const <CastMemberModel>[];
+    try {
+      await settings;
+      await _migrateVoiceConfig(production.id, oldName, newName);
+      moved = await _migrateCastMembers(production.id, oldName, newName);
+    } finally {
+      migrated.complete(moved);
+    }
+  }
+
+  /// Undo of a rename or merge: give both names their own voice settings back
+  /// and return the actors to [oldName].
+  Future<void> _undoMigration(
+    String productionId,
+    _CharacterSettings settings,
+    List<CastMemberModel> moved,
+    String oldName,
+  ) async {
+    try {
+      await settings.restore(productionId);
+      final locales = await VoiceConfigService.instance.getLocales(
+        productionId,
+      );
+      if (mounted) setState(() => _charLocales = locales);
+      if (!mounted) return;
+      final notifier = ref.read(castMembersProvider.notifier);
+      final supa = SupabaseService.instance;
+      for (final member in moved) {
+        if (supa.isSignedIn) {
+          await supa.renameCastCharacter(
+            castMemberId: member.id,
+            characterName: oldName,
+          );
+        }
+        await notifier.save(member);
+      }
+    } catch (e) {
+      DebugLogService.instance.logError(
+        LogCategory.general,
+        'Undoing a rename could not restore everything for "$oldName"',
+        e,
+      );
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showAutoToast(
+        SnackBar(
+          content: Text(
+            'The lines are $oldName\'s again, but the voice settings or the '
+            'assigned actor may not be. Check them in Cast & Roles.',
+          ),
+          duration: const Duration(seconds: 6),
+        ),
+      );
+    }
   }
 
   /// Move the persisted voice override, dialect and gender onto [newName].
@@ -679,26 +782,55 @@ class _CharacterManagerScreenState
     }
   }
 
-  /// Re-point the cast rows (local Drift + cloud) at [newName].
-  Future<void> _migrateCastMembers(
+  /// Re-point the cast rows (local Drift + cloud) at [newName]. Returns those
+  /// that moved, as they were before.
+  Future<List<CastMemberModel>> _migrateCastMembers(
     String productionId,
     String oldName,
     String newName,
   ) async {
     final notifier = ref.read(castMembersProvider.notifier);
+    final repository = ref.read(productionRepositoryProvider);
+    final productionState = ref.read(currentProductionProvider.notifier);
+    final messenger = ScaffoldMessenger.of(context);
     final supa = SupabaseService.instance;
     final failures = <String>[];
+    final moved = <CastMemberModel>[];
+    final production = ref.read(currentProductionProvider);
+    final shared = production != null && !isOnThisDeviceOnly(production);
+    var rosterRead = true;
+
+    // Reading the cast takes as long as the network does. The director may have
+    // left this screen by then, or opened another production.
+    bool isOpen() => productionState.state?.id == productionId;
+    Future<void> save(CastMemberModel member) =>
+        isOpen() ? notifier.save(member) : repository.saveCastMember(member);
 
     try {
+      // Whoever joined since this device last showed Cast & Roles has the part
+      // online only.
+      if (shared && supa.isSignedIn) {
+        try {
+          for (final row in await supa.fetchCastMembers(productionId)) {
+            final member = castMemberFromCloud(productionId, row);
+            if (member.characterName == oldName) await save(member);
+          }
+        } catch (e) {
+          rosterRead = false;
+          DebugLogService.instance.logError(
+            LogCategory.network,
+            'Reading the cast before the rename "$oldName" failed',
+            e,
+          );
+        }
+      }
       // This screen never loads the cast itself — without this a rename made
       // before ever opening Cast & Roles would see an empty list and skip the
       // migration entirely.
-      await notifier.loadForProduction(productionId);
-      if (!mounted) return;
-      final affected = ref
-          .read(castMembersProvider)
-          .where((m) => m.characterName == oldName)
-          .toList();
+      if (isOpen()) await notifier.loadForProduction(productionId);
+      final affected = (await repository.getCastMembers(
+        productionId,
+      )).where((m) => m.characterName == oldName).toList();
 
       for (final member in affected) {
         if (supa.isSignedIn) {
@@ -721,7 +853,8 @@ class _CharacterManagerScreenState
             );
           }
         }
-        await notifier.save(member.copyWith(characterName: newName));
+        moved.add(member);
+        await save(member.copyWith(characterName: newName));
       }
     } catch (e) {
       DebugLogService.instance.logError(
@@ -729,8 +862,7 @@ class _CharacterManagerScreenState
         'Cast rename "$oldName" → "$newName" failed',
         e,
       );
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showAutoToast(
+      messenger.showAutoToast(
         SnackBar(
           content: Text(
             'Renamed the script lines, but the actor assigned to $oldName '
@@ -739,12 +871,22 @@ class _CharacterManagerScreenState
           duration: const Duration(seconds: 6),
         ),
       );
-      return;
+      return moved;
     }
 
-    if (failures.isEmpty) return;
-    if (!mounted) return;
-    ScaffoldMessenger.of(context).showAutoToast(
+    if (failures.isEmpty && !rosterRead) {
+      messenger.showAutoToast(
+        SnackBar(
+          content: Text(
+            'Renamed the script lines, but the cast could not be checked. If '
+            'someone plays $oldName, give them $newName in Cast & Roles.',
+          ),
+          duration: const Duration(seconds: 6),
+        ),
+      );
+    }
+    if (failures.isEmpty) return moved;
+    messenger.showAutoToast(
       SnackBar(
         content: Text(
           'Couldn\'t update the cloud cast for ${failures.join(', ')} — the '
@@ -754,15 +896,15 @@ class _CharacterManagerScreenState
         duration: const Duration(seconds: 6),
       ),
     );
+    return moved;
   }
 
   Future<void> _applyDeleteWithCleanup(WidgetRef ref, String charName) async {
     final production = ref.read(currentProductionProvider);
-    final initialScript = ref.read(currentScriptProvider);
-    if (production == null || initialScript == null) return;
+    if (production == null || ref.read(currentScriptProvider) == null) return;
 
     final productionState = ref.read(currentProductionProvider.notifier);
-    final scriptState = ref.read(currentScriptProvider.notifier);
+    final scriptSaver = ref.read(scriptSaverProvider);
     final castNotifier = ref.read(castMembersProvider.notifier);
     final repository = ref.read(productionRepositoryProvider);
     final supa = SupabaseService.instance;
@@ -786,16 +928,12 @@ class _CharacterManagerScreenState
 
     late final List<CastMemberModel> assigned;
     late final List<CastMemberModel> remoteAssigned;
-    late final Map<String, CharacterVoiceConfig> voiceOverrides;
-    late final Map<String, CharacterGender> genders;
-    late final Map<String, String> locales;
+    late final _CharacterSettings settings;
     try {
       assigned = (await repository.getCastMembers(
         production.id,
       )).where((member) => member.characterName == charName).toList();
-      voiceOverrides = await voiceConfig.getOverrides(production.id);
-      genders = await voiceConfig.getGenders(production.id);
-      locales = await voiceConfig.getLocales(production.id);
+      settings = await _CharacterSettings.read(production.id, [charName]);
       if (requiresCloud) {
         final rows = await supa.fetchCastMembers(production.id);
         remoteAssigned = [
@@ -840,19 +978,7 @@ class _CharacterManagerScreenState
 
     Future<void> restoreDependencies() async {
       try {
-        await voiceConfig.removeCharacterSettings(production.id, charName);
-        final override = voiceOverrides[charName];
-        if (override != null) {
-          await voiceConfig.setOverride(production.id, override);
-        }
-        final gender = genders[charName];
-        if (gender != null) {
-          await voiceConfig.setGender(production.id, charName, gender);
-        }
-        final locale = locales[charName];
-        if (locale != null) {
-          await voiceConfig.setLocale(production.id, charName, locale);
-        }
+        await settings.restore(production.id);
       } catch (e) {
         DebugLogService.instance.logError(
           LogCategory.general,
@@ -919,26 +1045,15 @@ class _CharacterManagerScreenState
       return;
     }
 
-    final isStillCurrent = productionState.state?.id == production.id;
-    final baseScript = isStillCurrent
-        ? (scriptState.state ?? initialScript)
-        : initialScript;
-    final updated = _scriptWithoutCharacter(baseScript, charName);
     try {
-      await repository.saveScriptLines(production.id, updated.lines);
-      await repository.saveScenes(production.id, updated.scenes);
+      // Through the saver: an earlier edit that is still waiting to be stored
+      // must not come after this one and bring the character back.
+      await scriptSaver.change(
+        production,
+        (script) => _scriptWithoutCharacter(script, charName),
+      );
     } catch (e) {
       await restoreDependencies();
-      try {
-        await repository.saveScriptLines(production.id, baseScript.lines);
-        await repository.saveScenes(production.id, baseScript.scenes);
-      } catch (rollbackError) {
-        DebugLogService.instance.logError(
-          LogCategory.general,
-          'Script rollback failed after deleting a character',
-          rollbackError,
-        );
-      }
       DebugLogService.instance.logError(
         LogCategory.general,
         'Script persistence failed while deleting a character',
@@ -970,9 +1085,6 @@ class _CharacterManagerScreenState
           e,
         );
       }
-      if (productionState.state?.id != production.id) return;
-      scriptState.state = updated;
-      if (mounted) scheduleScriptSave(ref);
     }
   }
 
@@ -1002,108 +1114,43 @@ class _CharacterManagerScreenState
       if (line.character != charName) updatedLines.add(line);
     }
 
-    return _buildRebuiltScript(script, updatedLines);
+    return rebuildScript(script, updatedLines);
+  }
+}
+
+/// The voice, gender and dialect chosen for some characters, to put back when
+/// a change to those characters fails or is undone.
+class _CharacterSettings {
+  _CharacterSettings._(this.names, this.voices, this.genders, this.locales);
+
+  final List<String> names;
+  final Map<String, CharacterVoiceConfig> voices;
+  final Map<String, CharacterGender> genders;
+  final Map<String, String> locales;
+
+  static Future<_CharacterSettings> read(
+    String productionId,
+    List<String> names,
+  ) async {
+    final service = VoiceConfigService.instance;
+    return _CharacterSettings._(
+      names,
+      await service.getOverrides(productionId),
+      await service.getGenders(productionId),
+      await service.getLocales(productionId),
+    );
   }
 
-  void _rebuildScript(
-    WidgetRef ref,
-    ParsedScript script,
-    List<ScriptLine> updatedLines, {
-    String? renamedFrom,
-    String? renamedTo,
-  }) {
-    ref.read(currentScriptProvider.notifier).state = _buildRebuiltScript(
-      script,
-      updatedLines,
-      renamedFrom: renamedFrom,
-      renamedTo: renamedTo,
-    );
-    scheduleScriptSave(ref);
-  }
-
-  ParsedScript _buildRebuiltScript(
-    ParsedScript script,
-    List<ScriptLine> updatedLines, {
-    String? renamedFrom,
-    String? renamedTo,
-  }) {
-    // Recalculate characters, preserving genders from existing script
-    final existingGenders = {
-      for (final c in script.characters) c.name: c.gender,
-    };
-    // A rename rebuilds the list under the NEW name, which has no entry in the
-    // map above — without carrying it over the gender resets to the default.
-    // putIfAbsent so a merge target keeps its own gender.
-    if (renamedFrom != null && renamedTo != null) {
-      final carried = existingGenders[renamedFrom];
-      if (carried != null)
-        existingGenders.putIfAbsent(renamedTo, () => carried);
+  Future<void> restore(String productionId) async {
+    final service = VoiceConfigService.instance;
+    for (final name in names) {
+      await service.removeCharacterSettings(productionId, name);
+      final voice = voices[name];
+      if (voice != null) await service.setOverride(productionId, voice);
+      final gender = genders[name];
+      if (gender != null) await service.setGender(productionId, name, gender);
+      final locale = locales[name];
+      if (locale != null) await service.setLocale(productionId, name, locale);
     }
-    final charCounts = <String, int>{};
-    for (final line in updatedLines) {
-      if (line.lineType != LineType.dialogue &&
-          line.lineType != LineType.song) {
-        continue;
-      }
-      final speakers = line.multiCharacters.isNotEmpty
-          ? line.multiCharacters
-          : [line.character];
-      for (final speaker in speakers) {
-        if (speaker.isNotEmpty) {
-          charCounts[speaker] = (charCounts[speaker] ?? 0) + 1;
-        }
-      }
-    }
-    var colorIdx = 0;
-    final characters = charCounts.entries.toList()
-      ..sort((a, b) => b.value.compareTo(a.value));
-    final charList = characters
-        .map(
-          (e) => ScriptCharacter(
-            name: e.key,
-            colorIndex: colorIdx++,
-            lineCount: e.value,
-            gender: existingGenders[e.key] ?? CharacterGender.female,
-          ),
-        )
-        .toList();
-
-    // Scene ranges are POSITIONAL indices into `lines`, so deleting or
-    // merging a character (which drops that character's lines) shifts every
-    // later scene — rehearsal would then play the wrong slice while the
-    // script itself still read correctly. Remap by line id first.
-    final remappedScenes = ParsedScript.remapScenes(
-      script.scenes,
-      script.lines,
-      updatedLines,
-    );
-
-    // Then recompute each scene's character list from its (new) range.
-    // NB: index into updatedLines positionally — the previous code compared
-    // `line.orderIndex` against the scene's start/end, which are different
-    // domains (the parser numbers orderIndex from 1, a drag-reorder renumbers
-    // it from 0), so the membership test was wrong even before any edit.
-    final updatedScenes = remappedScenes.map((scene) {
-      final sceneChars = <String>{};
-      final end = scene.endLineIndex.clamp(0, updatedLines.length - 1);
-      for (var i = scene.startLineIndex; i <= end; i++) {
-        final line = updatedLines[i];
-        if (line.lineType != LineType.dialogue) continue;
-        if (line.multiCharacters.isNotEmpty) {
-          sceneChars.addAll(line.multiCharacters);
-        } else if (line.character.isNotEmpty) {
-          sceneChars.add(line.character);
-        }
-      }
-      return scene.copyWith(characters: sceneChars.toList()..sort());
-    }).toList();
-
-    return ParsedScript(
-      title: script.title,
-      lines: updatedLines,
-      characters: charList,
-      scenes: updatedScenes,
-      rawText: script.rawText,
-    );
   }
 }

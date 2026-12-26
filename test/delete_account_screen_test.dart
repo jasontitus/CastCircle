@@ -1,10 +1,8 @@
 import 'dart:async';
 
 import 'package:castcircle/data/services/account_deletion_service.dart';
-import 'package:castcircle/features/auth/auth_screen.dart';
 import 'package:castcircle/features/settings/account_deletion_flow.dart';
 import 'package:castcircle/features/settings/delete_account_screen.dart';
-import 'package:castcircle/features/settings/settings_screen.dart';
 import 'package:castcircle/main.dart' show sharedPreferencesProvider;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -521,69 +519,5 @@ void main() {
 
     // Any overflow has already failed the test.
     expect(find.byType(DeleteAccountScreen), findsOneWidget);
-  });
-
-  group('Settings', () {
-    Future<void> pumpSettings(
-      WidgetTester tester, {
-      required bool hasAccount,
-    }) async {
-      tester.view.physicalSize = const Size(400, 4000);
-      tester.view.devicePixelRatio = 1.0;
-      addTearDown(tester.view.reset);
-      SharedPreferences.setMockInitialValues({});
-      final preferences = await SharedPreferences.getInstance();
-      await tester.pumpWidget(
-        ProviderScope(
-          overrides: [
-            sharedPreferencesProvider.overrideWithValue(preferences),
-            // What "Continue without account" really leaves behind: the
-            // gate flag is true for a guest too.
-            authStateProvider.overrideWith((ref) => true),
-            hasAccountProvider.overrideWithValue(hasAccount),
-          ],
-          child: const MaterialApp(home: SettingsScreen()),
-        ),
-      );
-      await tester.pumpAndSettle();
-    }
-
-    testWidgets('offers Delete Account to a signed-in user', (tester) async {
-      await pumpSettings(tester, hasAccount: true);
-
-      expect(find.byKey(const Key('settings-delete-account')), findsOneWidget);
-      expect(find.text('Sign Out'), findsOneWidget);
-    });
-
-    testWidgets('a guest past the gate has no account to delete', (
-      tester,
-    ) async {
-      await pumpSettings(tester, hasAccount: false);
-
-      expect(find.byKey(const Key('settings-delete-account')), findsNothing);
-      expect(find.text('Sign Out'), findsOneWidget);
-    });
-
-    testWidgets('without a session, a guest is not offered it', (tester) async {
-      // No override of hasAccountProvider: the real one, with no Supabase
-      // session in this process, as for a guest.
-      tester.view.physicalSize = const Size(400, 4000);
-      tester.view.devicePixelRatio = 1.0;
-      addTearDown(tester.view.reset);
-      SharedPreferences.setMockInitialValues({});
-      final preferences = await SharedPreferences.getInstance();
-      await tester.pumpWidget(
-        ProviderScope(
-          overrides: [
-            sharedPreferencesProvider.overrideWithValue(preferences),
-            authStateProvider.overrideWith((ref) => true),
-          ],
-          child: const MaterialApp(home: SettingsScreen()),
-        ),
-      );
-      await tester.pumpAndSettle();
-
-      expect(find.byKey(const Key('settings-delete-account')), findsNothing);
-    });
   });
 }

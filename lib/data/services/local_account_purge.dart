@@ -56,6 +56,7 @@ Future<bool> removeProductionLocalExtras(
   }
   final leftovers = <FileSystemEntity>[
     File(p.join(documents.path, 'scripts', '$productionId.pdf')),
+    File(p.join(documents.path, 'script_backups', '$productionId.json')),
     Directory(p.join(documents.path, 'voice_cache', productionId)),
   ];
   for (final entity in leftovers) {
@@ -102,28 +103,36 @@ Future<bool> purgeLocalAccountData({
   }
 
   try {
-    final productions = await repository.getAllProductions();
-    final ids = {for (final production in productions) production.id};
+    for (final production in await repository.getAllProductions()) {
+      final id = production.id;
+      // A production this account ran is gone for everyone. One it only joined
+      // lives on, perhaps for another account on this very device.
+      final forEveryone =
+          production.organizerId == namespace ||
+          production.organizerId == 'local';
 
-    // Before the rows go: a queued upload must not be picked up again.
-    try {
-      await syncQueue?.discardProductions(ids);
-    } catch (error, stack) {
-      failed(
-        'Could not discard queued uploads after account deletion',
-        error,
-        stack,
-      );
-    }
+      // Before the rows go: a queued upload must not be picked up again.
+      try {
+        await syncQueue?.forgetProduction(
+          id,
+          onlyUser: forEveryone ? null : namespace,
+        );
+      } catch (error, stack) {
+        failed(
+          'Could not discard queued uploads after account deletion',
+          error,
+          stack,
+        );
+      }
 
-    for (final id in ids) {
+      var gone = true;
       var recordingPaths = const <String>[];
       try {
         recordingPaths = [
           for (final recording in (await repository.getRecordings(id)).values)
             recording.localPath,
         ];
-        await repository.deleteProduction(id);
+        gone = await repository.deleteProduction(id, forEveryone: forEveryone);
       } catch (error, stack) {
         failed(
           'Could not remove a local production after account deletion',
@@ -140,13 +149,21 @@ Future<bool> purgeLocalAccountData({
           failed('Could not check a deleted recording file', error, stack);
         }
       }
-      if (!await removeProductionLocalExtras(
-        id,
-        preferences: preferences,
-        documents: documents,
-      )) {
+      if (gone &&
+          !await removeProductionLocalExtras(
+            id,
+            preferences: preferences,
+            documents: documents,
+          )) {
         complete = false;
       }
+    }
+    if ((await repository.forgetAccount()).isNotEmpty) complete = false;
+
+    // Copies of scripts made for the share sheet, named after their titles.
+    if (documents != null) {
+      final exports = Directory(p.join(documents.path, 'exports'));
+      if (await exports.exists()) await exports.delete(recursive: true);
     }
     await preferences.remove('rehearsal_history:$namespace');
   } catch (error, stack) {
