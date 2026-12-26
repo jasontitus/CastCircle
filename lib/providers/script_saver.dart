@@ -128,6 +128,11 @@ final scriptIssuePresenterProvider = Provider<ScriptIssuePresenter>(
   (ref) => showScriptSyncIssueDialog,
 );
 
+/// Whether a scene or a take is going on, so that line ids have to stay.
+final isRehearsingOrRecordingProvider = Provider<bool Function()>(
+  (ref) => isRehearsingOrRecording,
+);
+
 final syncQueueProvider = Provider<SyncQueue>((ref) => SyncQueue.instance);
 
 /// Lives as long as the app: script edits must outlast the screen, the
@@ -751,6 +756,7 @@ class ScriptSaver with WidgetsBindingObserver {
   Future<void> _push(
     String productionId, {
     List<String> removeRecorded = const [],
+    bool idsTakenBack = false,
   }) async {
     final issue = _issues[productionId];
     if (issue is ScriptConflictIssue) {
@@ -873,6 +879,13 @@ class ScriptSaver with WidgetsBindingObserver {
             ScriptSyncState(revision: state?.revision, content: state?.content),
           ),
         );
+        if (!idsTakenBack && await _takeBackCloudIds(productionId)) {
+          return _push(
+            productionId,
+            removeRecorded: removeRecorded,
+            idsTakenBack: true,
+          );
+        }
         _raise(
           RecordedLinesIssue(
             productionId: productionId,
@@ -887,6 +900,67 @@ class ScriptSaver with WidgetsBindingObserver {
         rethrow;
       }
     }
+  }
+
+  /// A line can be in the script and still count as removed. When another file
+  /// was imported in between, the import after it found nothing to match and
+  /// gave every line a new id. Give the lines the cloud has as well their id
+  /// from there. Returns whether there were any.
+  Future<bool> _takeBackCloudIds(String productionId) async {
+    final cloud = await _cloud.fetchScript(productionId);
+    await _savePending();
+    return _serial(() async {
+      final repository = _ref.read(productionRepositoryProvider);
+      final row = await repository.getScriptPush(productionId);
+      if (row == null || row.account != _cloud.userId) return false;
+      final lines = await repository.getScriptLines(productionId);
+      final here = {for (final line in lines) line.id};
+      final there = {for (final line in cloud.lines) line.id};
+      // A take that was already made for a new line would lose its line.
+      final takes = await repository.getRecordings(productionId);
+      final idFor = matchLineIds(
+        [
+          for (final line in cloud.lines)
+            if (!here.contains(line.id)) line,
+        ],
+        [
+          for (final line in lines)
+            if (!there.contains(line.id) && !takes.containsKey(line.id)) line,
+        ],
+      );
+      if (idFor.isEmpty) return false;
+      if (_ref.read(isRehearsingOrRecordingProvider)()) {
+        throw const ScriptCloudException(
+          'The script is sent once the rehearsal or recording is over.',
+        );
+      }
+      List<ScriptLine> withIds(List<ScriptLine> lines) => [
+        for (final line in lines)
+          idFor[line.id] == null ? line : line.copyWith(id: idFor[line.id]),
+      ];
+
+      if (!await repository.saveEditedScript(
+        productionId,
+        withIds(lines),
+        await repository.getScenes(productionId),
+        account: row.account,
+      )) {
+        return false;
+      }
+      final shown = _ref.read(currentScriptProvider);
+      final taken = idFor.values.toSet();
+      if (shown != null &&
+          _ref.read(currentProductionProvider)?.id == productionId &&
+          // Undone in the meantime; the next push looks again.
+          !shown.lines.any((line) => taken.contains(line.id))) {
+        _ref.read(currentScriptProvider.notifier).state = _copyScript(
+          shown,
+          lines: withIds(shown.lines),
+        );
+      }
+      _backUp(productionId, withIds(lines));
+      return true;
+    });
   }
 
   Future<String> _send(

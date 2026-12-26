@@ -12,18 +12,27 @@ const _doNotInterrupt = {'/rehearsal', '/recording-studio'};
 /// Returns null, and shows nothing, when now is not the time to ask.
 Future<ScriptSyncDecision>? showScriptSyncIssueDialog(ScriptSyncIssue issue) {
   final navigator = _rootNavigator();
-  if (navigator == null) return null;
-  Route<dynamic>? top;
-  navigator.popUntil((route) {
-    top ??= route;
-    return true;
-  });
-  if (_doNotInterrupt.contains(top?.settings.name)) return null;
+  if (navigator == null || _isBusy(navigator)) return null;
   return showDialog<ScriptSyncDecision>(
     context: navigator.context,
     barrierDismissible: false,
     builder: (_) => ScriptSyncIssueDialog(issue: issue),
   ).then((decision) => decision ?? ScriptSyncDecision.later);
+}
+
+/// Whether a scene or a take is going on.
+bool isRehearsingOrRecording() {
+  final navigator = _rootNavigator();
+  return navigator != null && _isBusy(navigator);
+}
+
+bool _isBusy(NavigatorState navigator) {
+  Route<dynamic>? top;
+  navigator.popUntil((route) {
+    top ??= route;
+    return true;
+  });
+  return _doNotInterrupt.contains(top?.settings.name);
 }
 
 NavigatorState? _rootNavigator() {

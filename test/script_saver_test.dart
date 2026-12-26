@@ -42,6 +42,7 @@ void main() {
   late List<ScriptSyncIssue> asked;
   late StreamController<List<ConnectivityResult>> connectivity;
   ScriptSyncDecision Function(ScriptSyncIssue issue)? answer;
+  late bool rehearsing;
 
   /// One run of the app; a second one is a restart.
   ProviderContainer launch({String account = 'me'}) {
@@ -52,6 +53,7 @@ void main() {
         connectivityChangesProvider.overrideWithValue(connectivity.stream),
         syncQueueProvider.overrideWithValue(SyncQueue.forTesting(_NoUploads())),
         activeAccountNamespaceProvider.overrideWith((ref) => account),
+        isRehearsingOrRecordingProvider.overrideWithValue(() => rehearsing),
         scriptIssuePresenterProvider.overrideWithValue((issue) {
           asked.add(issue);
           final decide = answer;
@@ -71,6 +73,7 @@ void main() {
     connectivity = StreamController.broadcast();
     addTearDown(connectivity.close);
     answer = null;
+    rehearsing = false;
   });
   tearDown(() => db.close());
 
@@ -973,6 +976,124 @@ void main() {
         ['a', 'n2', 'b', 'c'],
       );
       expect(server.texts('p').first, 'To be,');
+    });
+
+    group('importing the wrong file first', () {
+      List<ScriptLine> file(String prefix, List<String> texts) => [
+        for (final (i, text) in texts.indexed) testLine('$prefix$i', text),
+      ];
+      final wrong = testScript(
+        file('w', ['Now is the winter', 'made glorious']),
+      );
+      final right = testScript(
+        file('n', [
+          'To be',
+          'or NOT to be',
+          'that is the question',
+          'A new end',
+        ]),
+        [testScene('s2', 0, 3)],
+      );
+      List<Object?> cloudIds() => [
+        for (final row in server.lines['p']!) row['id'],
+      ];
+      List<String> shownIds(ProviderContainer app) => [
+        for (final line in app.read(currentScriptProvider)!.lines) line.id,
+      ];
+
+      Future<ProviderContainer> importedWrong() async {
+        final app = await synced();
+        server.recorded['p'] = {'a', 'b', 'c'};
+        answer = (_) => ScriptSyncDecision.later;
+        expect(await save(app, p, wrong), ScriptPersistStatus.cloudFailed);
+        await settle();
+        expect(asked, hasLength(1));
+        asked.clear();
+        return app;
+      }
+
+      test('then the right one keeps all recordings', () async {
+        final app = await importedWrong();
+        app.read(currentScriptProvider.notifier).state = right;
+        final result = await app.read(scriptSaverProvider).replace(p, right);
+        expect(result.status, ScriptPersistStatus.cloudSynced);
+        await settle();
+
+        expect(asked, isEmpty);
+        expect(cloudIds(), ['a', 'b', 'c', 'n3']);
+        expect(shownIds(app), ['a', 'b', 'c', 'n3']);
+        expect(
+          [for (final line in await repository().getScriptLines('p')) line.id],
+          ['a', 'b', 'c', 'n3'],
+        );
+        expect(server.texts('p')[1], 'or NOT to be');
+        expect(server.scenes['p']!.single['end_line_index'], 3);
+        expect(server.recorded['p'], {'a', 'b', 'c'});
+        expect(await repository().getScriptPushes('me'), isEmpty);
+      });
+
+      test('both offline, sent after a restart', () async {
+        var app = await synced();
+        server
+          ..recorded['p'] = {'a', 'b', 'c'}
+          ..offline = StateError('no network');
+        await save(app, p, wrong);
+        await save(app, p, right);
+        app = launch();
+        server.offline = null;
+        open(app, p, testScript(await repository().getScriptLines('p')));
+        await settle();
+
+        expect(asked, isEmpty);
+        expect(cloudIds(), ['a', 'b', 'c', 'n3']);
+        expect(shownIds(app), ['a', 'b', 'c', 'n3']);
+      });
+
+      test('asks only about the line that is really gone', () async {
+        final app = await importedWrong();
+        final shorter = testScript(right.lines.take(2).toList());
+        await app.read(scriptSaverProvider).replace(p, shorter);
+        await settle();
+        final issue = asked.single as RecordedLinesIssue;
+        expect(issue.lines.single.lineId, 'c');
+        expect(shownIds(app), ['a', 'b']);
+        expect(server.recorded['p'], {'a', 'b', 'c'});
+      });
+
+      test('a take made for a new line in between keeps its line', () async {
+        final app = await importedWrong();
+        server.offline = StateError('no network');
+        await save(app, p, right);
+        await repository().saveRecording(
+          'p',
+          Recording(
+            id: 'take',
+            scriptLineId: 'n1',
+            character: 'HAMLET',
+            localPath: '/take.m4a',
+            durationMs: 1,
+            recordedAt: DateTime(2026),
+          ),
+        );
+        server.offline = null;
+        open(app, _production('q'), null);
+        open(app, p, testScript(await repository().getScriptLines('p')));
+        await settle();
+        expect(shownIds(app), ['a', 'n1', 'c', 'n3']);
+        expect((asked.single as RecordedLinesIssue).lines.single.lineId, 'b');
+      });
+
+      test('waits while a scene or a take is going on', () async {
+        final app = await importedWrong();
+        rehearsing = true;
+        expect(await save(app, p, right), ScriptPersistStatus.cloudFailed);
+        await settle();
+        expect(shownIds(app), ['n0', 'n1', 'n2', 'n3']);
+        expect(asked, isEmpty);
+        rehearsing = false;
+        await app.read(scriptSaverProvider).drain();
+        expect(cloudIds(), ['a', 'b', 'c', 'n3']);
+      });
     });
   });
 }
