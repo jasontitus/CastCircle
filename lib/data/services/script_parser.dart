@@ -847,27 +847,28 @@ class ScriptParser {
   static Set<String> _pageHeaders(List<String> sourceLines) {
     final numbered = _nameRe(r'^(\p{Lu}.*?) (\d{1,4})$');
     final part = RegExp(
-      r'^(?:PART|CHAPTER|PAGE|BOOK|VOLUME|SECTION|EPISODE|SONG|NUMBER|CUE)\b',
+      r'^(?:PART|CHAPTER|PAGE|BOOK|VOLUME|SECTION|EPISODE|SONG|NUMBER|CUE|FTLN)'
+      r'\b',
     );
     final count = <String, int>{};
-    final numbersOf = <String, Set<int>>{};
+    // The number of every line as it is written: "FTLN 0001" has zeros.
+    final numbersOf = <String, Map<String, int>>{};
     for (final line in sourceLines) {
       final text = line.trim();
       count[text] = (count[text] ?? 0) + 1;
       final match = numbered.firstMatch(text);
       if (match == null) continue;
-      (numbersOf[match.group(1)!] ??= {}).add(int.parse(match.group(2)!));
+      (numbersOf[match.group(1)!] ??= {})[text] = int.parse(match.group(2)!);
     }
     final headers = <String>{};
     numbersOf.forEach((name, numbers) {
-      final lines = [for (final number in numbers) '$name $number'];
       final isRole =
           !part.hasMatch(name) &&
-          (lines.any((line) => count[line]! > 1) ||
+          (numbers.keys.any((line) => count[line]! > 1) ||
               (!count.containsKey(name) &&
                   numbers.length < 10 &&
-                  numbers.any((number) => number <= 2)));
-      if (!isRole) headers.addAll(lines);
+                  numbers.values.any((number) => number <= 2)));
+      if (!isRole) headers.addAll(numbers.keys);
     });
 
     final lines = [
