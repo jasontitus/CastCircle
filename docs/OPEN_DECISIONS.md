@@ -205,8 +205,8 @@ left alone because fixing them blind was riskier than the beta shipping
 with them.
 
 - **Deleted productions may have left audio behind.** *(Cause fixed
-  2026-12-27 by migration `20261222120000`, kept by `20261227120000`; both
-  still have to be applied. Audio left behind before then is still there, so
+  2026-12-27 by migration `20261222120000`, kept by `20261227120000`,
+  both applied on 2026-12-26. Audio left behind before then is still there, so
   the one-off look below is still wanted.)* The Storage API only
   removes objects the caller may also *read*; once `delete_production` has
   removed the production row, the organizer can no longer read its objects,

@@ -67,6 +67,9 @@ The CLI (3.x) works on a local database unless told `--remote`.
 
 ### Order for the release after build 168
 
+Done on 2026-12-26 for build 172: steps 1, 2, 5 and 7 (iOS), from the beta
+branch. Not confirmed: steps 3, 4 and 6.
+
 Do all of it from one commit: the newest one on `main`, once its CI run is green.
 
 ```bash
@@ -510,7 +513,7 @@ delete request.
 - [x] Guest-feedback migration applied (2026-10-10).
 - [ ] Send one report as a guest and one signed in, and find both with the
       query above.
-- [ ] Account-deletion migrations applied; with a throwaway account that has
+- [ ] Account-deletion migrations applied (2026-12-26). Still to do: with a throwaway account that has
       at least one recording, delete the account from the app, then confirm
       the user is gone, `deleted_account_objects` is empty, and the
       recording is no longer in the `recordings` bucket. **This has only

@@ -9,7 +9,12 @@ are described in detail; older history is condensed from commit notes.
 
 ---
 
-## Unreleased
+## 0.1.1+172 — 2026-12-26 (TestFlight)
+
+**Server side:** `20261010130000`, `20261222120000`, `20261226090000` and
+`20261227120000` were applied to production on 2026-12-26, and the web editor was
+deployed. Account deletion has not yet been tried against the real storage
+service.
 
 `main` (the review of build 168) and the beta branch (builds 169 to 171) are
 one again. Where both had built the same thing:
@@ -29,7 +34,6 @@ one again. Where both had built the same thing:
 
 Fixes from the full review of build 168. What was done for each finding is in
 [docs/reviews/2026-12-22-build-168/STATUS.md](docs/reviews/2026-12-22-build-168/STATUS.md).
-Apply the migrations before shipping; see `docs/RELEASING.md`.
 
 ### Scripts and recordings are kept
 - Load scripts and recordings completely, whatever the server's row limit, and
@@ -242,7 +246,8 @@ Committed after build 170 was cut (not in it):
 
 **Server side:** `20261010120000_guest_feedback.sql` was applied to
 production on 2026-10-10, after this build shipped.
-`20261010130000_account_deletion.sql` is NOT applied; until it is, Delete
+`20261010130000_account_deletion.sql` was NOT applied until 2026-12-26; before
+that, Delete
 Account answers "The server couldn't delete your account. Nothing was
 deleted."
 
