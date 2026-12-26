@@ -627,6 +627,8 @@ class PaddleOcrPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                                     "confidence" to (line["confidence"] as Number).toDouble(),
                                     "left" to (line["left"] as Number).toDouble(),
                                     "width" to (line["width"] as Number).toDouble(),
+                                    "top" to (line["top"] as Number).toDouble(),
+                                    "height" to (line["height"] as Number).toDouble(),
                                 )
                             }
                             mainHandler.post {

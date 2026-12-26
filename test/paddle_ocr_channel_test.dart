@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:castcircle/data/services/paddle_ocr_channel.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -87,5 +89,26 @@ void main() {
       ]),
       ['one', 'two', 'three'],
     );
+  });
+
+  // Without the full position the pieces of a printed row stay unsorted.
+  test('the plugins send where each piece of an imported page is', () {
+    for (final (path, block) in [
+      (
+        'android/app/src/main/kotlin/com/tiltastech/lineguide/'
+            'PaddleOcrPlugin.kt',
+        RegExp(r'val pageLines = lines\.map[\s\S]*?\n\s*\}'),
+      ),
+      (
+        'ios/Runner/PaddleOcrPlugin.swift',
+        RegExp(r'return recognized\.compactMap[\s\S]*?\n\s*\]'),
+      ),
+    ]) {
+      final sent = block.firstMatch(File(path).readAsStringSync())?.group(0);
+      expect(sent, isNotNull, reason: path);
+      for (final key in const ['left', 'top', 'width', 'height']) {
+        expect(sent, contains('"$key"'), reason: path);
+      }
+    }
   });
 }
