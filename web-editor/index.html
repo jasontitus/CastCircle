@@ -5173,20 +5173,52 @@ function mergeSelected() {
   toast('Merged');
 }
 
+/// Where in `text` the typed words begin, except at its start. Spacing, case
+/// and the kind of quotation marks and dashes do not matter.
+function splitPlaces(text, typed) {
+  // One character for one, so that a place found here is the same in `text`.
+  const plain = s => [...s].map(c => {
+    if (/[\u2018\u2019\u201b\u2032\u0060\u00b4]/.test(c)) return "'";
+    if (/[\u201c\u201d\u201e\u2033]/.test(c)) return '"';
+    if (/[\u2010-\u2015\u2212]/.test(c)) return '-';
+    const low = c.toLowerCase();
+    return low.length === c.length ? low : c;
+  }).join('');
+  const words = plain(typed).trim().split(/\s+/).map(w => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  const all = [...plain(text).matchAll(new RegExp(`(?=(${words.join('\\s+')}))`, 'g'))]
+    .map(m => ({ at: m.index, end: m.index + m[1].length }))
+    .filter(({ at }) => text.slice(0, at).trim());
+  // Whoever typed the new line to its end means that place, and the start of
+  // a word is more likely than its middle.
+  const toEnd = all.filter(({ end }) => !text.slice(end).trim());
+  const atWord = all.filter(({ at }) => !/[\p{L}\p{N}]$/u.test(text.slice(0, at)));
+  const best = toEnd.length ? toEnd : atWord.length ? atWord : all;
+  return best.map(({ at }) => at);
+}
+
 function splitLine() {
   if (selectedIndices.size !== 1 || !mayEdit()) return;
   const idx = [...selectedIndices][0];
   const line = scriptLines[idx];
-  const text = prompt('Enter text for the NEW line (split from current):', '');
-  if (!text) return;
+  let ask = 'Where should the new line start? Type its first words:';
+  let typed = '';
+  let places;
+  do {
+    typed = prompt(ask, typed);
+    if (!typed?.trim()) return;
+    places = splitPlaces(line.text, typed);
+    ask = (places.length > 1
+      ? `These words are in the line ${places.length} times. Type a few more, so it's clear where the new line starts:`
+      : "The new line can't start there. Type words from the line, but not its first ones:");
+  } while (places.length !== 1);
+  const [at] = places;
   pushUndo();
   const origText = line.text;
-  const splitIdx = origText.indexOf(text);
-  if (splitIdx > 0) line.text = origText.substring(0, splitIdx).trim();
+  line.text = origText.slice(0, at).trim();
   scriptLines.splice(idx + 1, 0, {
     ...JSON.parse(JSON.stringify(line)),
     id: crypto.randomUUID(),
-    text: text.trim(),
+    text: origText.slice(at).trim(),
     stageDirection: '',
   });
   markDirty();

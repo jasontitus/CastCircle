@@ -967,6 +967,45 @@ test('a line moved over a boundary changes scene, and undo restores it', async (
   assert.deepEqual(sceneSummary(server), before);
 });
 
+test('splitting a line keeps every word', async () => {
+  const server = new Server();
+  const text = 'Go home, I say. Don\u2019t wait for me \u2014 I say it twice';
+  server.line(PLAY, 3).line_text = text;
+  const answers = [];
+  const page = await visit(server, { answer: () => answers.shift() ?? false });
+  await openPlay(page);
+  const split = async (...typed) => {
+    answers.push(...typed);
+    // Still selected after a split that was called off; a click would end that.
+    if (!await page.$('.script-line.selected[data-index="3"]')) await select(page, 3);
+    await page.click('#btn-split-line');
+    assert.deepEqual(answers, []);
+    const lines = [await lineText(page, 3), await lineText(page, 4)];
+    assert.equal(page.dialogs.length, typed.length);
+    page.dialogs.length = 0;
+    return lines;
+  };
+  const undo = () => page.click('#btn-undo');
+  const whole = [text, 'Line 4 spoken in full'];
+  // The first words are enough; the rest of the line comes along.
+  assert.deepEqual(await split('Don\u2019t wait'), ['Go home, I say.', 'Don\u2019t wait for me \u2014 I say it twice']);
+  await undo();
+  // Typed with other quotation marks, spacing and case.
+  assert.deepEqual(await split("don't  wait for me -"), ['Go home, I say.', 'Don\u2019t wait for me \u2014 I say it twice']);
+  await undo();
+  // Words that are there twice, or not at all, are asked for again.
+  assert.deepEqual(await split('I say', 'I say it'), ['Go home, I say. Don\u2019t wait for me \u2014', 'I say it twice']);
+  await undo();
+  assert.deepEqual(await split('not in it', false), whole);
+  assert.deepEqual(await split('Go home', false), whole);
+  assert.deepEqual(await split(false), whole);
+  // Typed to the end, it is clear which one is meant.
+  assert.deepEqual(await split('twice'), ['Go home, I say. Don\u2019t wait for me \u2014 I say it', 'twice']);
+  await save(page);
+  assert.equal(server.line(PLAY, 4).character, server.line(PLAY, 3).character);
+  assert.equal(server.line(PLAY, 4).line_text, 'twice');
+});
+
 test('renaming, splitting and merging scenes', async () => {
   const server = new Server();
   const page = await visit(server, { answer: message => message.startsWith('New scene name') ? 'SCENE 2B' : true });
