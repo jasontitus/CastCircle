@@ -149,6 +149,7 @@ class ScriptParser {
     _cuePatternsFormat = null;
     // Strip Project Gutenberg preamble/postamble if present
     rawText = _stripGutenbergWrapper(rawText);
+    rawText = _simplifyWhitespace(rawText);
     // PDF text layers commonly indent every content line. Indentation is not
     // semantic to this parser, but it prevents every ^-anchored cue detector
     // from seeing otherwise valid "NAME: dialogue" lines.
@@ -1350,6 +1351,15 @@ class ScriptParser {
         .replaceAll(_stagePartnersCopyrightRe, '')
         .replaceAll(_stagePartnersLicenseRe, '');
   }
+
+  /// A tab after the name ("ANNA.\tHello"), as word processors write it, or a
+  /// space that does not break is a space like any other. Runs of spaces and
+  /// blank lines say nothing, and some patterns take very long on them.
+  static String _simplifyWhitespace(String text) => text
+      .replaceAll('\r\n', '\n')
+      .replaceAll(RegExp(r'[\r\f\v\u0085\u2028\u2029]'), '\n')
+      .replaceAll(RegExp(r'[^\S\n]+'), ' ')
+      .replaceAll(RegExp(r'(?:\n ?){12,}'), '\n' * 12);
 
   /// Put a title back in front of its name: "I met Mrs." / "Alving. She left"
   /// would read as a cue of somebody called ALVING.

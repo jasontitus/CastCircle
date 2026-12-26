@@ -740,6 +740,35 @@ Oswald. Regina (my sister) said so.
     );
   });
 
+  test('tabs and spaces that do not break are spaces', () {
+    expect(
+      spoken(
+        'ANNA.\tHello there.\nBEN.\u00a0Hello.\nMRS.\u00a0PEEL.\u2003Good day.\n'
+        'ANNA.\t\tCome in.\nBEN. No.\nMRS. PEEL. Yes.\r\n\fANNA. So.',
+      ),
+      [
+        'ANNA: Hello there.',
+        'BEN: Hello.',
+        'MRS. PEEL: Good day.',
+        'ANNA: Come in.',
+        'BEN: No.',
+        'MRS. PEEL: Yes.',
+        'ANNA: So.',
+      ],
+    );
+  });
+
+  test('a long run of spaces or blank lines takes no time', () {
+    final watch = Stopwatch()..start();
+    for (final run in [' ' * 20000, '\n' * 20000, '\n ' * 20000]) {
+      expect(
+        spoken('Anna. Yes.\n\nBen. No.\n\nAnna.$run(low) So.\nBen. Oh.').last,
+        'BEN: Oh.',
+      );
+    }
+    expect(watch.elapsed, lessThan(const Duration(seconds: 5)));
+  });
+
   test('a telegram and a headline are no characters', () {
     expect(
       spoken('''
