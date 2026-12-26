@@ -114,6 +114,17 @@ void main() {
     expect(twice, isEmpty);
   });
 
+  test('ELIZABETH keeps telling her story after a scene shift', () {
+    for (final (probe, scene) in [
+      ("Every object in my next day's journey", "Collins' Parsonage"),
+      ('Colonel Fitzwilliam came because he took', "Lady Catherine's"),
+    ]) {
+      final l = lineContaining(probe);
+      expect(l?.character, 'ELIZABETH', reason: probe);
+      expect(l?.scene, isNot(isEmpty), reason: '$probe in $scene');
+    }
+  });
+
   test('running page header is never glued onto a line (print p11, p13, ...)', () {
     // The title sits at the top of every page; OCR emits it as its own line and
     // the parser used to append it to the PRECEDING speech, producing lines like

@@ -54,6 +54,26 @@ void main() {
     await app.close(tester);
   });
 
+  testWidgets('another page over the rehearsal pauses it', (tester) async {
+    await app.open(tester, script, character: 'ANN');
+    expect(app.state, RehearsalState.listeningForMe);
+    await app.tap(tester, 'Download');
+    await app.settle(tester);
+    expect(find.text('MODELS'), findsOneWidget);
+    expect(app.state, RehearsalState.paused);
+    expect(app.speech.openPath, isNull, reason: 'the microphone is closed');
+    await app.settle(tester, const Duration(seconds: 20));
+    expect(app.lineIndex, 0);
+
+    await tester.pageBack();
+    await app.settle(tester);
+    await app.tap(tester, 'Resume');
+    await app.settle(tester);
+    expect(app.state, RehearsalState.listeningForMe);
+    expect(app.speech.openPath, isNotNull);
+    await app.close(tester);
+  });
+
   testWidgets('a silent attempt does not replace one with a voice', (
     tester,
   ) async {

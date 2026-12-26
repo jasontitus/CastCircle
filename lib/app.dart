@@ -87,7 +87,7 @@ const _screenNames = {
 
 GoRouter _buildRouter(Ref ref) => GoRouter(
   initialLocation: '/',
-  observers: [AnalyticsRouteObserver()],
+  observers: [AnalyticsRouteObserver(), rehearsalCoveredObserver],
   redirect: (context, state) {
     final authed = ref.read(authGatePassedProvider);
     final onAuth = state.uri.toString() == '/auth';

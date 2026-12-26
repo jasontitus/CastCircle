@@ -946,4 +946,131 @@ METHUEN & CO. LTD.
       expect(cast({'SECOND WOMAN': 5, 'SECOND WOMAM': 1}), ['SECOND WOMAN 6']);
     });
   });
+
+  group('roles that begin like a heading', () {
+    for (final (format, cue) in [
+      ('NAME. dialogue', (String n) => '$n. '),
+      ('NAME: dialogue', (String n) => '$n: '),
+      ('NAME. on its own line', (String n) => '$n.\n'),
+      ('NAME on its own line', (String n) => '$n\n'),
+    ]) {
+      for (final name in ['STAGE MANAGER', 'AUTHOR']) {
+        test('$format: $name', () {
+          expect(
+            spoken(
+              [
+                'ACT I',
+                for (var i = 0; i < 3; i++) ...[
+                  '${cue('EMILY')}Goodbye, world.',
+                  '${cue(name)}The morning star gets bright.',
+                ],
+              ].join('\n\n'),
+            ),
+            [
+              for (var i = 0; i < 3; i++) ...[
+                'EMILY: Goodbye, world.',
+                '$name: The morning star gets bright.',
+              ],
+            ],
+          );
+        });
+      }
+    }
+
+    test('PROLOGUE and EPILOGUE, who speak once', () {
+      for (final gap in [' ', '\n']) {
+        expect(
+          spoken('''
+OPHELIA.${gap}I’ll mark the play.
+
+PROLOGUE.${gap}For us, and for our tragedy.
+
+HAMLET.${gap}Is this a prologue?
+
+OPHELIA.${gap}’Tis brief, my lord.
+
+EPILOGUE.${gap}The play is done.
+'''),
+          [
+            'OPHELIA: I’ll mark the play.',
+            'PROLOGUE: For us, and for our tragedy.',
+            'HAMLET: Is this a prologue?',
+            'OPHELIA: ’Tis brief, my lord.',
+            'EPILOGUE: The play is done.',
+          ],
+        );
+      }
+    });
+
+    test('PROLOGUE alone on its line, who speaks twice', () {
+      expect(
+        spoken('''
+CONTENTS
+EPILOGUE
+Act One
+
+ACT V
+
+THESEUS
+Let him approach.
+
+PROLOGUE
+If we offend, it is with our good will.
+
+LYSANDER
+He knows not the stop.
+
+PROLOGUE
+Gentles, perchance you wonder at this show.
+
+THESEUS
+I wonder if the lion be to speak.
+
+EPILOGUE
+The same wood, at night.
+
+LYSANDER
+No wonder, my lord.
+'''),
+        [
+          'THESEUS: Let him approach.',
+          'PROLOGUE: If we offend, it is with our good will.',
+          'LYSANDER: He knows not the stop.',
+          'PROLOGUE: Gentles, perchance you wonder at this show.',
+          // One heading is no role.
+          'THESEUS: I wonder if the lion be to speak. '
+              'EPILOGUE The same wood, at night.',
+          'LYSANDER: No wonder, my lord.',
+        ],
+      );
+    });
+
+    test('headings, credits and notices are still no roles', () {
+      final script = ScriptParser().parse('''
+OUR PLAY
+AUTHOR: Jane Doe
+STAGE MANAGER: Joe Cole
+STAGE DIRECTIONS: Keep them short.
+STAGE DIRECTIONS: Do not read them.
+
+PROLOGUE.
+
+Spoken by MR. BETTERTON.
+
+Of those few fools who with ill stars are cursed.
+
+PROLOGUE
+A street at night.
+ANNA. Who is there?
+BEN. Me.
+ANNA. Come in.
+
+EPILOGUE.
+Spoken by ANNA.
+ANNA. The play is done.
+BEN. Good night.
+''');
+      expect({for (final c in script.characters) c.name}, {'ANNA', 'BEN'});
+    });
+  });
 }

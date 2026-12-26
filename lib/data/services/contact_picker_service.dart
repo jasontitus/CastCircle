@@ -7,6 +7,14 @@ class PickedContact {
   final String? email;
 
   const PickedContact({required this.displayName, this.phone, this.email});
+
+  /// Phone or email for a form that has [name] and [contact] in it. A contact
+  /// without either, or an app that may not read them, leaves what was typed,
+  /// unless it was typed for somebody else.
+  String phoneOrEmail({required String name, required String contact}) {
+    final samePerson = name.trim().isEmpty || name.trim() == displayName;
+    return phone ?? email ?? (samePerson ? contact : '');
+  }
 }
 
 /// Lightweight contact picker using a native platform channel.

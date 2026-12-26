@@ -15,6 +15,8 @@ import '../../data/services/voice_config_service.dart';
 import '../../providers/production_providers.dart';
 import '../../providers/script_saver.dart';
 import '../../core/toast.dart';
+import '../cast_manager/cloud_cast.dart';
+import '../cast_manager/share_production.dart';
 import 'script_edit.dart';
 
 const _localeOptions = {
@@ -788,20 +790,47 @@ class _CharacterManagerScreenState
     String newName,
   ) async {
     final notifier = ref.read(castMembersProvider.notifier);
+    final repository = ref.read(productionRepositoryProvider);
+    final productionState = ref.read(currentProductionProvider.notifier);
+    final messenger = ScaffoldMessenger.of(context);
     final supa = SupabaseService.instance;
     final failures = <String>[];
     final moved = <CastMemberModel>[];
+    final production = ref.read(currentProductionProvider);
+    final shared = production != null && !isOnThisDeviceOnly(production);
+    var rosterRead = true;
+
+    // Reading the cast takes as long as the network does. The director may have
+    // left this screen by then, or opened another production.
+    bool isOpen() => productionState.state?.id == productionId;
+    Future<void> save(CastMemberModel member) =>
+        isOpen() ? notifier.save(member) : repository.saveCastMember(member);
 
     try {
+      // Whoever joined since this device last showed Cast & Roles has the part
+      // online only.
+      if (shared && supa.isSignedIn) {
+        try {
+          for (final row in await supa.fetchCastMembers(productionId)) {
+            final member = castMemberFromCloud(productionId, row);
+            if (member.characterName == oldName) await save(member);
+          }
+        } catch (e) {
+          rosterRead = false;
+          DebugLogService.instance.logError(
+            LogCategory.network,
+            'Reading the cast before the rename "$oldName" failed',
+            e,
+          );
+        }
+      }
       // This screen never loads the cast itself — without this a rename made
       // before ever opening Cast & Roles would see an empty list and skip the
       // migration entirely.
-      await notifier.loadForProduction(productionId);
-      if (!mounted) return moved;
-      final affected = ref
-          .read(castMembersProvider)
-          .where((m) => m.characterName == oldName)
-          .toList();
+      if (isOpen()) await notifier.loadForProduction(productionId);
+      final affected = (await repository.getCastMembers(
+        productionId,
+      )).where((m) => m.characterName == oldName).toList();
 
       for (final member in affected) {
         if (supa.isSignedIn) {
@@ -825,7 +854,7 @@ class _CharacterManagerScreenState
           }
         }
         moved.add(member);
-        await notifier.save(member.copyWith(characterName: newName));
+        await save(member.copyWith(characterName: newName));
       }
     } catch (e) {
       DebugLogService.instance.logError(
@@ -833,8 +862,7 @@ class _CharacterManagerScreenState
         'Cast rename "$oldName" → "$newName" failed',
         e,
       );
-      if (!mounted) return moved;
-      ScaffoldMessenger.of(context).showAutoToast(
+      messenger.showAutoToast(
         SnackBar(
           content: Text(
             'Renamed the script lines, but the actor assigned to $oldName '
@@ -846,8 +874,19 @@ class _CharacterManagerScreenState
       return moved;
     }
 
-    if (failures.isEmpty || !mounted) return moved;
-    ScaffoldMessenger.of(context).showAutoToast(
+    if (failures.isEmpty && !rosterRead) {
+      messenger.showAutoToast(
+        SnackBar(
+          content: Text(
+            'Renamed the script lines, but the cast could not be checked. If '
+            'someone plays $oldName, give them $newName in Cast & Roles.',
+          ),
+          duration: const Duration(seconds: 6),
+        ),
+      );
+    }
+    if (failures.isEmpty) return moved;
+    messenger.showAutoToast(
       SnackBar(
         content: Text(
           'Couldn\'t update the cloud cast for ${failures.join(', ')} — the '

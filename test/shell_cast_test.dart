@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:castcircle/data/models/cast_member_model.dart';
 import 'package:castcircle/data/models/production_models.dart';
 import 'package:castcircle/data/services/demo_production_service.dart';
@@ -573,6 +575,119 @@ void main() {
       await app.close();
       await backend.signOut(tester);
     });
+  });
+
+  group('renaming a character', () {
+    Future<ShellApp> rename(WidgetTester tester, String id) async {
+      await backend.signIn(tester);
+      final app = await pumpShell(
+        tester,
+        production: testProduction(id: id, organizerId: FakeBackend.userId),
+        script: demoScript(),
+      );
+      app.router.push('/characters');
+      await app.settle();
+      await app.tap(
+        find.descendant(
+          of: find.widgetWithText(ListTile, 'BARNARDO'),
+          matching: find.byTooltip('Character options'),
+        ),
+      );
+      await app.tap(find.text('Rename'));
+      await tester.enterText(find.byType(TextField), 'GUARD');
+      await app.tap(find.widgetWithText(FilledButton, 'Rename'));
+      await app.settle();
+      return app;
+    }
+
+    testWidgets('moves an actor this device has not seen yet', (tester) async {
+      roster = [
+        cloudRow(_member('m8', 'BARNARDO', joined: true)),
+        cloudRow(_member('m9', 'FRANCISCO', joined: true)),
+      ];
+      final renamed = <String>[];
+      backend.tables['cast_members'] = (request) {
+        if (request.method == 'PATCH') renamed.add(request.url.query);
+        return [
+          {'id': 'm8'},
+        ];
+      };
+      final app = await rename(tester, 'p-rename');
+      expect(renamed.single, contains('id=eq.m8'));
+      expect(members(app).single.characterName, 'GUARD');
+      await app.close();
+      await backend.signOut(tester);
+    });
+
+    testWidgets('also when the screen is closed at once', (tester) async {
+      final read = Completer<void>();
+      backend.rpc['fetch_cast_for_join'] = (_) async {
+        await read.future;
+        return FakeBackend.jsonResponse([
+          cloudRow(_member('m8', 'BARNARDO', joined: true)),
+        ]);
+      };
+      final renamed = <String>[];
+      backend.tables['cast_members'] = (request) {
+        if (request.method == 'PATCH') renamed.add(request.url.query);
+        return [
+          {'id': 'm8'},
+        ];
+      };
+      final app = await rename(tester, 'p-rename-left');
+      expect(renamed, isEmpty);
+      app.router.go('/');
+      await app.settle();
+      read.complete();
+      await app.settle();
+      expect(renamed.single, contains('id=eq.m8'));
+      expect(members(app).single.characterName, 'GUARD');
+      await app.close();
+      await backend.signOut(tester);
+    });
+
+    testWidgets('says when the cast could not be read', (tester) async {
+      backend.rpc['fetch_cast_for_join'] = (_) =>
+          FakeBackend.jsonResponse({'message': 'offline'}, 503);
+      final app = await rename(tester, 'p-rename-offline');
+      // After the offer to undo.
+      await tester.pump(const Duration(seconds: 7));
+      await app.settle();
+      expect(find.textContaining('cast could not be checked'), findsOneWidget);
+      await app.close();
+      await backend.signOut(tester);
+    });
+  });
+
+  testWidgets('a contact without phone and email keeps what was typed', (
+    tester,
+  ) async {
+    await backend.signIn(tester);
+    final app = await open(tester);
+    app.router.push('/cast-setup');
+    await app.settle();
+    final contact = find
+        .byWidgetPredicate(
+          (w) =>
+              w is TextField &&
+              w.decoration?.labelText == 'Phone or email (for invite)',
+        )
+        .first;
+    String typed() => tester.widget<TextField>(contact).controller!.text;
+    Future<void> pick(Map<String, String?> person) async {
+      pickedContact = person;
+      await app.tap(find.byTooltip('Pick from contacts').first);
+    }
+
+    await tester.enterText(contact, 'anna@example.org');
+    await pick({'name': 'Anna'});
+    expect(typed(), 'anna@example.org');
+    await pick({'name': 'Anna', 'phone': '555 0100', 'email': 'a@example.org'});
+    expect(typed(), '555 0100');
+    await pick({'name': 'Ben'});
+    expect(typed(), isEmpty, reason: 'the number is not of Ben');
+    await app.close();
+    await backend.signOut(tester);
   });
 
   group('a production on this device only', () {

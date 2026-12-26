@@ -185,6 +185,33 @@ Oswald. No.
     );
   });
 
+  test('a speech goes on after a scene shift, in the new scene', () {
+    final script = ScriptParser().parse('''
+ACT I
+ELIZABETH. Adieu to spleen.
+(Shift out of the house to a bare stage. ELIZABETH
+speaks to the audience.)
+Every object was new and interesting.
+(COLLINS appears.)
+COLLINS. Welcome.
+(Shift back to the house.)
+ELIZABETH. Thank you.
+''');
+    expect(
+      [
+        for (final l in script.lines)
+          if (l.lineType == LineType.dialogue)
+            '${l.scene}/${l.character}: ${l.text}',
+      ],
+      [
+        '/ELIZABETH: Adieu to spleen.',
+        'Open Stage/ELIZABETH: Every object was new and interesting.',
+        'Open Stage/COLLINS: Welcome.',
+        'Scene 2/ELIZABETH: Thank you.',
+      ],
+    );
+  });
+
   test('a speech goes on after a direction in brackets', () {
     expect(
       linesOf('''

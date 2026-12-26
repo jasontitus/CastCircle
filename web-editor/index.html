@@ -188,7 +188,6 @@
       flex-direction: column;
       align-items: center;
       justify-content: center;
-      min-height: 100vh;
       padding: 40px;
     }
 
@@ -375,7 +374,6 @@
       flex-direction: column;
       align-items: center;
       justify-content: center;
-      min-height: 100vh;
       padding: 40px;
     }
 
@@ -428,7 +426,6 @@
       display: none;
       flex-direction: column;
       align-items: center;
-      min-height: 100vh;
     }
 
     .import-content {
@@ -5254,8 +5251,15 @@ function mergeSelected() {
   if (selectedIndices.size !== 1) return;
   const idx = [...selectedIndices][0];
   if (idx >= scriptLines.length - 1 || !mayEdit()) return;
+  const line = scriptLines[idx], next = scriptLines[idx + 1];
+  if (!isShown(next)) return toast('The next line is hidden. Show all lines, then merge.');
+  if (next.lineType !== line.lineType) return toast('The next line is of another type, so they stay separate.');
+  if (next.character && next.character !== line.character) {
+    return toast('The next line has another character. To merge them, give both the same one.');
+  }
   pushUndo();
-  scriptLines[idx].text += ' ' + scriptLines[idx + 1].text;
+  // Brackets in a speech are not spoken either.
+  line.text += next.stageDirection ? ` (${next.stageDirection}) ${next.text}` : ` ${next.text}`;
   scriptLines.splice(idx + 1, 1);
   markDirty();
   render();

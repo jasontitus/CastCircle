@@ -424,11 +424,13 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         return; // already current
       }
 
-      // The cloud push is a non-atomic delete+insert; a push that died halfway
-      // leaves a truncated cloud script. Adopting it here would propagate that
+      // A script without a revision was written by an old version of the app,
+      // as a non-atomic delete+insert; a push that died halfway leaves a
+      // truncated cloud script. Adopting it here would propagate that
       // truncation to this castmate (and everyone else). Refuse suspiciously
       // large shrinkage — the organizer's next successful push heals the cloud.
       if (local != null &&
+          ScriptSaver.cloudVersionOf(cloudLines)?.revision == null &&
           local.lines.length >= 20 &&
           cloudLines.length < local.lines.length ~/ 2) {
         DebugLogService.instance.logError(
@@ -505,9 +507,10 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     // Set as current production first
     final reopened = _makeCurrent(ref, production);
 
+    final messenger = ScaffoldMessenger.of(context);
     // Load script in background for routes that need it
     unawaited(() async {
-      await _ensureScriptLoaded(ref, production);
+      await _ensureScriptLoaded(ref, production, messenger);
       if (!reopened || !mounted) return;
       await ref.read(scriptSaverProvider).reopened(production.id);
     }());
@@ -565,7 +568,11 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     }
   }
 
-  Future<void> _ensureScriptLoaded(WidgetRef ref, Production production) async {
+  Future<void> _ensureScriptLoaded(
+    WidgetRef ref,
+    Production production,
+    ScaffoldMessengerState messenger,
+  ) async {
     final currentProduction = ref.read(currentProductionProvider);
     final current = ref.read(currentScriptProvider);
     if (shouldReuseLoadedScript(
@@ -577,9 +584,18 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     }
 
     final saved = await loadSavedScript(ref, production);
-    if (saved != null &&
-        ref.read(currentProductionProvider)?.id == production.id) {
+    if (!mounted) return;
+    if (ref.read(currentProductionProvider)?.id != production.id) return;
+    if (saved != null) {
       ref.read(currentScriptProvider.notifier).state = saved;
+    }
+    if (isOnThisDeviceOnly(production)) return;
+    // As for a tap on the card: one that is only online is fetched, and the
+    // cast gets what the director changed.
+    if (saved == null) {
+      await pullCloudScript(ref, production);
+    } else {
+      await _refreshScriptFromCloud(ref, production, messenger);
     }
   }
 

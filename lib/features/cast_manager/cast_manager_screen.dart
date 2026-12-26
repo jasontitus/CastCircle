@@ -1176,9 +1176,11 @@ class _CastManagerScreenState extends ConsumerState<CastManagerScreen> {
                         final contact = await ContactPickerService.instance
                             .pickContact();
                         if (contact == null) return;
+                        contactController.text = contact.phoneOrEmail(
+                          name: nameController.text,
+                          contact: contactController.text,
+                        );
                         nameController.text = contact.displayName;
-                        contactController.text =
-                            contact.phone ?? contact.email ?? '';
                         setDialogState(() {});
                       } catch (e) {
                         // A denied Contacts permission threw here silently —

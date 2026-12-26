@@ -293,6 +293,94 @@ void main() {
     await backend.signOut(tester);
   });
 
+  group('a production from the cloud', () {
+    late List<ScriptLine> lines;
+    String? revision;
+
+    Future<ShellApp> start(WidgetTester tester, String id) async {
+      backend.tables['productions'] = (request) =>
+          '${request.url}'.contains('script_revision')
+          ? [
+              {
+                'script_revision': revision,
+                'script_line_count': lines.length,
+                'script_scene_count': 0,
+              },
+            ]
+          : const <Object?>[];
+      backend.tables['script_lines'] = (_) => [
+        for (final (i, line) in lines.indexed)
+          scriptLineToCloudRow(id, line, i),
+      ];
+      backend.tables['script_scenes'] = (_) => const <Object?>[];
+      await backend.signIn(tester);
+      final app = await pumpShell(tester);
+      await app.container
+          .read(productionsProvider.notifier)
+          .add(
+            testProduction(id: id, title: 'My Play', organizerId: 'director'),
+          );
+      await app.settle();
+      return app;
+    }
+
+    int shown(ShellApp app) =>
+        app.container.read(currentScriptProvider)?.lines.length ?? 0;
+
+    testWidgets('a script cut to a few lines reaches the cast', (tester) async {
+      final all = [for (var i = 0; i < 30; i++) testLine('l$i', 'Line $i')];
+      lines = all;
+      revision = '55555555-1111-4111-8111-111111111111';
+      final app = await start(tester, '44444444-1111-4111-8111-111111111111');
+      Future<void> openAgain() async {
+        app.router.go('/');
+        await app.settle();
+        await app.tap(find.text('My Play'));
+        await app.expectStack('/ > /production');
+        await app.settle();
+      }
+
+      await openAgain();
+      expect(shown(app), 30);
+      // Written by an old version, which could stop halfway.
+      lines = all.sublist(0, 10);
+      revision = null;
+      await openAgain();
+      expect(shown(app), 30);
+      revision = '66666666-1111-4111-8111-111111111111';
+      await openAgain();
+      expect(shown(app), 10);
+      await app.close();
+      await backend.signOut(tester);
+    });
+
+    testWidgets('the menu brings the script, and its changes', (tester) async {
+      lines = [for (var i = 0; i < 4; i++) testLine('l$i', 'Line $i')];
+      revision = '55555555-1111-4111-8111-111111111111';
+      final app = await start(tester, '44444444-2222-4111-8111-111111111111');
+      Future<void> openFromMenu() async {
+        await app.tap(find.byTooltip('More for My Play'));
+        await app.tap(find.text('Characters'));
+        await app.settle();
+      }
+
+      await openFromMenu();
+      expect(shown(app), 4);
+
+      // The next start of the app, with a longer script online.
+      app.router.go('/');
+      await app.settle();
+      app.container.read(currentScriptProvider.notifier).state = null;
+      app.container.read(currentProductionProvider.notifier).state = null;
+      lines = [...lines, testLine('l4', 'Line 4')];
+      revision = '66666666-1111-4111-8111-111111111111';
+      await openFromMenu();
+      expect(shown(app), 5);
+      await app.close();
+      await backend.signOut(tester);
+    });
+  });
+
   testWidgets('the web editor link can be shared on an iPad', (tester) async {
     await FakeBackend.instance.signIn(tester);
     for (final size in [phone, tablet]) {

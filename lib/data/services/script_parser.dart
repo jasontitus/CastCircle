@@ -701,6 +701,7 @@ class ScriptParser {
   /// Detect character names from the raw text.
   /// Pattern varies by detected [_format].
   void _detectCharacters(String rawText) {
+    _rolesLikeHeadings = _findRolesLikeHeadings(rawText);
     switch (_format) {
       case ScriptFormat.standard:
         _detectCharactersStandard(rawText);
@@ -955,6 +956,56 @@ class ScriptParser {
     'RECITATIVE', 'BALLAD', 'TABLE', 'AUTHOR', 'PUBLISHER', 'FTLN',
   };
 
+  /// The names in this script that begin with one of
+  /// [_nonCharacterHeaderWords] and are roles all the same.
+  Set<String> _rolesLikeHeadings = const {};
+
+  /// STAGE MANAGER in "Our Town" is a role when there are two cues: a credit,
+  /// "STAGE MANAGER: Joe Cole", stands there once. PROLOGUE can be a role with
+  /// a single speech, so there the speech has to follow, on the same line or
+  /// right below. What follows the heading is a blank line, "Spoken by MR.
+  /// BETTERTON" or somebody else's cue. Where all names stand alone and without
+  /// a period, "PROLOGUE" above "A street at night." is a heading too, but the
+  /// Prologue of "A Midsummer Night's Dream" does that twice.
+  Set<String> _findRolesLikeHeadings(String rawText) {
+    final count = <String, int>{};
+    for (final m in _nameRe(
+      r'^(STAGE MANAGER|STAGE HAND|AUTHOR|PUBLISHER)(?: \d+)?'
+      '(?:\\s*$_cueDirection)?(?:[.:]\\s|[ \t]*\$)',
+    ).allMatches(rawText)) {
+      count[m.group(1)!] = (count[m.group(1)!] ?? 0) + 1;
+    }
+    const speech =
+        r'(?!(?:Spoken|Written|SPOKEN|WRITTEN|By|by|Enter|Act|Scene)\b'
+        r'|[(\[].*[)\]]$)'
+        '(?!$_nameStart[$_nameChars,&]+$_cueDirection?(?:[.:]\\s|\$))'
+        r'(?=.*\p{Ll})';
+    final spoken = _nameRe(
+      '^(PROLOGUE|EPILOGUE)(?:[.:]|\\s*$_cueDirection[.:]?)(?: |[ \t]*\\n)'
+      '$speech',
+    );
+    if (_format == ScriptFormat.nameOnOwnLine) {
+      final alone = _nameRe('^(PROLOGUE|EPILOGUE)[ \t]*\\n$speech');
+      for (final m in alone.allMatches(rawText)) {
+        count[m.group(1)!] = (count[m.group(1)!] ?? 0) + 1;
+      }
+    }
+    return {
+      for (final MapEntry(:key, :value) in count.entries)
+        if (value > 1) key,
+      for (final m in spoken.allMatches(rawText)) m.group(1)!,
+    };
+  }
+
+  bool _isRoleLikeHeading(String name) => _rolesLikeHeadings.any(
+    (role) =>
+        name == role ||
+        (name.startsWith(role) &&
+            RegExp(
+              r'^(?: \d+$| AND | & |, |/)',
+            ).hasMatch(name.substring(role.length))),
+  );
+
   /// True when [line] (ignoring punctuation/whitespace/numbers) is all
   /// uppercase — a shouted dialogue line ("NO!", "IT IS TIME.").
   static bool _isAllCapsLine(String line) {
@@ -1043,10 +1094,13 @@ class ScriptParser {
     }
     // Reject front-matter / running headers that the colon-cue and name-cue
     // detectors would otherwise mistake for characters ("COPYRIGHT NOTICE:",
-    // "STAGE DIRECTIONS:", "CAST:", "SCENES", ...). The first word is enough:
-    // every such header starts with a clearly-non-character word.
+    // "STAGE DIRECTIONS:", "CAST:", "SCENES", ...). The first word is enough,
+    // but for a few names that are roles in some plays.
     final firstWord = name.split(RegExp(r'\s+')).first;
-    if (_nonCharacterHeaderWords.contains(firstWord)) return;
+    if (_nonCharacterHeaderWords.contains(firstWord) &&
+        !_isRoleLikeHeading(name)) {
+      return;
+    }
     // "TRANSCRIBER’S NOTE:", "DIRECTOR'S NOTES:"
     if (RegExp(r"['’]S? NOTES?$").hasMatch(name)) return;
 
@@ -1422,7 +1476,7 @@ class ScriptParser {
   ///
   /// Handles:
   /// 1. Trailing punctuation: "LYDIA. .." → LYDIA
-  /// 2. OCR garbage detection: names with no vowels
+  /// 2. OCR garbage detection: rare names with no vowels
   /// 3. Fuzzy matches (edit distance ≤ 2): BNGLEY→BINGLEY, FHTZWILLIAM→FITZWILLIAM
   ///    Only merges when one name is rare (≤ 2 occurrences) — prevents merging
   ///    legitimate characters like MR. BENNET / MRS. BENNET.
@@ -1455,10 +1509,20 @@ class ScriptParser {
         continue;
       }
 
-      // 2. OCR garbage: no vowels in a 4+ letter name
-      // An accented letter ("BJÖRN") may be the vowel.
+      // 2. OCR garbage: no vowels in a 4+ letter name, with two cues at most.
+      // The vowel may be an accented letter ("BJÖRN") or a Y ("FLYNN"), but
+      // "BY MR" is a credit: "EPILOGUE" / "BY MR. COLMAN".
       final letters = name.replaceAll(_nameRe(r'\P{L}'), '');
-      if (RegExp(r'^[B-DF-HJ-NP-TV-Zb-df-hj-np-tv-z]{4,}$').hasMatch(letters)) {
+      if (RegExp(r'^[B-DF-HJ-NP-TV-Zb-df-hj-np-tv-z]{4,}$').hasMatch(letters) &&
+          (!letters.toUpperCase().contains('Y') || name.startsWith('BY ')) &&
+          RegExp(
+                '^${RegExp.escape(name)}(?:[.:]|\\s*[(\\[]|\$)',
+                multiLine: true,
+                unicode: true,
+                // "Dr. Ng." is stored in capitals.
+                caseSensitive: _format != ScriptFormat.titleCase,
+              ).allMatches(rawText).length <=
+              2) {
         garbageCandidates.add(name);
       }
     }
@@ -2628,8 +2692,9 @@ class ScriptParser {
         sceneCounter++;
         currentScene = location.isNotEmpty ? location : 'Scene $sceneCounter';
         sceneLineNum = 0;
-        currentCharacter = '';
-        dialogueParts = [];
+        // Written already. The speaker stays: the next line without a name is
+        // what he goes on to say in the new scene.
+        dialogueParts = [''];
       }
 
       sceneLineNum++;
@@ -2773,8 +2838,7 @@ class ScriptParser {
         // Acting editions (e.g. Jon Jory's) continue a speech after a
         // centered parenthetical with NO repeated cue — keep the speaker so
         // the continuation is attributed (as its own line) instead of
-        // silently dropped. Scene transitions still clear the speaker
-        // inside addStageDirection.
+        // silently dropped, after a scene shift too.
         dialogueParts = [''];
         addStageDirection(cleaned);
         continue;
