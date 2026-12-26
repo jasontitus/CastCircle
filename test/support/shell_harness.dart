@@ -287,6 +287,9 @@ final sharedTexts = <String>[];
 /// Set to make the contact picker fail the way a refused permission does.
 PlatformException? contactPickerError;
 
+/// What the contact picker returns: name, phone and email.
+Map<String, String?>? pickedContact;
+
 late String _documentsPath;
 
 /// The app's documents folder during these tests.
@@ -340,7 +343,7 @@ void _mockPlugins() {
     (call) async {
       final error = contactPickerError;
       if (error != null) throw error;
-      return null;
+      return pickedContact;
     },
   );
   messenger.setMockMethodCallHandler(
@@ -448,6 +451,7 @@ Future<ShellApp> pumpShell(
   sharedTexts.clear();
   sharedWithOrigin = false;
   contactPickerError = null;
+  pickedContact = null;
 
   tester.view
     ..devicePixelRatio = 1

@@ -265,8 +265,13 @@ class _BulkCastSetupScreenState extends ConsumerState<BulkCastSetupScreen> {
       final contact = await ContactPickerService.instance.pickContact();
       if (!mounted || contact == null) return;
 
-      _nameFor(charName).text = contact.displayName;
-      _contactFor(charName).text = contact.phone ?? contact.email ?? '';
+      final name = _nameFor(charName);
+      final phoneOrEmail = _contactFor(charName);
+      phoneOrEmail.text = contact.phoneOrEmail(
+        name: name.text,
+        contact: phoneOrEmail.text,
+      );
+      name.text = contact.displayName;
       setState(() {});
     } catch (_, stack) {
       DebugLogService.instance.logError(

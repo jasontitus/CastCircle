@@ -575,6 +575,37 @@ void main() {
     });
   });
 
+  testWidgets('a contact without phone and email keeps what was typed', (
+    tester,
+  ) async {
+    await backend.signIn(tester);
+    final app = await open(tester);
+    app.router.push('/cast-setup');
+    await app.settle();
+    final contact = find
+        .byWidgetPredicate(
+          (w) =>
+              w is TextField &&
+              w.decoration?.labelText == 'Phone or email (for invite)',
+        )
+        .first;
+    String typed() => tester.widget<TextField>(contact).controller!.text;
+    Future<void> pick(Map<String, String?> person) async {
+      pickedContact = person;
+      await app.tap(find.byTooltip('Pick from contacts').first);
+    }
+
+    await tester.enterText(contact, 'anna@example.org');
+    await pick({'name': 'Anna'});
+    expect(typed(), 'anna@example.org');
+    await pick({'name': 'Anna', 'phone': '555 0100', 'email': 'a@example.org'});
+    expect(typed(), '555 0100');
+    await pick({'name': 'Ben'});
+    expect(typed(), isEmpty, reason: 'the number is not of Ben');
+    await app.close();
+    await backend.signOut(tester);
+  });
+
   group('a production on this device only', () {
     testWidgets('offers sharing instead of a code that opens nothing', (
       tester,
