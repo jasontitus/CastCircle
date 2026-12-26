@@ -823,6 +823,24 @@ test('imported lines are matched the way the app does it', async () => {
   const typo = text => [['A', 'Start'], ['B', text], ['A', 'End']];
   assert.deepEqual(await ids(typo('The quick brwn fox jumps over it'), typo('The quick brown fox jumps over it')), ['o0', 'o1', 'o2']);
   assert.deepEqual(await ids(typo('The quick brwn fox jumps over it'), typo('Something else entirely')), ['o0', 'n1', 'o2']);
+  // Names that changed
+  assert.deepEqual(await ids(
+    [['MANDERS', 'Well?'], ['MRS', 'Alving. Yes.'], ['MANDERS', 'And then?'], ['MRS', 'Alving (coldly). I left him.'], ['MRS', 'Alving. Yes.']],
+    [['MANDERS', 'Well?'], ['MRS. ALVING', 'Yes.'], ['MANDERS', 'And then?'], ['MRS. ALVING', 'I left him.'], ['MRS. ALVING', 'Yes.']],
+  ), ['o0', 'o1', 'o2', 'o3', 'o4']);
+  assert.deepEqual(await ids(
+    [['HAMLET', 'Who is there?'], ['SOLDIER', 'Ay, my lord.'], ['SOLDIER', 'It is the ghost.'], ['HAMLET', 'Where?'], ['SOLDIER', 'Ay, my lord.']],
+    [['HAMLET', 'Who is there?'], ['SOLDIER 1', 'Ay, my lord.'], ['SOLDIER 2', 'It is the ghost.'], ['HAMLET', 'Where?'], ['SOLDIER 1', 'Ay, my lord.']],
+  ), ['o0', 'o1', 'o2', 'o3', 'o4']);
+  const hat = [['NINA', 'Are you coming?'], ['SORIN', 'I left my hat behind.'], ['NINA', 'Hurry then.'], ['SORIN', 'Coming.']];
+  assert.deepEqual(await ids(hat, [hat[0], ['NINA', hat[1][1]], hat[2], hat[3]]), ['o0', 'n1', 'o2', 'o3']);
+  assert.deepEqual(await ids(hat, [hat[0], ['LADY SORIN', hat[1][1]], hat[2], hat[3]]), ['o0', 'n1', 'o2', 'o3']);
+  assert.deepEqual(await ids([['HAMLET', 'Who?'], ['SOLDIER', 'I.'], ['HAMLET', 'Come.']],
+    [['HAMLET', 'Who?'], ['SOLDIER 1', 'I.'], ['SOLDIER 2', 'I.'], ['HAMLET', 'Come.']]), ['o0', 'n1', 'n2', 'o2']);
+  assert.deepEqual(await ids([['HAMLET', 'Words, words.'], ['OPHELIA', 'Yes.']],
+    [['NORA', 'The tree, Helene.'], ['HELENE', 'Yes.']]), ['n0', 'n1']);
+  assert.deepEqual(await ids([['REGINA', 'Go. Engstrand (nearer). Not yet.'], ['MANDERS', 'Ah!']],
+    [['REGINA', 'Go.'], ['ENGSTRAND', 'Not yet.'], ['MANDERS', 'Ah!']]), ['n0', 'n1', 'o1']);
   const long = Array.from({ length: 4000 }, (_, i) => [`C${i % 9}`, i % 5 === 0 ? 'Yes.' : `Line ${i}`]);
   const started = Date.now();
   assert.ok((await ids(long, [...long.slice(0, 1000), ...long.slice(1010)])).every(id => id.startsWith('o')));

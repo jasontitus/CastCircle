@@ -918,15 +918,20 @@ class ScriptSaver with WidgetsBindingObserver {
       final there = {for (final line in cloud.lines) line.id};
       // A take that was already made for a new line would lose its line.
       final takes = await repository.getRecordings(productionId);
+      final missing = [
+        for (final line in cloud.lines)
+          if (!here.contains(line.id)) line,
+      ];
+      final unknown = [
+        for (final line in lines)
+          if (!there.contains(line.id) && !takes.containsKey(line.id)) line,
+      ];
       final idFor = matchLineIds(
-        [
-          for (final line in cloud.lines)
-            if (!here.contains(line.id)) line,
-        ],
-        [
-          for (final line in lines)
-            if (!there.contains(line.id) && !takes.containsKey(line.id)) line,
-        ],
+        missing,
+        unknown,
+        wholeScripts:
+            missing.length == cloud.lines.length &&
+            unknown.length == lines.length,
       );
       if (idFor.isEmpty) return false;
       if (_ref.read(isRehearsingOrRecordingProvider)()) {

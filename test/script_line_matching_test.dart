@@ -93,6 +93,117 @@ void main() {
     );
   });
 
+  group('a changed name', () {
+    test('that was cut off before is still the same line', () {
+      expect(
+        ids(
+          [
+            ('MANDERS', 'Well?'),
+            ('MRS', 'Alving. Yes.'),
+            ('MANDERS', 'And then?'),
+            ('MRS', 'Alving (coldly). I left him.'),
+            ('MRS', 'Alving. Yes.'),
+          ],
+          [
+            ('MANDERS', 'Well?'),
+            ('MRS. ALVING', 'Yes.'),
+            ('MANDERS', 'And then?'),
+            ('MRS. ALVING', 'I left him.'),
+            ('MRS. ALVING', 'Yes.'),
+          ],
+        ),
+        ['o0', 'o1', 'o2', 'o3', 'o4'],
+      );
+    });
+
+    test('keeps the lines when the old name is gone', () {
+      expect(
+        ids(
+          [
+            ('HAMLET', 'Who is there?'),
+            ('SOLDIER', 'Ay, my lord.'),
+            ('SOLDIER', 'It is the ghost.'),
+            ('HAMLET', 'Where?'),
+            ('SOLDIER', 'Ay, my lord.'),
+          ],
+          [
+            ('HAMLET', 'Who is there?'),
+            ('SOLDIER 1', 'Ay, my lord.'),
+            ('SOLDIER 2', 'It is the ghost.'),
+            ('HAMLET', 'Where?'),
+            ('SOLDIER 1', 'Ay, my lord.'),
+          ],
+        ),
+        ['o0', 'o1', 'o2', 'o3', 'o4'],
+      );
+    });
+
+    test('does not hand a line to somebody else in the script', () {
+      final before = [
+        ('NINA', 'Are you coming?'),
+        ('SORIN', 'I left my hat behind.'),
+        ('NINA', 'Hurry then.'),
+      ];
+      // To a character who was there before.
+      expect(ids(before, [before[0], ('NINA', before[1].$2), before[2]]), [
+        'o0',
+        'n1',
+        'o2',
+      ]);
+      // To a new one, while the old one stays.
+      final both = [...before, ('SORIN', 'Coming.')];
+      expect(
+        ids(both, [both[0], ('LADY SORIN', both[1].$2), both[2], both[3]]),
+        ['o0', 'n1', 'o2', 'o3'],
+      );
+    });
+
+    test('does not choose between two lines with the same words', () {
+      expect(
+        ids(
+          [('HAMLET', 'Who?'), ('SOLDIER', 'I.'), ('HAMLET', 'Come.')],
+          [
+            ('HAMLET', 'Who?'),
+            ('SOLDIER 1', 'I.'),
+            ('SOLDIER 2', 'I.'),
+            ('HAMLET', 'Come.'),
+          ],
+        ),
+        ['o0', 'n1', 'n2', 'o2'],
+      );
+    });
+
+    test('does not match the same words in another play', () {
+      expect(
+        ids(
+          [('HAMLET', 'Words, words.'), ('OPHELIA', 'Yes.')],
+          [('NORA', 'The tree, Helene.'), ('HELENE', 'Yes.')],
+        ),
+        ['n0', 'n1'],
+      );
+    });
+
+    test('is not enough when the line held two speeches', () {
+      expect(
+        ids(
+          [('REGINA', 'Go. Engstrand (nearer). Not yet.'), ('MANDERS', 'Ah!')],
+          [('REGINA', 'Go.'), ('ENGSTRAND', 'Not yet.'), ('MANDERS', 'Ah!')],
+        ),
+        ['n0', 'n1', 'o1'],
+      );
+    });
+
+    test('is not looked for when lines are left out', () {
+      final before = script('o', [('A', 'Start'), ('B', 'Go'), ('A', 'End')]);
+      final after = script('n', [('A', 'Start'), ('C', 'Go'), ('A', 'End')]);
+      expect(matchLineIds(before, after), containsPair('n1', 'o1'));
+      expect(
+        matchLineIds(before, after, wholeScripts: false),
+        isNot(contains('n1')),
+      );
+    });
+  });
+
   test('a long script is matched quickly', () {
     final before = [
       for (var i = 0; i < 4000; i++)

@@ -3800,7 +3800,7 @@ function withKnownLineIds(imported) {
   const saved = new Map(savedLines.map(l => [l.id, l]));
   const isNew = (l, old) => !old || ['lineType', 'character', 'text'].some(field => l[field] !== old[field]);
   const unsaved = scriptLines.filter(l => !used.has(l.id) && isNew(l, saved.get(l.id)));
-  for (const [id, old] of matchLineIds(unsaved, imported.filter(l => !idFor.has(l.id)))) idFor.set(id, old);
+  for (const [id, old] of matchLineIds(unsaved, imported.filter(l => !idFor.has(l.id)), { wholeScripts: false })) idFor.set(id, old);
   for (const line of savedLines) if (!known.has(line.id)) known.set(line.id, line);
   const names = new Set([...imported, ...scriptLines].flatMap(l => l.lineType === 'dialogue' ? [l.character] : []));
   return imported.map(line => {
@@ -3970,8 +3970,10 @@ const normalizeWords = text => (text || '').toLowerCase().replace(/[^\p{L}\p{N}]
 /// when the character and the words match, ignoring case, spacing and
 /// punctuation. Matching follows script order, so repeated lines ("Yes.") pair
 /// up with the right occurrence; then come corrected typos between two matched
-/// lines, and last passages that moved.
-function matchLineIds(previous, imported) {
+/// lines, names that changed, and last passages that moved. wholeScripts is
+/// false when lines were left out of either list: then nothing says whether a
+/// name is gone or new.
+function matchLineIds(previous, imported, { wholeScripts = true } = {}) {
   const keyOf = line => {
     const words = normalizeWords(line.text);
     // Lines made only of punctuation ("...", "—") still need to be told apart.
@@ -4019,6 +4021,9 @@ function matchLineIds(previous, imported) {
     n = i + 1;
   }
 
+  matchDividedNames(previous, imported, matchOfNew, pair);
+  if (wholeScripts) matchRenamed(previous, imported, matchOfNew, pair);
+
   // Whatever is left with identical words was moved; pair in order.
   const leftovers = new Map();
   oldKeys.forEach((key, i) => {
@@ -4032,6 +4037,85 @@ function matchLineIds(previous, imported) {
 
   return new Map(imported.flatMap((line, i) =>
     matchOfNew[i] < 0 ? [] : [[line.id, previous[matchOfNew[i]].id]]));
+}
+
+/// The places between matched lines that still have lines on both sides, as
+/// the indexes of those lines. The matches have to be in script order.
+function unmatchedGaps(oldLength, matchOfNew) {
+  const range = (from, to) => Array.from({ length: to - from }, (_, i) => from + i);
+  const gaps = [];
+  let o = 0;
+  let n = 0;
+  for (let i = 0; i <= matchOfNew.length; i++) {
+    const atEnd = i === matchOfNew.length;
+    if (!atEnd && matchOfNew[i] < 0) continue;
+    const oldEnd = atEnd ? oldLength : matchOfNew[i];
+    if (o < oldEnd && n < i) gaps.push([range(o, oldEnd), range(n, i)]);
+    o = oldEnd + 1;
+    n = i + 1;
+  }
+  return gaps;
+}
+
+/// Pairs lines whose name and spoken words are the same text, divided at
+/// another place: "MRS" saying "Alving. Yes." and "MRS. ALVING" saying "Yes."
+function matchDividedNames(previous, imported, matchOfNew, pair) {
+  // A line without spoken words gets a key of its own.
+  const keyOf = (line, side, index) => {
+    const spoken = normalizeWords((line.text || '').replace(/[(\[{][^()[\]{}]*[)\]}]/g, ' '));
+    return spoken ? `${line.lineType}|${normalizeWords(line.character)} ${spoken}` : side + index;
+  };
+  for (const [olds, news] of unmatchedGaps(previous.length, matchOfNew)) {
+    matchInOrder(olds.map(i => keyOf(previous[i], 'old', i)), news.map(i => keyOf(imported[i], 'new', i)),
+      0, olds.length, 0, news.length, (o, n) => pair(olds[o], news[n]));
+  }
+}
+
+/// Pairs lines with the same words when the character was renamed: the old
+/// name is gone and the new one did not exist. The place has to be certain:
+/// next to a line that is matched, and no second line there with these words.
+function matchRenamed(previous, imported, matchOfNew, pair) {
+  const namesIn = lines => new Set(lines.flatMap(l => [l.character, ...(l.multiCharacters || [])]).map(normalizeWords));
+  const oldNames = namesIn(previous);
+  const newNames = namesIn(imported);
+  const isDialogue = line => line.lineType === 'dialogue';
+  const byWords = (indexes, lines) => {
+    const result = new Map();
+    for (const i of indexes) {
+      if (!isDialogue(lines[i])) continue;
+      const words = normalizeWords(lines[i].text);
+      if (!result.has(words)) result.set(words, []);
+      result.get(words).push(i);
+    }
+    return result;
+  };
+  const candidates = [];
+  for (const [olds, news] of unmatchedGaps(previous.length, matchOfNew)) {
+    const inNew = byWords(news, imported);
+    for (const [words, o] of byWords(olds, previous)) {
+      const n = inNew.get(words);
+      if (!words || o.length !== 1 || n?.length !== 1) continue;
+      const before = normalizeWords(previous[o[0]].character);
+      const after = normalizeWords(imported[n[0]].character);
+      if (before && after && !newNames.has(before) && !oldNames.has(after)) candidates.push([o[0], n[0]]);
+    }
+  }
+  /// Index of the speech before or after, or an end of the script.
+  const next = (lines, from, step) => {
+    let i = from + step;
+    while (i >= 0 && i < lines.length && !isDialogue(lines[i])) i += step;
+    return i;
+  };
+  // Each one found makes the place of its neighbours certain.
+  const isAnchored = (o, n, step) => {
+    const beside = matchOfNew[next(imported, n, step)] ?? -1;
+    return beside >= 0 && beside === next(previous, o, step);
+  };
+  for (const order of [candidates, [...candidates].reverse()]) {
+    for (const [o, n] of order) {
+      if (matchOfNew[n] < 0 && (isAnchored(o, n, -1) || isAnchored(o, n, 1))) pair(o, n);
+    }
+  }
 }
 
 /// Pairs equal keys in script order: shared ends first, then lines that occur

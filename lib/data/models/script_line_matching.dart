@@ -14,6 +14,13 @@ import 'script_models.dart';
 /// lines, a line by the same character with nearly the same words also counts:
 /// that is a corrected typo, not a new line.
 ///
+/// A name can change as well, for instance when a newer version of the app
+/// reads the same file better. The same text at the same place stays the same
+/// line when only the end of the name was found elsewhere ("MRS" saying
+/// "Alving. Yes."), or when the old name is gone from the script and the new
+/// one was not there before. A line that went from one character to another
+/// is a new line, even with the same words: somebody else has to record it.
+///
 /// Returns [imported] itself when nothing matched.
 List<ScriptLine> preserveLineIds(
   List<ScriptLine> previous,
@@ -28,10 +35,14 @@ List<ScriptLine> preserveLineIds(
 }
 
 /// New line id to previous line id, for every line [preserveLineIds] keeps.
+///
+/// Pass [wholeScripts] false when lines were left out of either list: then
+/// nothing says whether a name is gone or new.
 Map<String, String> matchLineIds(
   List<ScriptLine> previous,
-  List<ScriptLine> imported,
-) {
+  List<ScriptLine> imported, {
+  bool wholeScripts = true,
+}) {
   final oldKeys = [for (final l in previous) _key(l)];
   final newKeys = [for (final l in imported) _key(l)];
   final matchOfNew = List.filled(imported.length, -1);
@@ -75,6 +86,9 @@ Map<String, String> matchLineIds(
     n = i + 1;
   }
 
+  _matchDividedNames(previous, imported, matchOfNew, pair);
+  if (wholeScripts) _matchRenamed(previous, imported, matchOfNew, pair);
+
   // Whatever is left with identical words was moved; pair in order.
   final leftovers = <String, List<int>>{};
   for (var i = 0; i < previous.length; i++) {
@@ -104,6 +118,132 @@ String _key(ScriptLine line) {
   // Lines made only of punctuation ("...", "—") still need to be told apart.
   return '${line.lineType.name}|${_normalize(line.character)}|'
       '${words.isEmpty ? line.text.trim() : words}';
+}
+
+/// The places between matched lines that still have lines on both sides, as
+/// the indexes of those lines. The matches have to be in script order.
+List<(List<int>, List<int>)> _gaps(int oldLength, List<int> matchOfNew) {
+  final gaps = <(List<int>, List<int>)>[];
+  var o = 0;
+  var n = 0;
+  for (var i = 0; i <= matchOfNew.length; i++) {
+    final atEnd = i == matchOfNew.length;
+    if (!atEnd && matchOfNew[i] < 0) continue;
+    final oldEnd = atEnd ? oldLength : matchOfNew[i];
+    if (o < oldEnd && n < i) {
+      gaps.add((
+        [for (var k = o; k < oldEnd; k++) k],
+        [for (var k = n; k < i; k++) k],
+      ));
+    }
+    o = oldEnd + 1;
+    n = i + 1;
+  }
+  return gaps;
+}
+
+final _direction = RegExp(r'[(\[{][^()\[\]{}]*[)\]}]');
+
+/// Pair lines whose name and spoken words are the same text, divided at
+/// another place: "MRS" saying "Alving. Yes." and "MRS. ALVING" saying "Yes."
+void _matchDividedNames(
+  List<ScriptLine> previous,
+  List<ScriptLine> imported,
+  List<int> matchOfNew,
+  void Function(int oldIndex, int newIndex) pair,
+) {
+  // A line without spoken words gets a key of its own.
+  String key(ScriptLine line, String side, int index) {
+    final spoken = _normalize(line.text.replaceAll(_direction, ' '));
+    return spoken.isEmpty
+        ? '$side$index'
+        : '${line.lineType.name}|${_normalize(line.character)} $spoken';
+  }
+
+  for (final (olds, news) in _gaps(previous.length, matchOfNew)) {
+    final oldKeys = [for (final i in olds) key(previous[i], 'old', i)];
+    final newKeys = [for (final i in news) key(imported[i], 'new', i)];
+    _matchInOrder(
+      oldKeys,
+      newKeys,
+      0,
+      olds.length,
+      0,
+      news.length,
+      (o, n) => pair(olds[o], news[n]),
+    );
+  }
+}
+
+/// Pair lines with the same words when the character was renamed: the old name
+/// is gone and the new one did not exist. The place has to be certain: next to
+/// a line that is matched, and no second line there with these words.
+void _matchRenamed(
+  List<ScriptLine> previous,
+  List<ScriptLine> imported,
+  List<int> matchOfNew,
+  void Function(int oldIndex, int newIndex) pair,
+) {
+  Set<String> names(List<ScriptLine> lines) => {
+    for (final line in lines) ...{
+      _normalize(line.character),
+      ...line.multiCharacters.map(_normalize),
+    },
+  };
+  final oldNames = names(previous);
+  final newNames = names(imported);
+  bool isDialogue(ScriptLine line) => line.lineType == LineType.dialogue;
+  String words(ScriptLine line) => _normalize(line.text);
+
+  /// Index of the speech before or after, or an end of the script.
+  int next(List<ScriptLine> lines, int from, int step) {
+    var i = from + step;
+    while (i >= 0 && i < lines.length && !isDialogue(lines[i])) {
+      i += step;
+    }
+    return i;
+  }
+
+  final candidates = <(int, int)>[];
+  for (final (olds, news) in _gaps(previous.length, matchOfNew)) {
+    Map<String, List<int>> byWords(List<int> indexes, List<ScriptLine> lines) {
+      final result = <String, List<int>>{};
+      for (final i in indexes) {
+        if (isDialogue(lines[i])) (result[words(lines[i])] ??= []).add(i);
+      }
+      return result;
+    }
+
+    final inNew = byWords(news, imported);
+    for (final MapEntry(key: text, value: o) in byWords(
+      olds,
+      previous,
+    ).entries) {
+      final n = inNew[text];
+      if (text.isEmpty || o.length != 1 || n == null || n.length != 1) continue;
+      final before = _normalize(previous[o.single].character);
+      final after = _normalize(imported[n.single].character);
+      if (before.isEmpty || after.isEmpty) continue;
+      if (newNames.contains(before) || oldNames.contains(after)) continue;
+      candidates.add((o.single, n.single));
+    }
+  }
+
+  // Each one found makes the place of its neighbours certain.
+  bool isAnchored(int o, int n, int step) {
+    final besideNew = next(imported, n, step);
+    return besideNew >= 0 &&
+        besideNew < imported.length &&
+        matchOfNew[besideNew] >= 0 &&
+        matchOfNew[besideNew] == next(previous, o, step);
+  }
+
+  for (final order in [candidates, candidates.reversed.toList()]) {
+    for (final (o, n) in order) {
+      if (matchOfNew[n] >= 0) continue;
+      if (isAnchored(o, n, -1) || isAnchored(o, n, 1)) pair(o, n);
+    }
+  }
 }
 
 /// Pair equal keys in script order: shared ends first, then lines that occur
