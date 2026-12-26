@@ -2216,6 +2216,8 @@ class ScriptParser {
       // Opening fragment of a multi-line parenthetical direction.
       if (cleaned.startsWith('(') && !cleaned.contains(')')) {
         flushDialogue();
+        // The speech is written: a scene shift flushes again when it closes.
+        dialogueParts = [''];
         pendingDirection = cleaned;
         continue;
       }
