@@ -206,6 +206,29 @@ A friend.
       );
     });
 
+    test('every title with a period', () {
+      for (final title in [
+        'MR',
+        'MRS',
+        'MS',
+        'DR',
+        'REV',
+        'PROF',
+        'CAPT',
+        'ST',
+      ]) {
+        for (final end in ['. ', '\n', ': ']) {
+          expect(
+            spoken(
+              'ANNA${end}Hello.\n$title. COLE${end}Good day.\n'
+              'ANNA${end}Come in.\n$title. COLE${end}Thank you.\nANNA${end}No.',
+            ),
+            contains('$title. COLE: Good day.'),
+          );
+        }
+      }
+    });
+
     test('the people listed above a scene do not speak', () {
       expect(
         spoken('''

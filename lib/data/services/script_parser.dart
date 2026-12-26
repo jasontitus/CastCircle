@@ -1011,11 +1011,9 @@ class ScriptParser {
     // Reject names that contain ". " followed by more text (e.g. "JANE. MI",
     // "ELIZABETH. E") — these are broken character cue + dialogue fragments
     if (_nameRe(r'\.\s+[\p{Lu}0-9]').hasMatch(name) &&
-        !name.startsWith('MR') &&
-        !name.startsWith('MRS') &&
-        !name.startsWith('DR') &&
-        !name.startsWith('ST.') &&
-        !name.startsWith('SIR')) {
+        !name.startsWith(
+          RegExp(r'MR|DR|SIR|(?:MS|ST|REV|PROF|CAPT|COL|LT|SGT|GEN|FR)\.'),
+        )) {
       // The speaker is still what stands before the first period: a speech
       // can open with a shout ("ANNA. DON'T. Come back."). With a comma it
       // is the rest of a list ("BASILDON, MRS. MARCHMONT, …").
