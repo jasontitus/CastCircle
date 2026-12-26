@@ -150,7 +150,7 @@ Future<bool?> showCloudSyncDialog({
                     const SizedBox(height: 12),
                     Text(
                       changedDiffs.isEmpty
-                          ? 'No changes detected'
+                          ? 'Only scenes or line numbers changed'
                           : 'Changes from cloud:',
                       style: Theme.of(context).textTheme.titleSmall,
                     ),

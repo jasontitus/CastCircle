@@ -498,6 +498,15 @@ class ScriptSaver with WidgetsBindingObserver {
   static CloudScript? cloudVersionOf(List<ScriptLine> lines) =>
       _cloudVersions[lines];
 
+  /// Whether [script] is what the cloud returned as [cloudLines], with the
+  /// scenes and the details of every line.
+  static bool isCloudVersion(ParsedScript script, List<ScriptLine> cloudLines) {
+    final cloud =
+        cloudVersionOf(cloudLines)?.content ??
+        ScriptContent.of(cloudLines, const []);
+    return ScriptContent.of(script.lines, script.scenes).isUnchangedIn(cloud);
+  }
+
   /// Store a script without sending it to the cloud. A script that came from
   /// the cloud never replaces edits the user has not sent yet, unless the user
   /// already has it on screen (they chose it): this throws, so that it is not

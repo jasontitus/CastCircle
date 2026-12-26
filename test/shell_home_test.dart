@@ -1,9 +1,12 @@
 import 'package:castcircle/app.dart';
+import 'package:castcircle/data/models/script_models.dart';
+import 'package:castcircle/data/models/script_sync_models.dart';
 import 'package:castcircle/data/services/deep_link_service.dart';
 import 'package:castcircle/providers/production_providers.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'support/fake_script_server.dart';
 import 'support/shell_harness.dart';
 
 void main() {
@@ -211,6 +214,81 @@ void main() {
     await app.tap(find.text('Characters'));
     await app.settle();
     expect(checks, first * 3);
+    await app.close();
+    await backend.signOut(tester);
+  });
+
+  testWidgets('a castmate gets changes to scenes and line details, once', (
+    tester,
+  ) async {
+    const id = '33333333-1111-4111-8111-111111111111';
+    var lines = [
+      for (var i = 0; i < 4; i++) testLine('line$i', 'Line number $i'),
+    ];
+    var scenes = [testScene('s1', 0, 1), testScene('s2', 2, 3)];
+    backend.tables['productions'] = (request) =>
+        '${request.url}'.contains('script_revision')
+        ? [
+            {'script_revision': null, 'script_line_count': lines.length},
+          ]
+        : const <Object?>[];
+    backend.tables['script_lines'] = (_) => [
+      for (final (i, line) in lines.indexed) scriptLineToCloudRow(id, line, i),
+    ];
+    backend.tables['script_scenes'] = (_) =>
+        scriptScenesToCloudRows(id, scenes);
+
+    await backend.signIn(tester);
+    final app = await pumpShell(tester);
+    await app.container
+        .read(productionsProvider.notifier)
+        .add(testProduction(id: id, title: 'My Play', organizerId: 'director'));
+    await app.settle();
+    ParsedScript shown() => app.container.read(currentScriptProvider)!;
+    final updated = find.textContaining('Script updated from the cast');
+    Future<void> openAgain() async {
+      app.router.go('/');
+      await app.settle();
+      await tester.pump(const Duration(seconds: 6)); // the last message goes
+      await app.settle(4);
+      await app.tap(find.text('My Play'));
+      await app.expectStack('/ > /production');
+      await app.settle();
+    }
+
+    await openAgain();
+    expect(shown().scenes, hasLength(2));
+
+    // Two scenes become one; every line stays as it is.
+    scenes = [testScene('s1', 0, 3)];
+    await openAgain();
+    expect(shown().scenes.single.endLineIndex, 3);
+    expect(updated, findsOneWidget);
+
+    lines = [
+      ...lines.take(3),
+      lines.last.copyWith(stageDirection: 'He leaves.'),
+    ];
+    await openAgain();
+    expect(shown().lines.last.stageDirection, 'He leaves.');
+
+    // What was stored on the device is the same as in the cloud now.
+    await openAgain();
+    expect(updated, findsNothing);
+
+    // Asking for it by hand sees scenes, too.
+    Future<void> pull() async {
+      await app.tap(find.byTooltip('Open navigation menu'));
+      await app.tap(find.text('Pull from Cloud'));
+    }
+
+    await pull();
+    expect(find.text('You already have the latest script'), findsOneWidget);
+    scenes = [testScene('s1', 0, 2), testScene('s2', 3, 3)];
+    await pull();
+    expect(find.text('Only scenes or line numbers changed'), findsOneWidget);
+    await app.tap(find.text('Accept Cloud'));
+    expect(shown().scenes, hasLength(2));
     await app.close();
     await backend.signOut(tester);
   });

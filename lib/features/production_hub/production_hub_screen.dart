@@ -1186,10 +1186,7 @@ class _ProductionHubScreenState extends ConsumerState<ProductionHubScreen> {
       final localScript = ref.read(currentScriptProvider);
 
       if (localScript != null &&
-          diffScriptLines(
-            localScript.lines,
-            cloudScript.lines,
-          ).every((diff) => diff.type == DiffType.unchanged)) {
+          ScriptSaver.isCloudVersion(localScript, cloudLines)) {
         if (context.mounted) {
           ScaffoldMessenger.of(context).showAutoToast(
             const SnackBar(content: Text('You already have the latest script')),

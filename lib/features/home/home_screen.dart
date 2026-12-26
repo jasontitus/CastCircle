@@ -420,8 +420,9 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       if (cloudLines == null || cloudLines.isEmpty) return;
 
       final local = ref.read(currentScriptProvider);
-      if (local != null && _sameLines(local.lines, cloudLines))
+      if (local != null && ScriptSaver.isCloudVersion(local, cloudLines)) {
         return; // already current
+      }
 
       // The cloud push is a non-atomic delete+insert; a push that died halfway
       // leaves a truncated cloud script. Adopting it here would propagate that
@@ -470,19 +471,6 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         e,
       );
     }
-  }
-
-  /// Cheap structural equality: same count, and same id/text/character per line.
-  bool _sameLines(List<ScriptLine> a, List<ScriptLine> b) {
-    if (a.length != b.length) return false;
-    for (var i = 0; i < a.length; i++) {
-      if (a[i].id != b[i].id ||
-          a[i].text != b[i].text ||
-          a[i].character != b[i].character) {
-        return false;
-      }
-    }
-    return true;
   }
 
   Future<void> _openProductionForSetup(
