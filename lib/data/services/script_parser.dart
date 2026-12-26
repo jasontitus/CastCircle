@@ -1504,8 +1504,12 @@ class ScriptParser {
       final letters = name.replaceAll(_nameRe(r'\P{L}'), '');
       if (RegExp(r'^[B-DF-HJ-NP-TV-Zb-df-hj-np-tv-z]{4,}$').hasMatch(letters) &&
           (!letters.toUpperCase().contains('Y') || name.startsWith('BY ')) &&
-          _nameRe(
+          RegExp(
                 '^${RegExp.escape(name)}(?:[.:]|\\s*[(\\[]|\$)',
+                multiLine: true,
+                unicode: true,
+                // "Dr. Ng." is stored in capitals.
+                caseSensitive: _format != ScriptFormat.titleCase,
               ).allMatches(rawText).length <=
               2) {
         garbageCandidates.add(name);
