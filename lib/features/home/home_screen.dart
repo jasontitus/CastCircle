@@ -424,11 +424,13 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         return; // already current
       }
 
-      // The cloud push is a non-atomic delete+insert; a push that died halfway
-      // leaves a truncated cloud script. Adopting it here would propagate that
+      // A script without a revision was written by an old version of the app,
+      // as a non-atomic delete+insert; a push that died halfway leaves a
+      // truncated cloud script. Adopting it here would propagate that
       // truncation to this castmate (and everyone else). Refuse suspiciously
       // large shrinkage — the organizer's next successful push heals the cloud.
       if (local != null &&
+          ScriptSaver.cloudVersionOf(cloudLines)?.revision == null &&
           local.lines.length >= 20 &&
           cloudLines.length < local.lines.length ~/ 2) {
         DebugLogService.instance.logError(
