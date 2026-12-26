@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:firebase_analytics/firebase_analytics.dart';
 import 'package:flutter/material.dart';
 import 'main.dart'
@@ -222,7 +223,8 @@ class CastCircleApp extends ConsumerStatefulWidget {
   ConsumerState<CastCircleApp> createState() => _CastCircleAppState();
 }
 
-class _CastCircleAppState extends ConsumerState<CastCircleApp> {
+class _CastCircleAppState extends ConsumerState<CastCircleApp>
+    with WidgetsBindingObserver {
   StreamSubscription<PendingJoin>? _deepLinkSub;
   StreamSubscription<AuthState>? _authSub;
 
@@ -233,6 +235,14 @@ class _CastCircleAppState extends ConsumerState<CastCircleApp> {
   String? _restoredUserId;
   int _productionEpoch = 0;
 
+  /// The production whose recordings are being synced, as its epoch.
+  int? _syncingEpoch;
+  bool _syncAgain = false;
+  DateTime? _syncedAt;
+  static const _syncStaysFresh = Duration(seconds: 30);
+  bool _wasAway = false;
+  StreamSubscription<List<ConnectivityResult>>? _networkSub;
+
   /// The server ended the session and the app has not left the account yet.
   bool _sessionEnded = false;
   Timer? _leaveAccountTimer;
@@ -241,6 +251,10 @@ class _CastCircleAppState extends ConsumerState<CastCircleApp> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _networkSub = ref
+        .read(connectivityChangesProvider)
+        .listen(_onNetworkChanged);
     _pages = ref.read(_routerProvider).routerDelegate
       ..addListener(_leaveEndedSessionSoon);
     ref.listenManual(pendingJoinProvider, (_, next) {
@@ -435,6 +449,69 @@ class _CastCircleAppState extends ConsumerState<CastCircleApp> {
     }
   }
 
+  /// Realtime events that arrive while the app is suspended or offline are
+  /// lost, so afterwards the whole list has to be compared again.
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.paused) {
+      _wasAway = true;
+    } else if (state == AppLifecycleState.resumed && _wasAway) {
+      _wasAway = false;
+      _syncedAt = null;
+      unawaited(_syncRecordings(quiet: true));
+    }
+  }
+
+  void _onNetworkChanged(List<ConnectivityResult> results) {
+    if (results.every((result) => result == ConnectivityResult.none)) {
+      _syncedAt = null;
+    } else {
+      unawaited(_syncRecordings(quiet: true));
+    }
+  }
+
+  /// Sync the recordings of the open production, unless that was done just
+  /// now. While it is going on, a second wish means: again, if this one fails.
+  Future<void> _syncRecordings({bool quiet = false}) async {
+    final id = ref.read(currentProductionProvider)?.id;
+    if (id == null) return;
+    final epoch = _productionEpoch;
+    if (_syncingEpoch == epoch) {
+      _syncAgain = true;
+      return;
+    }
+    final last = _syncedAt;
+    if (last != null && DateTime.now().difference(last) < _syncStaysFresh) {
+      return;
+    }
+    _syncingEpoch = epoch;
+    _syncAgain = false;
+    final runToken = activateRecordingProduction(id);
+    var complete = false;
+    // Load this production's local recordings BEFORE the cloud sync runs, or
+    // the sync mistakes not-yet-loaded recordings for missing ones (re-
+    // downloading them and skipping their uploads).
+    try {
+      await ref.read(recordingsProvider.notifier).loadForProduction(id);
+      // A rapid switch may finish an older database read after the newer
+      // selection. Only the latest transition may install global callbacks
+      // or launch reconciliation for its production.
+      if (!mounted || epoch != _productionEpoch) return;
+      complete = await launchRecordingSync(ref, id, runToken, quiet: quiet);
+    } catch (e) {
+      DebugLogService.instance.logError(
+        LogCategory.error,
+        'Loading local recordings for $id failed',
+        e,
+      );
+    }
+    if (!mounted || epoch != _productionEpoch) return;
+    _syncingEpoch = null;
+    _syncedAt = complete ? DateTime.now() : null;
+    if (!complete && _syncAgain) unawaited(_syncRecordings(quiet: true));
+  }
+
   Future<void> _setupDeepLinks() async {
     final deepLinks = DeepLinkService.instance;
 
@@ -475,6 +552,8 @@ class _CastCircleAppState extends ConsumerState<CastCircleApp> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _networkSub?.cancel();
     _pages.removeListener(_leaveEndedSessionSoon);
     _leaveAccountTimer?.cancel();
     _deepLinkSub?.cancel();
@@ -489,44 +568,24 @@ class _CastCircleAppState extends ConsumerState<CastCircleApp> {
     // app-root ref (stable for the app's lifetime, so the global sync callbacks
     // never capture a disposed widget ref). Loads this production's local
     // recordings and clears the previous production's downloaded cache first.
+    // Opening the open one again, from Home, asks through the provider below.
     ref.listen(currentProductionProvider, (prev, next) {
       if (next?.id == prev?.id) return;
 
-      final epoch = ++_productionEpoch;
+      _productionEpoch++;
+      _syncingEpoch = null;
+      _syncedAt = null;
       // Invalidate callbacks and work from the previous production
       // immediately; waiting for the new production's Drift load would leave
       // the old run active throughout a slow database read.
-      final runToken = activateRecordingProduction(next?.id);
+      activateRecordingProduction(next?.id);
       if (next == null) return;
 
       ref.read(understudyRecordingsProvider.notifier).clear();
-      // Load this production's local recordings BEFORE the cloud sync runs, or
-      // the sync mistakes not-yet-loaded recordings for missing ones (re-
-      // downloading them and skipping their uploads).
-      unawaited(() async {
-        try {
-          await ref
-              .read(recordingsProvider.notifier)
-              .loadForProduction(next.id);
-        } catch (e) {
-          DebugLogService.instance.logError(
-            LogCategory.error,
-            'Loading local recordings for ${next.id} failed',
-            e,
-          );
-          return;
-        }
-
-        // A rapid switch may finish an older database read after the newer
-        // selection. Only the latest transition may install global callbacks
-        // or launch reconciliation for its production.
-        if (!mounted ||
-            epoch != _productionEpoch ||
-            ref.read(currentProductionProvider)?.id != next.id) {
-          return;
-        }
-        launchRecordingSync(ref, next.id, runToken);
-      }());
+      unawaited(_syncRecordings());
+    });
+    ref.listen(recordingSyncRequestsProvider, (_, _) {
+      unawaited(_syncRecordings());
     });
 
     final router = ref.watch(_routerProvider);

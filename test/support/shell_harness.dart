@@ -12,6 +12,7 @@ import 'package:castcircle/data/services/sync_queue.dart';
 import 'package:castcircle/main.dart';
 import 'package:castcircle/providers/production_providers.dart';
 import 'package:castcircle/providers/script_saver.dart';
+import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:drift/drift.dart' show driftRuntimeOptions;
 import 'package:drift/native.dart';
 import 'package:flutter/material.dart';
@@ -440,6 +441,7 @@ Future<ShellApp> pumpShell(
   String? character,
   Map<String, Object> prefs = const {},
   bool settle = true,
+  Stream<List<ConnectivityResult>> network = const Stream.empty(),
 }) async {
   await _loadFonts();
   _mockPlugins();
@@ -465,7 +467,7 @@ Future<ShellApp> pumpShell(
         AppDatabase.forTesting(NativeDatabase.memory()),
       ),
       sharedPreferencesProvider.overrideWithValue(preferences),
-      connectivityChangesProvider.overrideWithValue(const Stream.empty()),
+      connectivityChangesProvider.overrideWithValue(network),
       // Signing in starts the real queue, which uses the real database.
       syncQueueProvider.overrideWithValue(SyncQueue.forTesting(_NoUploads())),
     ],

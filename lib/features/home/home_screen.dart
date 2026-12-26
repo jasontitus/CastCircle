@@ -328,9 +328,6 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     ref.read(rehearsalCharacterProvider.notifier).state = null;
     ref.read(selectedSceneProvider.notifier).state = null;
 
-    // Recording sync (upload local + download others' + realtime) is started by
-    // the production hub's init, so it covers opening AND joining a production.
-
     final ParsedScript? script;
     try {
       script = await loadSavedScript(ref, production);
@@ -397,6 +394,9 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     );
     ref.read(recordingsProvider.notifier).loadForProduction(production.id);
     ref.read(castMembersProvider.notifier).loadForProduction(production.id);
+    // The app root syncs the recordings when the production changes; it has to
+    // be told when the open one is opened again.
+    if (isOpen) ref.read(recordingSyncRequestsProvider.notifier).state++;
     return isOpen;
   }
 

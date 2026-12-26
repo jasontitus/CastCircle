@@ -281,11 +281,15 @@ class RecordingSyncService {
   /// 1. Have any local recordings uploaded that are missing from the cloud or
   ///    newer than the cloud copy (e.g. re-records)
   /// 2. Download any cloud recordings missing locally
-  /// Returns the number of recordings downloaded.
+  /// Returns the number of recordings downloaded. Calls [onIncomplete] when
+  /// the cloud could not be read or a download failed, so that trying again
+  /// makes sense. With [quiet] that is not shown to the user.
   Future<int> syncForProduction({
     required String productionId,
     required Map<String, Recording> localRecordings,
     String? myUserId,
+    bool quiet = false,
+    void Function()? onIncomplete,
   }) async {
     // Another production's sync replaces these while this one still runs.
     final onLocalUploaded = this.onLocalUploaded;
@@ -293,7 +297,10 @@ class RecordingSyncService {
     // Restore the on-disk cache index first so already-downloaded files are
     // recognized (and skipped) instead of re-downloaded.
     await hydrateCache();
-    if (!_cloud.isReady) return 0;
+    if (!_cloud.isReady) {
+      onIncomplete?.call();
+      return 0;
+    }
 
     _dlog.log(
       LogCategory.general,
@@ -318,10 +325,13 @@ class RecordingSyncService {
       // Returning 0 here is indistinguishable from "nothing to sync": the
       // actor rehearses against TTS with no idea their castmates' takes exist.
       _dlog.logError(LogCategory.error, 'RecordingSync: fetch failed', e);
-      _tellUser(
-        "Couldn't check for castmates' recordings — rehearsal will "
-        'use computer voices for their lines. Check your connection.',
-      );
+      onIncomplete?.call();
+      if (!quiet) {
+        _tellUser(
+          "Couldn't check for castmates' recordings — rehearsal will "
+          'use computer voices for their lines. Check your connection.',
+        );
+      }
       return 0;
     }
 
@@ -526,6 +536,7 @@ class RecordingSyncService {
     });
 
     if (downloaded > 0) _saveManifest();
+    if (downloadFailures > 0) onIncomplete?.call();
 
     _dlog.log(
       LogCategory.general,
@@ -539,7 +550,7 @@ class RecordingSyncService {
     // exactly like "nothing to sync": the actor rehearses against TTS never
     // knowing castmate takes exist, and their own takes silently never ship.
     final trouble = <String>[
-      if (downloadFailures > 0)
+      if (downloadFailures > 0 && !quiet)
         "$downloadFailures castmate recording(s) couldn't be downloaded — "
             'those lines will use computer voices',
       if (uploadFailures > 0)

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -11,6 +13,7 @@ import '../../data/services/deep_link_service.dart';
 import '../../data/services/supabase_service.dart';
 import '../../data/services/voice_config_service.dart';
 import '../../providers/production_providers.dart';
+import '../../providers/script_saver.dart';
 import '../../core/toast.dart';
 import '../auth/auth_screen.dart';
 import '../cast_manager/cloud_cast.dart';
@@ -850,7 +853,14 @@ class _JoinProductionScreenState extends ConsumerState<JoinProductionScreen> {
     if (!mounted) return;
     // With nothing saved this also clears the script of whichever production
     // was open before.
+    final reopened = ref.read(currentProductionProvider)?.id == productionId;
     setCurrentProduction(ref, production, script: saved);
+    if (reopened) {
+      ref.read(recordingSyncRequestsProvider.notifier).state++;
+      if (saved != null) {
+        unawaited(ref.read(scriptSaverProvider).reopened(productionId));
+      }
+    }
     ref.read(selectedSceneProvider.notifier).state = null;
     ref.read(rehearsalCharacterProvider.notifier).state = null;
     // The hub says so if there is no script yet, or if this fails.

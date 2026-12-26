@@ -1367,7 +1367,17 @@ class _UploadProblems {
   }
 }
 
-void launchRecordingSync(WidgetRef ref, String productionId, int runToken) {
+/// Counts the wishes to sync the recordings of the open production once more.
+/// The app root, which owns the sync, listens.
+final recordingSyncRequestsProvider = StateProvider<int>((ref) => 0);
+
+/// Completes when the sync has ended, with whether it reached everything.
+Future<bool> launchRecordingSync(
+  WidgetRef ref,
+  String productionId,
+  int runToken, {
+  bool quiet = false,
+}) async {
   bool isCurrent() => RecordingSyncService.instance.isProductionRunCurrent(
     productionId,
     runToken,
@@ -1377,7 +1387,7 @@ void launchRecordingSync(WidgetRef ref, String productionId, int runToken) {
   // a false connection warning during first-run model setup.
   if (!shouldSyncRecordingsForProduction(productionId)) {
     RecordingSyncService.instance.unsubscribe();
-    return;
+    return true;
   }
   final userId = SupabaseService.instance.currentUser?.id;
   final queue = ref.read(syncQueueProvider);
@@ -1431,11 +1441,12 @@ void launchRecordingSync(WidgetRef ref, String productionId, int runToken) {
   // this, so recordingsProvider already holds this production's recordings —
   // no arbitrary sleep needed (a slow load used to make sync see an empty map
   // and re-download/skip-upload recordings it already had).
-  Future(() async {
+  var complete = true;
+  try {
     // Surface recordings already downloaded to disk (previous runs) BEFORE
     // the network sync — so castmates' takes play even when offline.
     await RecordingSyncService.instance.hydrateCache();
-    if (!isCurrent()) return;
+    if (!isCurrent()) return false;
     final hydrated = RecordingSyncService.instance.getCachedRecordings(
       productionId,
     );
@@ -1449,8 +1460,10 @@ void launchRecordingSync(WidgetRef ref, String productionId, int runToken) {
       productionId: productionId,
       localRecordings: localRecordings,
       myUserId: userId,
+      quiet: quiet,
+      onIncomplete: () => complete = false,
     );
-    if (!isCurrent()) return;
+    if (!isCurrent()) return false;
 
     if (downloaded > 0) {
       final cached = RecordingSyncService.instance.getCachedRecordings(
@@ -1458,7 +1471,8 @@ void launchRecordingSync(WidgetRef ref, String productionId, int runToken) {
       );
       ref.read(understudyRecordingsProvider.notifier).loadFromMap(cached);
     }
-  }).catchError((Object e) {
+    return complete;
+  } catch (e) {
     // Fire-and-forget: an uncaught throw here would surface as an unhandled
     // zone error (crash in debug, bare Crashlytics noise in release) with no
     // sign that recording sync failed.
@@ -1467,7 +1481,8 @@ void launchRecordingSync(WidgetRef ref, String productionId, int runToken) {
       'Background recording sync failed',
       e,
     );
-  });
+    return false;
+  }
 }
 
 String? Function(String lineId) _speakerLookup(WidgetRef ref) {
